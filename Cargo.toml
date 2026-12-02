@@ -1,6 +1,6 @@
 [package]
 name = "rowser"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 [lib]
 crate-type = ["rlib", "cdylib"]
@@ -10,9 +10,9 @@ url = "2.5"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+eframe = { version = "=0.32.3", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 [target.'cfg(target_os = "android")'.dependencies]
-eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
+eframe = { version = "=0.32.3", default-features = false, features = ["default_fonts", "glow", "android-native-activity"] }
 winit = { version = "0.30", default-features = false, features = ["android-native-activity"] }
 android_logger = "0.14"
 log = "0.4"
