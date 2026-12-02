@@ -1,6 +1,8 @@
 //! Rowser's bounded, experimental JavaScript subset. No OS, network or storage APIs.
 // Unsupported syntax rejects the entire script before committing DOM changes.
 use super::Dom;
+#[path="json.rs"]
+mod json;
 use std::sync::Arc;
 use std::time::{Instant,Duration};
 use std::collections::HashMap;
@@ -41,7 +43,7 @@ impl Val{
 #[derive(Clone)]
 struct Function{params:Vec<String>,body:Vec<Token>}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize}
 impl<'a> Parser<'a>{
     fn tick(&mut self)->R<()>{if self.vm.fuel==0{return Err("execution limit exceeded".into())}self.vm.fuel-=1;Ok(())}
@@ -112,7 +114,7 @@ impl<'a> Parser<'a>{
             "title"=>Ok(Val::Text(self.dom.title())),
             "body"=>Ok(self.find("body").map(Val::Node).unwrap_or(Val::Null)),
             "documentElement"=>Ok(self.find("html").map(Val::Node).unwrap_or(Val::Null)),
-            "readyState"=>Ok(Val::Text("complete".into())),
+            "readyState"=>Ok(Val::Text(if self.vm.loading{"loading"}else{"complete"}.into())),
             "createElement"=>{let a=self.args(depth)?;let tag=a.first().ok_or("tag expected")?.text();Ok(Val::Node(self.dom.create_element(&tag)?))},
             "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=(0..self.dom.nodes.len()).filter(|&i|self.dom.connected(i)&&self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();Ok(Val::Array(Arc::new(nodes)))},
             "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok((if name=="getElementById"{self.dom.nodes.iter().enumerate().find(|(i,n)|self.dom.connected(*i)&&n.attr("id")==s.strip_prefix('#')).map(|(i,_)|i)}else{self.find(&s)}).map(Val::Node).unwrap_or(Val::Null))},
@@ -136,16 +138,45 @@ impl<'a> Parser<'a>{
                 "split"=>{let items:Vec<_>=if first.is_empty(){s.chars().take(128).map(|c|Val::Text(c.to_string())).collect()}else{s.split(&first).take(128).map(|t|Val::Text(t.into())).collect()};Val::Array(Arc::new(items))},
                 _=>return Err("unsupported string method".into())
             }),
+            Val::Array(items) if key=="slice"=>{
+                let len=items.len() as i64;let index=|v:&Val|->R<usize>{let n=v.number()? as i64;Ok(if n<0{(len+n).max(0)}else{n.min(len)} as usize)};
+                let start=a.first().map(index).transpose()?.unwrap_or(0);let end=a.get(1).map(index).transpose()?.unwrap_or(items.len()).max(start);
+                Ok(Val::Array(Arc::new(items[start..end].to_vec())))
+            },
+            Val::Array(items) if key=="includes"||key=="indexOf"=>{
+                let sought=a.first().unwrap_or(&Val::Undefined);
+                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
+                Ok(if key=="includes"{Val::Bool(i.is_some())}else{Val::Num(i.map(|i|i as f64).unwrap_or(-1.))})
+            },
             Val::Array(items) if key=="join"=>{let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();for (i,v) in items.iter().enumerate(){let t=v.text();if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))},
             Val::Node(i) if key=="hasAttribute"=>Ok(Val::Bool(self.dom.nodes[i].attr(&first).is_some())),
             _=>Err("unsupported method".into())
+        }
+    }
+    fn builtin(&mut self,namespace:&str,depth:usize)->R<Val>{
+        let method=self.property()?;let args=self.args(depth)?;
+        if args.len()!=1{return Err("builtin requires exactly one argument".into())}
+        let v=&args[0];
+        match (namespace,method.as_str()){
+            ("JSON","parse")=>json::parse(&v.text()),
+            ("JSON","stringify")=>json::stringify(v),
+            ("Array","isArray")=>Ok(Val::Bool(matches!(v,Val::Array(_)))),
+            ("Object","keys"|"values"|"entries")=>{
+                let pairs:Vec<(String,Val)>=match v{
+                    Val::Object(o)=>{let mut keys:Vec<_>=o.keys().collect();keys.sort();keys.into_iter().map(|k|(k.clone(),o[k].clone())).collect()},
+                    Val::Array(a)=>a.iter().enumerate().map(|(i,v)|(i.to_string(),v.clone())).collect(),
+                    _=>return Err("unsupported Object input".into())
+                };
+                Ok(Val::Array(Arc::new(pairs.into_iter().map(|(k,v)|match method.as_str(){"keys"=>Val::Text(k),"values"=>v,_=>Val::Array(Arc::new(vec![Val::Text(k),v]))}).collect())))
+            },
+            _=>Err("unsupported builtin".into())
         }
     }
     fn primary(&mut self,depth:usize)->R<Val>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
@@ -270,7 +301,11 @@ impl<'a> Parser<'a>{
         }else if head=="document"&&self.ts.get(self.pos+1)==Some(&Token::Id("addEventListener".into())){
             self.property()?;self.expect('(')?;let event=self.expr(0,0)?.text();self.expect(',')?;let name=self.callback()?;self.expect(')')?;
             if event!="DOMContentLoaded"{return Err("unsupported document event".into())}
-            self.call(&name,vec![])?;
+            if !self.vm.functions.contains_key(&name){return Err("unknown event callback".into())}
+            if self.vm.loading&&self.vm.ready_callbacks.len()<16{self.vm.ready_callbacks.push(name);}
+            else if self.vm.loading{return Err("ready callback limit".into())}
+            // Standalone interpreter calls retain the existing immediate-event behavior.
+            else{self.call(&name,vec![])?;}
         }else if head=="document"&&self.ts.get(self.pos+1)==Some(&Token::Id("title".into())){
             self.property()?;self.expect('=')?;let v=self.expr(0,0)?.text();
             self.dom.set_title(&v)?;
@@ -322,9 +357,13 @@ impl Runtime{
         let now=Instant::now();let Some(i)=self.timers.iter().position(|(at,_)|*at<=now)else{return false};
         let (_,name)=self.timers.remove(i);self.execute(dom,&format!("{name}();"));true
     }
+    pub fn begin_loading(&mut self){self.loading=true;self.ready_callbacks.clear();}
+    pub fn finish_loading(&mut self,dom:&mut Dom){self.loading=false;for callback in std::mem::take(&mut self.ready_callbacks){self.execute(dom,&format!("{callback}();"));}}
     pub fn inline_scripts(&mut self,dom:&mut Dom){
+        self.begin_loading();
         let scripts:Vec<String>=dom.nodes.iter().enumerate().filter(|(i,n)|dom.tag(*i)=="script"&&n.attr("src").is_none()&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(8).map(|(i,_)|dom.text_content(i)).collect();
         for code in scripts{self.execute(dom,&code);}
+        self.finish_loading(dom);
     }
     pub fn execute(&mut self,dom:&mut Dom,code:&str){if let Err(e)=self.run(dom,code){self.skipped+=1;self.last_error=Some(e);}else{self.last_error=None;}
     }
@@ -373,6 +412,17 @@ mod tests{
         let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
         vm.run(&mut d,"let a;let b={};let c=typeof missing;let n=2;n*=3;document.getElementById('out').textContent=typeof a+' '+typeof b.x+' '+c+' '+(a==null)+' '+(a===null)+' '+(2=='2')+' '+n;").unwrap();
         assert_eq!(super::super::layout(&d,&[])[0].text,"undefined undefined undefined true false true 6");
+    }
+    #[test] fn json_and_collections(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,r#"let o=JSON.parse('{"a":[2,4,6],"b":true}');let keys=Object.keys(o);let part=o.a.slice(1);let ok=Array.isArray(part)&&part.includes(6);document.getElementById('out').textContent=keys.join(',')+' '+JSON.stringify(part)+' '+ok;"#).unwrap();
+        assert_eq!(super::super::layout(&d,&[])[0].text,"a,b [4,6] true");
+        assert!(vm.run(&mut d,"document.getElementById('out').textContent='changed';let invalid=JSON.parse('[1,]');").is_err());
+        assert_eq!(super::super::layout(&d,&[])[0].text,"a,b [4,6] true");
+    }
+    #[test] fn ready_after_all_scripts(){
+        let mut d=Dom::parse("<p id='out'>old</p><script>document.addEventListener('DOMContentLoaded',function(){document.getElementById('out').textContent=late;});</script><script>let late='ready';</script>");
+        let mut vm=Runtime::default();vm.inline_scripts(&mut d);assert_eq!(super::super::layout(&d,&[])[0].text,"ready");assert_eq!(vm.skipped,0);
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

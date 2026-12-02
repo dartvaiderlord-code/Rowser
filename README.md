@@ -1,4 +1,4 @@
-# Rowser 0.10.0
+# Rowser 0.11.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.10-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.11-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -21,3 +21,6 @@ APK: Actions → Build Android APK → Artifacts → rowser-0.10-android-arm64.
 - Native JS: short-circuit &&, ||, ??; conditional operator; undefined and basic typeof; primitive equality/coercion improvements and compound assignments. No general expression assignments, closures or full ECMA compatibility. Mixing ?? with &&/|| without parentheses is not validated; this is still a subset.
 - CSS: bounded inherited custom properties and var() with fallbacks, basic whitespace preservation. aria-hidden no longer hides visible content. Detached styles are ignored. CSS variables support simple values, not the complete CSS grammar.
 - Lab 6 and regression tests. Engine tests run before SDK installation. Android keyboard unchanged. Google Search remains unverified. No third-party browser/JS engine added.
+
+## 0.11 preview
+Native bounded JSON parser/serializer (no new dependency), Array.isArray, slice/includes/indexOf (single argument for lookup), Object.keys/values/entries (sorted object keys; not ECMAScript insertion ordering), deferred DOMContentLoaded after initial scripts. JSON supports Unicode scalar values and paired surrogate escapes; lone surrogate escapes rejected. JSON revivers/replacers and mutable object aliasing not implemented. The actual embedded lab is tested in CI. Still no Promise/Fetch and no guaranteed Google compatibility. Preview branch is separate from stable main.

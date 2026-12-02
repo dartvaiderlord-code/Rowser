@@ -329,3 +329,22 @@ mod tests{
         assert_eq!(layout(&d,&[])[0].style.color,Some([0,128,0]));
     }
 }
+
+#[cfg(test)]
+mod lab_regression{
+    use super::*;
+    #[test]
+    fn actual_embedded_lab_initializes(){
+        let source=include_str!("browser.rs");
+        let (_,tail)=source.split_once("fn js_demo()->Page{").unwrap();
+        let (_,html)=tail.split_once("r##\"").unwrap();
+        let (html,_)=html.split_once("\"##;").unwrap();
+        let mut d=Dom::parse(html);
+        let mut vm=js::Runtime::default();vm.inline_scripts(&mut d);
+        assert_eq!(vm.skipped,0,"{:?}",vm.last_error);
+        let id=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("json")).unwrap();
+        assert_eq!(d.text_content(id),"JSON: [4,6] / true");
+        let counter=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("counter")).unwrap();
+        vm.run(&mut d,"inc();").unwrap();assert_eq!(d.text_content(counter),"1");
+    }
+}
