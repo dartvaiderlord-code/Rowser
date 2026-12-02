@@ -9,6 +9,10 @@ on:
       - 'preview-*'
 permissions:
   contents: read
+# Superseded pushes on the same preview branch need not build duplicate APKs.
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   android:
     runs-on: ubuntu-24.04
