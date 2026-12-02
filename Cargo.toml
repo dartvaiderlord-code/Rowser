@@ -1,12 +1,13 @@
 [package]
 name = "rowser"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2021"
 [lib]
 crate-type = ["rlib", "cdylib"]
 [dependencies]
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli", "deflate"] }
 url = "2.5"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 [target.'cfg(not(target_os = "android"))'.dependencies]
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
 [target.'cfg(target_os = "android")'.dependencies]
@@ -28,6 +29,7 @@ label = "Rowser"
 theme = "@android:style/Theme.DeviceDefault.NoActionBar"
 [package.metadata.android.application.activity]
 exported = true
+# NativeActivity keyboard resizing is handled by the system where supported.
 [profile.dev]
 debug = 0
 opt-level = 1

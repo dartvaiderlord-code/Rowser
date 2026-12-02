@@ -1,0 +1,77 @@
+//! Small, intentionally incomplete CSS engine (no JS or external browser engine).
+use super::Node;
+#[derive(Debug,Clone,PartialEq)]
+pub struct Style{
+    pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>
+}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None}}}
+pub struct Rule{selector:String,body:String,specificity:u32}
+fn color(s:&str)->Option<[u8;3]>{
+    let s=s.trim().to_ascii_lowercase();
+    if let Some(h)=s.strip_prefix('#'){
+        if !h.is_ascii(){return None}
+        return match h.len(){3=>Some([u8::from_str_radix(&h[0..1],16).ok()?*17,u8::from_str_radix(&h[1..2],16).ok()?*17,u8::from_str_radix(&h[2..3],16).ok()?*17]),
+            6=>Some([u8::from_str_radix(&h[0..2],16).ok()?,u8::from_str_radix(&h[2..4],16).ok()?,u8::from_str_radix(&h[4..6],16).ok()?]),_=>None}
+    }
+    if let Some(rgb)=s.strip_prefix("rgb(").and_then(|x|x.strip_suffix(')')){
+        let v:Vec<_>=rgb.split(',').map(|x|x.trim().parse::<u8>()).collect();if v.len()==3{return Some([v[0].as_ref().ok().copied()?,v[1].as_ref().ok().copied()?,v[2].as_ref().ok().copied()?])}
+    }
+    Some(match s.as_str(){"black"=>[0,0,0],"white"=>[255,255,255],"red"=>[255,0,0],"green"=>[0,128,0],"blue"=>[0,0,255],"gray"|"grey"=>[128,128,128],"yellow"=>[255,255,0],"orange"=>[255,165,0],_=>return None})
+}
+fn px(s:&str)->Option<f32>{
+    let n=s.trim().strip_suffix("px").unwrap_or(s.trim()).parse::<f32>().ok()?;
+    if n.is_finite()&&n>=0.{Some(n.min(2000.))}else{None}
+}
+pub fn declarations(body:&str,st:&mut Style){
+    for part in body.split(';'){
+        let Some((k,v))=part.split_once(':') else{continue};
+        let key=k.trim().to_ascii_lowercase();let val=v.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+        match key.as_str(){
+            "color"=>if let Some(c)=color(&val){st.color=Some(c)},
+            "background"|"background-color"=>if let Some(c)=color(&val){st.background=Some(c)}else if val=="transparent"{st.background=None},
+            "font-size"=>if let Some(n)=px(&val){st.size=n.clamp(8.,80.)},
+            "font-weight"=>st.bold=val=="bold"||val=="bolder"||val.parse::<u16>().is_ok_and(|n|n>=600),
+            "font-style"=>st.italic=val=="italic"||val=="oblique",
+            "display"=>st.display=Some(val),
+            "visibility"=>st.hidden=val=="hidden"||val=="collapse",
+            "width"=>st.width=px(&val),"height"=>st.height=px(&val),_=>{}
+        }
+    }
+}
+fn valid(s:&str)->bool{
+    !s.is_empty() && s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'#'|b'*'))
+}
+pub fn parse(input:&str,rules:&mut Vec<Rule>){
+    let mut clean=String::new();let mut rest=input;
+    while let Some(i)=rest.find("/*"){clean.push_str(&rest[..i]);rest=&rest[i+2..];if let Some(j)=rest.find("*/"){rest=&rest[j+2..]}else{rest="";break}}
+    clean.push_str(rest);let mut s=clean.as_str();
+    while let Some(i)=s.find('{'){
+        if rules.len()>=1500{break}
+        let selector=s[..i].trim();let mut depth=1;let mut end=None;
+        for (j,b) in s.as_bytes().iter().enumerate().skip(i+1){match b{b'{'=>depth+=1,b'}'=>{depth-=1;if depth==0{end=Some(j);break}},_=>{}}}
+        let Some(j)=end else{break};let body=&s[i+1..j];s=&s[j+1..];
+        if selector.starts_with('@')||body.contains('{'){continue}
+        for sel in selector.split(',').map(str::trim).filter(|s|valid(s)).take(20){
+            let specificity=sel.matches('#').count() as u32*10000+sel.matches('.').count() as u32*100+u32::from(!sel.starts_with(['#','.','*']));
+            rules.push(Rule{selector:sel.into(),body:body.into(),specificity});
+            if rules.len()>=1500{break}
+        }
+    }
+}
+fn matches(n:&Node,tag:&str,s:&str)->bool{
+    let i=s.find(['.','#']).unwrap_or(s.len());let t=&s[..i];
+    if !t.is_empty()&&t!="*"&&!tag.eq_ignore_ascii_case(t){return false}
+    let mut tail=&s[i..];
+    while !tail.is_empty(){
+        let marker=tail.as_bytes()[0];tail=&tail[1..];let j=tail.find(['.','#']).unwrap_or(tail.len());let v=&tail[..j];tail=&tail[j..];
+        if v.is_empty(){return false}
+        if marker==b'#'&&n.attr("id")!=Some(v){return false}
+        if marker==b'.'&&!n.attr("class").is_some_and(|c|c.split_whitespace().any(|x|x==v)){return false}
+    }true
+}
+pub fn apply(n:&Node,tag:&str,rules:&[Rule],st:&mut Style){
+    let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|matches(n,tag,&r.selector)).collect();
+    applicable.sort_by_key(|(i,r)|(r.specificity,*i));
+    for (_,r) in applicable{declarations(&r.body,st)}
+}
