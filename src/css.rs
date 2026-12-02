@@ -8,7 +8,8 @@ pub struct Style{
     pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32,pub preserve_space:bool,pub variables:Arc<HashMap<String,String>>,pub grid_tracks:Vec<Track>,pub flex_grow:f32,pub row_gap:f32,pub padding_edges:Option<[f32;4]>,pub margin_auto_left:bool,pub margin_auto_right:bool,pub border_box:bool,pub min_width:Option<f32>,pub max_width_percent:Option<f32>
 }
 impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.,preserve_space:false,variables:Arc::new(HashMap::new()),grid_tracks:vec![],flex_grow:0.,row_gap:0.,padding_edges:None,margin_auto_left:false,margin_auto_right:false,border_box:false,min_width:None,max_width_percent:None}}}
-pub struct Rule{selector:String,body:String,specificity:u32}
+pub struct Rule{selector:Option<CompiledSelector>,body:String,specificity:u32}
+struct CompiledSelector{parts:Vec<String>,comb:Vec<char>}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
     if let Some(h)=s.strip_prefix('#'){
@@ -121,7 +122,7 @@ pub fn parse_for(input:&str,rules:&mut Vec<Rule>,width:f32){
             if selector.starts_with('@')||body.contains('{'){continue}
             for sel in selector.split(',').map(str::trim).filter(|s|valid(s)).take(20){
                 let specificity=sel.matches('#').count() as u32*10000+(sel.matches('.').count()+sel.matches('[').count()+sel.matches(':').count()) as u32*100+sel.split_whitespace().filter(|s|s.starts_with(|c:char|c.is_ascii_alphabetic())).count() as u32;
-                rules.push(Rule{selector:sel.into(),body:body.into(),specificity});if rules.len()>=1500{break}
+                rules.push(Rule{selector:CompiledSelector::parse(sel),body:body.into(),specificity});if rules.len()>=1500{break}
             }
         }
     }walk(&clean,rules,width,0)
@@ -167,8 +168,9 @@ fn compound(d:&Dom,i:usize,mut s:&str,depth:usize)->bool{
         }
     }true
 }
-pub fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
-    if !valid(s){return false}
+impl CompiledSelector{
+    fn parse(s:&str)->Option<Self>{
+    if !valid(s){return None}
     // Tokenize combinators only outside quoted attribute and pseudo arguments.
     let mut parts=Vec::<&str>::new();let mut comb=Vec::<char>::new();let mut start=0;let mut nesting=0i32;let mut quote=None;let mut pending=' ';
     for (k,ch) in s.char_indices(){
@@ -181,24 +183,29 @@ pub fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
         }
     }
     let t=s[start..].trim();if !t.is_empty(){if !parts.is_empty(){comb.push(pending)}parts.push(t)}
-    if parts.is_empty()||parts.len()>12||nesting!=0||quote.is_some(){return false}
-    fn match_at(d:&Dom,i:usize,parts:&[&str],comb:&[char],k:usize,budget:&mut usize)->bool{
+    if parts.is_empty()||parts.len()>12||nesting!=0||quote.is_some(){return None}
+    Some(Self{parts:parts.into_iter().map(str::to_owned).collect(),comb})
+    }
+    fn matches(&self,d:&Dom,i:usize)->bool{
+    fn match_at(d:&Dom,i:usize,parts:&[String],comb:&[char],k:usize,budget:&mut usize)->bool{
         if *budget==0{return false}*budget-=1;
-        if !compound(d,i,parts[k],0){return false}if k==0{return true}
+        if !compound(d,i,&parts[k],0){return false}if k==0{return true}
         match comb[k-1]{
             '>'=>d.nodes[i].parent.is_some_and(|p|match_at(d,p,parts,comb,k-1,budget)),
             '+'|'~'=>{let sib=siblings(d,i);let Some(pos)=sib.iter().position(|&j|j==i)else{return false};if comb[k-1]=='+'{pos>0&&match_at(d,sib[pos-1],parts,comb,k-1,budget)}else{sib[..pos].iter().rev().any(|&j|match_at(d,j,parts,comb,k-1,budget))}},
             _=>{let mut p=d.nodes[i].parent;while let Some(j)=p{if match_at(d,j,parts,comb,k-1,budget){return true}if *budget==0{break}p=d.nodes[j].parent}false}
         }
-    }match_at(d,i,&parts,&comb,parts.len()-1,&mut 128)
+    }match_at(d,i,&self.parts,&self.comb,self.parts.len()-1,&mut 128)
+    }
 }
+pub fn selector_matches(d:&Dom,i:usize,s:&str)->bool{CompiledSelector::parse(s).is_some_and(|selector|selector.matches(d,i))}
+pub fn sort_rules(rules:&mut [Rule]){rules.sort_by_key(|r|r.specificity);}
 pub fn apply(d:&Dom,i:usize,rules:&[Rule],st:&mut Style){
-    let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|selector_matches(d,i,&r.selector)).collect();
-    applicable.sort_by_key(|(i,r)|(r.specificity,*i));
+    let applicable:Vec<_>=rules.iter().filter(|r|r.selector.as_ref().is_some_and(|selector|selector.matches(d,i))).collect();
     // Collect the winning custom properties before resolving any var() uses.
     let inline=d.nodes[i].attr("style");
     for important in [false,true]{
-        for body in applicable.iter().map(|(_,r)|r.body.as_str()).chain(inline){
+        for body in applicable.iter().map(|r|r.body.as_str()).chain(inline){
             for part in body.split(';').filter(|p|p.trim_end().ends_with("!important")==important){
                 if let Some((k,v))=part.split_once(':'){
                     let k=k.trim();let v=v.trim().trim_end_matches("!important").trim();
@@ -207,8 +214,26 @@ pub fn apply(d:&Dom,i:usize,rules:&[Rule],st:&mut Style){
             }
         }
     }
-    for (_,r) in &applicable{for part in r.body.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
+    for r in &applicable{for part in r.body.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
     if let Some(inline)=d.nodes[i].attr("style"){for part in inline.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
-    for (_,r) in &applicable{for part in r.body.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}
+    for r in &applicable{for part in r.body.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}
     if let Some(inline)=d.nodes[i].attr("style"){for part in inline.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}
+}
+
+#[cfg(test)]
+mod prepared_selector_tests{
+    use super::*;
+    #[test] fn combinators_attributes_and_cascade(){
+        let d=Dom::parse("<section><p id='x' class='a' data-key='a > b'>one</p><p class='b'>two</p><p class='b'>three</p></section>");
+        let ids:Vec<_>=d.document_order().into_iter().filter(|&i|d.tag(i)=="p").collect();
+        let selectors=[("section > p[data-key='a > b']",vec![true,false,false]),("#x + .b",vec![false,true,false]),("#x ~ .b",vec![false,true,true]),("section p:nth-child(odd)",vec![true,false,true]),("p:not(.a)",vec![false,true,true])];
+        for (s,expected) in selectors{
+            let prepared=CompiledSelector::parse(s).unwrap();
+            assert_eq!(ids.iter().map(|&i|prepared.matches(&d,i)).collect::<Vec<_>>(),expected);
+        }
+        let mut rules=vec![];parse_for("#x{color:red}p{color:green}.a{color:blue}p{color:black}p{font-size:20px!important}",&mut rules,400.);
+        sort_rules(&mut rules);
+        let mut a=Style::default();apply(&d,ids[0],&rules,&mut a);assert_eq!(a.color,Some([255,0,0]));assert_eq!(a.size,20.);
+        let mut b=Style::default();apply(&d,ids[1],&rules,&mut b);assert_eq!(b.color,Some([0,0,0]));
+    }
 }

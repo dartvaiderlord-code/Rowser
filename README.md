@@ -1,4 +1,4 @@
-# Rowser 0.26.0
+# Rowser 0.27.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.26-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.27-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -79,3 +79,7 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.26 preview
 - Opt-in HTTPS Web Storage: localStorage shared across browser tabs and persisted to a separate profile JSON file; sessionStorage per tab, survives navigation within that tab but not closing it. Origin includes scheme/host/port, based on final document URL. Storage disabled by default and requires JS enabled and reload. getItem/setItem/removeItem/clear/key/length, string conversion, insertion order, missing key null. 32 KiB UTF-8 per origin, 64 keys, 32 origins per bank. No property-style access, storage events, cross-process synchronization or encryption; do not store secrets. Clear current site's local/session data via menu; active scripts can write again. Transaction snapshots use Arc copy-on-write, locks acquired local then session, commit only successful scripts/microtasks/network completions. Writes to disk only on revision change, session never persisted. Bounded synchronous disk write on UI thread; write failures indicated and retried at five-second intervals without busy-looping; transactional snapshots released after successful commit. No new dependencies; real-device persistence and performance not benchmarked. Existing JS fuel and other limits retained.
+
+## 0.27 preview
+- Cached render plan of contiguous row ranges and visible-content flag rebuilt only on layout changes, not every frame. No vector allocation per row on every redraw. Page layout width tracked across async navigation, resize and reload. Offscreen images keep their layout space but defer GPU texture upload and painting until visible. Existing decoded image limits and texture lifetime remain; not full list virtualization. UI menu shows block/row/texture counts for diagnostics.
+- CSS combinator selectors are tokenized once per stylesheet parse; rules sorted once in stable specificity order instead of per element. Existing supported selector matching semantics and cascade preserved. Tests check old/new row equivalence, 1,200 rows, attribute/combinator selectors and cascade. No dependencies added. Device FPS/RAM gains not measured; text widgets are still laid out on each frame. Includes the previous 0.26 persistence retry fix, whose separate CI result was not yet available at branching.

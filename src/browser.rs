@@ -1,13 +1,14 @@
 use eframe::egui;
-use crate::engine::{Dom,Block,layout};
+use crate::engine::{Dom,Block,layout,render_plan::RenderPlan};
+use std::ops::Range;
 use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy,storage};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.26.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.27.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
-struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
+struct Page{url:String,base:String,title:String,blocks:Vec<Block>,plan:RenderPlan,layout_width:f32,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
-    fn home()->Self{let d=Dom::parse(HOME);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks:layout(&d,&[]),pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default(),net_jobs:vec![]}}
+    fn home()->Self{let d=Dom::parse(HOME);let blocks=layout(&d,&[]);let plan=RenderPlan::new(&blocks);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks,plan,layout_width:400.,pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default(),net_jobs:vec![]}}
 }
 fn resolve(base:&str,raw:&str)->Option<Url>{
     Url::parse(raw).or_else(|_|Url::parse(base).and_then(|u|u.join(raw))).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none())
@@ -22,7 +23,7 @@ fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
 fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
     let mut url=fetch_url(document,base,&request.target)?;
     let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.26.0").build().map_err(|_|"Fetch client error")?;
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.27.0").build().map_err(|_|"Fetch client error")?;
     let deadline=Instant::now()+Duration::from_secs(5);
     let mut redirects=0usize;
     loop{
@@ -66,6 +67,7 @@ fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchRes
     }
 }
 impl Page{
+    fn relayout(&mut self,width:f32){self.blocks=crate::engine::layout_for(&self.dom,&self.styles,width);self.plan=RenderPlan::new(&self.blocks);self.layout_width=width;}
     fn poll_fetch(&mut self)->bool{
         let mut changed=false;let mut i=0;
         while i<self.net_jobs.len(){
@@ -97,7 +99,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.26.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.27.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32,banks:Option<(storage::SharedBank,storage::SharedBank)>)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -121,7 +123,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.26.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.27.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -171,7 +173,8 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
             }
         }
     }
-    Ok(Page{url,base,title:d.title(),blocks,pictures,dom:d,styles,vm,net_jobs:vec![]})
+    let plan=RenderPlan::new(&blocks);
+    Ok(Page{url,base,title:d.title(),blocks,plan,layout_width:viewport,pictures,dom:d,styles,vm,net_jobs:vec![]})
 }
 fn target(s:&str)->String{
     let s=s.trim();
@@ -193,6 +196,7 @@ impl Tab{
     pub fn new(local_bank:storage::SharedBank)->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false,viewport:400.,storage_enabled:false,local_bank,session_bank:Default::default()}}
     fn commit(&mut self,mut p:Page,history:Option<usize>){
         if !self.storage_enabled||!self.scripts{p.vm.disable_storage();}
+        if (p.layout_width-self.viewport).abs()>2.{p.relayout(self.viewport);}
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
     }
@@ -215,7 +219,7 @@ fn rgb(c:[u8;3])->egui::Color32{egui::Color32::from_rgb(c[0],c[1],c[2])}
 impl Tab{
     fn draw(&mut self,ctx:&egui::Context,tab_id:u64){
         let width=ctx.screen_rect().width().max(100.);
-        if (self.viewport-width).abs()>2.{self.viewport=width;self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,width);}
+        if (self.viewport-width).abs()>2.{self.viewport=width;self.page.relayout(width);}
         if let Some(rx)=&self.pending{
             match rx.try_recv(){
                 Ok(result)=>{self.pending=None;let h=self.pending_history.take().and_then(|(_,h)|h);match result{Ok(p)=>self.commit(p,h),Err(e)=>{self.error=e;self.address=if self.page.url=="about:home"{String::new()}else{self.page.url.clone()};}}},
@@ -227,14 +231,14 @@ impl Tab{
             if self.pending.is_none()&&self.page.vm.has_fetch_work(){
                 for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
                 if self.page.poll_fetch(){
-                    self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();
+                    self.page.relayout(self.viewport);self.page.title=self.page.dom.title();
                     for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}
                 }
                 if self.page.vm.has_fetch_work(){ctx.request_repaint_after(Duration::from_millis(100));}
             }
             if self.page.vm.next_timer().is_some_and(|at|at<=Instant::now()){
                 for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
-                if self.page.vm.poll_timer(&mut self.page.dom){self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
+                if self.page.vm.poll_timer(&mut self.page.dom){self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
             }
             if let Some(at)=self.page.vm.next_timer(){ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
         }
@@ -279,6 +283,7 @@ impl Tab{
                 if ui.button("История").clicked(){self.show_history=!self.show_history;}
                 if ui.button("Тест JavaScript").clicked(){self.menu=false;self.open("about:js".into(),None);}
                 ui.small(format!("JS: выполнено {}, пропущено {}",self.page.vm.executed,self.page.vm.skipped));
+                ui.small(format!("Layout: {} блоков, {} строк, {} текстур",self.page.blocks.len(),self.page.plan.rows.len(),self.textures.len()));
                 if let Some(e)=&self.page.vm.last_error{ui.small(format!("JS: {e}"));}
                 if let Some(log)=self.page.vm.log.last(){ui.small(format!("Console: {log}"));}
                 ui.horizontal_wrapped(|ui|{
@@ -335,8 +340,6 @@ impl Tab{
             if done{match field{EditTarget::Address=>self.open(self.address.clone(),None),EditTarget::Field(i)=>submit=Some(i)}}
         }
         let mut clicked=None;
-        let mut rows:Vec<Vec<usize>>=vec![];
-        for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.last().and_then(|r|r.first()).is_none_or(|&j|self.page.blocks[j].boxes.iter().map(|x|x.id).ne(b.boxes.iter().map(|x|x.id))){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
         let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;let last_query=self.last_query.as_deref();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
             ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1_f32,egui::Color32::from_gray(180));
@@ -357,26 +360,26 @@ impl Tab{
                 let blocked=google&&(u.path().contains("/httpservice/retry/")||u.path()=="/search"&&page.blocks.len()<8);
                 if blocked{ui.group(|ui|{ui.label("Google требует возможности, которые Rowser пока не поддерживает.");if let Some(q)=last_query{if ui.button("Искать тот же запрос через HTML-поиск").clicked(){clicked=Some(search_url(q).to_string());}}});ui.add_space(8.);}
             }
-            if page.blocks.is_empty() || !page.blocks.iter().any(|b|!b.text.trim().is_empty()||b.control.is_some()||b.image.is_some()){
+            if !page.plan.has_content{
                 ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser поддерживает лишь небольшой поднабор JavaScript.");
                 if let Ok(u)=Url::parse(&page.url){if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){if ui.button("Повторить запрос через HTML-поиск").clicked(){clicked=Some(search_url(&q).to_string());}}}
                 if ui.button("На главную").clicked(){clicked=Some("about:home".into());}
             }
             egui::ScrollArea::vertical().id_salt(page_id).show(ui,|ui|{
-                draw_boxes(ui,&rows,&page.blocks,0,zoom,&mut |ui,row|{
-                    let first=&page.blocks[row[0]];
-                    let top=first.style.margin_top*zoom;let bottom=page.blocks[*row.last().unwrap()].style.margin_bottom*zoom;
+                draw_boxes(ui,&page.plan.rows,&page.blocks,0,zoom,&mut |ui,row|{
+                    let first=&page.blocks[row.start];
+                    let top=first.style.margin_top*zoom;let bottom=page.blocks[row.end-1].style.margin_bottom*zoom;
                     if top>0.{ui.add_space(top);}
                     let center=first.style.align.as_deref()==Some("center");let right=matches!(first.style.align.as_deref(),Some("right"|"end"));
                     ui.horizontal_wrapped(|ui|{
                         if (center||right)&&first.cell_width.is_none(){
-                            let estimated: f32=row.iter().map(|&i|{let b=&page.blocks[i];if b.control.is_some(){220.}else if let Some(k)=&b.image{b.style.width.or_else(||page.pictures.get(k).map(|p|p.size[0] as f32)).unwrap_or(80.)*zoom}else{(b.text.chars().count() as f32*b.style.size*zoom*0.52).min(ui.available_width())}}).sum();
+                            let estimated: f32=row.clone().map(|i|{let b=&page.blocks[i];if b.control.is_some(){220.}else if let Some(k)=&b.image{b.style.width.or_else(||page.pictures.get(k).map(|p|p.size[0] as f32)).unwrap_or(80.)*zoom}else{(b.text.chars().count() as f32*b.style.size*zoom*0.52).min(ui.available_width())}}).sum();
                             let free=(ui.available_width()-estimated-8.).max(0.);ui.add_space(if center{free/2.}else{free});
                         }
                         if !first.cell_tracks.is_empty(){ui.spacing_mut().item_spacing.x=first.cell_gap*zoom;}
                         let available=(ui.available_width()-2.).max(1.);
-                        let widths=crate::engine::geometry::widths(&first.cell_tracks,available,first.cell_gap*zoom,zoom);
-                        for &i in row{
+                        let widths=if first.cell_tracks.is_empty(){Vec::new()}else{crate::engine::geometry::widths(&first.cell_tracks,available,first.cell_gap*zoom,zoom)};
+                        for i in row.clone(){
                             let b=&page.blocks[i];
                             let mut draw=|ui:&mut egui::Ui|{
                             if let Some(id)=b.control {
@@ -409,11 +412,15 @@ impl Tab{
                             }
                             if let Some(raw)=&b.image{
                                 if let Some(pic)=page.pictures.get(raw){
-                                    let tex=textures.entry(raw.clone()).or_insert_with(||ctx.load_texture(raw,egui::ColorImage::from_rgba_unmultiplied(pic.size,&pic.rgba),egui::TextureOptions::LINEAR));
                                     let w=(b.style.width.unwrap_or(pic.size[0] as f32)*zoom).clamp(1.,ui.available_width().max(1.));
                                     let h=b.style.height.map(|h|h*zoom).unwrap_or(w*pic.size[1] as f32/pic.size[0] as f32).clamp(1.,1000.);
-                                    let r=ui.add(egui::Image::new((tex.id(),egui::vec2(w,h))).sense(egui::Sense::click()));
-                                    if r.clicked(){clicked=b.link.clone();}
+                                    // Preserve the image's space while skipping GPU upload/painting offscreen.
+                                    let (rect,response)=ui.allocate_exact_size(egui::vec2(w,h),egui::Sense::click());
+                                    if ui.is_rect_visible(rect){
+                                        let tex=textures.entry(raw.clone()).or_insert_with(||ctx.load_texture(raw,egui::ColorImage::from_rgba_unmultiplied(pic.size,&pic.rgba),egui::TextureOptions::LINEAR));
+                                        ui.painter().image(tex.id(),rect,egui::Rect::from_min_max(egui::pos2(0.,0.),egui::pos2(1.,1.)),egui::Color32::WHITE);
+                                    }
+                                    if response.clicked(){clicked=b.link.clone();}
                                 }else if !b.text.is_empty()&&b.text!="SVG"{ui.weak(&b.text);}
                                 return
                             }
@@ -441,7 +448,7 @@ impl Tab{
                 if let Some(code)=self.page.dom.nodes.get(id).and_then(|n|n.attr("onclick")).map(str::to_owned){
                     for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
                     match self.page.vm.run(&mut self.page.dom,&code){
-                        Ok(())=>{self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}self.error.clear();},
+                        Ok(())=>{self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}self.error.clear();},
                         Err(e)=>self.error=format!("JS: {e}")
                     }
                 }
@@ -560,7 +567,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 22</title><body><h1>JavaScript Lab 22</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 23</title><body><h1>JavaScript Lab 23</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -603,20 +610,21 @@ fn js_demo()->Page{
     document.getElementById('class-demo').textContent='Classes: '+classResult;
     async function labAsync(){let v=await Promise.resolve(20);return v+22;}
     labAsync().then(v=>{document.getElementById('async-await').textContent='Async/await: '+v;});
-    console.log('JS Lab 22 ready');
+    console.log('JS Lab 23 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
-    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures,dom,styles:vec![],vm,net_jobs:vec![]}
+    let blocks=layout(&dom,&[]);let plan=RenderPlan::new(&blocks);
+    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks,plan,layout_width:400.,pictures,dom,styles:vec![],vm,net_jobs:vec![]}
 }
 
-fn draw_boxes<F:FnMut(&mut egui::Ui,&[usize])>(ui:&mut egui::Ui,rows:&[Vec<usize>],blocks:&[Block],depth:usize,zoom:f32,draw:&mut F){
+fn draw_boxes<F:FnMut(&mut egui::Ui,&Range<usize>)>(ui:&mut egui::Ui,rows:&[Range<usize>],blocks:&[Block],depth:usize,zoom:f32,draw:&mut F){
     let mut at=0;
     while at<rows.len(){
-        let first=&blocks[rows[at][0]];
+        let first=&blocks[rows[at].start];
         let Some(spec)=first.boxes.get(depth)else{draw(ui,&rows[at]);at+=1;continue};
         let mut end=at+1;
-        while end<rows.len()&&blocks[rows[end][0]].boxes.get(depth).is_some_and(|s|s.id==spec.id){end+=1;}
+        while end<rows.len()&&blocks[rows[end].start].boxes.get(depth).is_some_and(|s|s.id==spec.id){end+=1;}
         let s=&spec.style;
         ui.add_space(s.margin_top*zoom);
         let geometry=crate::engine::geometry::box_geometry(ui.available_width(),zoom,s);

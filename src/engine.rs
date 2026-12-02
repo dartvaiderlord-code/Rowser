@@ -92,6 +92,8 @@ mod css;
 pub use css::Style;
 #[path="geometry.rs"]
 pub mod geometry;
+#[path="render_plan.rs"]
+pub mod render_plan;
 #[path="forms.rs"]
 pub mod forms;
 #[path="js.rs"]
@@ -262,6 +264,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
             for c in &n.children { if let Kind::Text(t)=&dom.nodes[*c].kind {css::parse_for(t,&mut rules,viewport);} }
         }
     }
+    css::sort_rules(&mut rules);
     fn walk(d:&Dom,i:usize,mut st:Style,link:Option<String>,rules:&[css::Rule],out:&mut Vec<Block>,nl:&mut bool) {
         if out.len()>=5000{return}
         let n=&d.nodes[i];
