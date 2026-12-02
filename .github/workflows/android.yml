@@ -18,6 +18,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - name: Test engine
+        run: rustc --edition 2021 --test src/engine.rs -o /tmp/engine-tests && /tmp/engine-tests
       - name: Install SDK and NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -29,8 +31,6 @@ jobs:
           echo "ANDROID_NDK_ROOT=$SDK_ROOT/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Install APK packager
         run: cargo install cargo-apk --version 0.10.0 --locked
-      - name: Test engine
-        run: rustc --edition 2021 --test src/engine.rs -o /tmp/engine-tests && /tmp/engine-tests
       - name: Build signed debug APK
         run: cargo apk build --lib
       - name: Verify APK signature and native library
@@ -43,6 +43,6 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.9-android-arm64
+          name: rowser-0.10-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error

@@ -1,11 +1,13 @@
 //! Small, intentionally incomplete CSS engine (no JS or external browser engine).
 use super::{Node,Dom};
+use std::collections::HashMap;
+use std::sync::Arc;
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
-    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32,pub preserve_space:bool,pub variables:Arc<HashMap<String,String>>
 }
-impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.}}}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.,preserve_space:false,variables:Arc::new(HashMap::new())}}}
 pub struct Rule{selector:String,body:String,specificity:u32}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
@@ -23,11 +25,26 @@ fn px(s:&str)->Option<f32>{
     let n=s.trim().strip_suffix("px").unwrap_or(s.trim()).parse::<f32>().ok()?;
     if n.is_finite()&&n>=0.{Some(n.min(2000.))}else{None}
 }
+fn expand_vars(input:&str,vars:&HashMap<String,String>,depth:usize,stack:&mut Vec<String>)->Option<String>{
+    if depth>8||input.len()>2048{return None}
+    let mut rest=input;let mut out=String::new();
+    while let Some(i)=rest.find("var("){
+        out.push_str(&rest[..i]);let tail=&rest[i+4..];let mut nesting=1;let mut end=None;let mut comma=None;
+        for (j,ch) in tail.char_indices(){match ch{'('=>nesting+=1,')'=>{nesting-=1;if nesting==0{end=Some(j);break}},',' if nesting==1&&comma.is_none()=>comma=Some(j),_=>{}}}
+        let end=end?;let name=tail[..comma.unwrap_or(end)].trim();
+        if !name.starts_with("--"){return None}
+        let found=if stack.iter().any(|s|s==name){None}else{stack.push(name.into());let v=vars.get(name).and_then(|v|expand_vars(v,vars,depth+1,stack));stack.pop();v};
+        let value=found.or_else(||comma.and_then(|k|expand_vars(tail[k+1..end].trim(),vars,depth+1,stack)))?;
+        out.push_str(&value);if out.len()>2048{return None}rest=&tail[end+1..];
+    }
+    out.push_str(rest);if out.len()>2048{None}else{Some(out)}
+}
 pub fn declarations(body:&str,st:&mut Style){
     for part in body.split(';'){
         let Some((k,v))=part.split_once(':') else{continue};
-        let key=k.trim().to_ascii_lowercase();let val=v.trim().trim_end_matches("!important").trim().to_ascii_lowercase();
+        let key=k.trim().to_ascii_lowercase();if key.starts_with("--"){continue}let raw=v.trim().trim_end_matches("!important").trim();let expanded=if raw.contains("var("){let Some(v)=expand_vars(raw,&st.variables,0,&mut vec![])else{continue};v}else{raw.to_owned()};let val=expanded.to_ascii_lowercase();
         match key.as_str(){
+            "white-space"=>st.preserve_space=matches!(val.as_str(),"pre"|"pre-wrap"|"break-spaces"),
             "color"=>if let Some(c)=color(&val){st.color=Some(c)},
             "background"|"background-color"=>if let Some(c)=color(&val){st.background=Some(c)}else if val=="transparent"{st.background=None},
             "font-size"=>{let n=if let Some(v)=val.strip_suffix("rem"){v.parse::<f32>().ok().map(|v|v*16.)}else if let Some(v)=val.strip_suffix("em"){v.parse::<f32>().ok().map(|v|v*st.size)}else if let Some(v)=val.strip_suffix("%"){v.parse::<f32>().ok().map(|v|v*st.size/100.)}else{px(&val)};if let Some(n)=n.filter(|n|n.is_finite()){st.size=n.clamp(8.,80.)}},
@@ -114,7 +131,7 @@ fn compound(d:&Dom,i:usize,mut s:&str,depth:usize)->bool{
     let n=&d.nodes[i];let k=s.find(['.','#','[',':']).unwrap_or(s.len());let tag=&s[..k];
     if !tag.is_empty()&&tag!="*"&&!d.tag(i).eq_ignore_ascii_case(tag){return false}s=&s[k..];
     while !s.is_empty(){
-        let marker=s.as_bytes()[0];s=&s[1..];
+        let marker=s.as_bytes()[0];if !matches!(marker,b'.'|b'#'|b'['|b':'){return false}s=&s[1..];
         if marker==b'['{let Some(k)=s.find(']')else{return false};if !attr_match(n,&s[..k]){return false}s=&s[k+1..];continue}
         let k=s.find(['.','#','[',':','(']).unwrap_or(s.len());let key=&s[..k];s=&s[k..];if key.is_empty(){return false}
         match marker{
@@ -167,6 +184,18 @@ pub fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
 pub fn apply(d:&Dom,i:usize,rules:&[Rule],st:&mut Style){
     let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|selector_matches(d,i,&r.selector)).collect();
     applicable.sort_by_key(|(i,r)|(r.specificity,*i));
+    // Collect the winning custom properties before resolving any var() uses.
+    let inline=d.nodes[i].attr("style");
+    for important in [false,true]{
+        for body in applicable.iter().map(|(_,r)|r.body.as_str()).chain(inline){
+            for part in body.split(';').filter(|p|p.trim_end().ends_with("!important")==important){
+                if let Some((k,v))=part.split_once(':'){
+                    let k=k.trim();let v=v.trim().trim_end_matches("!important").trim();
+                    if k.starts_with("--")&&k.len()<=128&&v.len()<=1024&&(st.variables.len()<64||st.variables.contains_key(k)){Arc::make_mut(&mut st.variables).insert(k.into(),v.into());}
+                }
+            }
+        }
+    }
     for (_,r) in &applicable{for part in r.body.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
     if let Some(inline)=d.nodes[i].attr("style"){for part in inline.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
     for (_,r) in &applicable{for part in r.body.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}

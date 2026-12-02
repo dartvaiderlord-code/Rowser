@@ -187,8 +187,8 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{layout_for(dom,external,
 pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
     let mut rules=Vec::new();
     for sheet in external { css::parse_for(sheet,&mut rules,viewport); }
-    for n in &dom.nodes {
-        if matches!(&n.kind, Kind::Element{tag,..} if tag=="style"){
+    for (i,n) in dom.nodes.iter().enumerate() {
+        if dom.connected(i)&&matches!(&n.kind, Kind::Element{tag,..} if tag=="style"){
             for c in &n.children { if let Kind::Text(t)=&dom.nodes[*c].kind {css::parse_for(t,&mut rules,viewport);} }
         }
     }
@@ -197,11 +197,11 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
         let n=&d.nodes[i];
         match &n.kind {
             Kind::Text(t)=>{
-                let text=t.split_whitespace().collect::<Vec<_>>().join(" ");
+                let text=if st.preserve_space{t.clone()}else{t.split_whitespace().collect::<Vec<_>>().join(" ")};
                 if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
             }
             Kind::Element{tag,href}=>{
-                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
+                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some(){return}
                 let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form");
                 let mut link=link;
                 match tag.as_str() {
@@ -214,6 +214,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                     "br"|"hr"=>{*nl=true;return;}, _=>{}
                 }
                 st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;st.padding=0.;st.flex_row=true;st.grid_cols=0;st.border_width=0.;st.border_color=None;st.radius=0.;st.max_width=None;st.width_percent=None;st.margin_left=0.;st.margin_right=0.;st.gap=0.;st.background=None;
+                if tag=="pre"{st.preserve_space=true;}
                 css::apply(d,i,rules,&mut st);
                 if let Some(a)=n.attr("align"){if matches!(a,"left"|"center"|"right"){st.align=Some(a.into());}}
                 if tag=="center"{st.align=Some("center".into());block=true;}
@@ -319,6 +320,10 @@ mod tests{
         let m=layout_for(&d,&[],400.);let w=layout_for(&d,&[],800.);assert_eq!(m[0].style.color,Some([255,0,0]));assert_eq!(m[1].style.color,Some([0,0,255]));assert_eq!(m[0].style.size,24.);assert_eq!(w[0].style.size,16.);
     }
     #[test] fn important(){let d=Dom::parse("<style>p{color:red!important}</style><p style='color:blue'>X</p>");assert_eq!(layout(&d,&[])[0].style.color,Some([255,0,0]));}
+    #[test] fn css_variables_and_pre(){
+        let d=Dom::parse("<html><style>:root{--Tone:#123456;--size:22px} p{color:var(--Tone);font-size:var(--size)} .fallback{color:var(--missing, red)} .cycle{--a:var(--b);--b:var(--a);color:var(--a, blue)}</style><body><p aria-hidden='true'>A</p><p class='fallback'>B</p><p class='cycle'>C</p><pre>one  two\nthree</pre></body></html>");
+        let b=layout(&d,&[]);assert_eq!(b[0].style.color,Some([18,52,86]));assert_eq!(b[0].style.size,22.);assert_eq!(b[1].style.color,Some([255,0,0]));assert_eq!(b[2].style.color,Some([0,0,255]));assert_eq!(b[3].text,"one  two\nthree");
+    }
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");
         assert_eq!(layout(&d,&[])[0].style.color,Some([0,128,0]));
