@@ -90,6 +90,8 @@ impl Dom {
 #[path="css.rs"]
 mod css;
 pub use css::Style;
+#[path="geometry.rs"]
+pub mod geometry;
 #[path="js.rs"]
 pub mod js;
 #[path="svg.rs"]
@@ -231,7 +233,7 @@ impl Dom {
 pub struct BoxSpec{pub id:usize,pub style:Style}
 #[derive(Debug,Clone,PartialEq)]
 pub struct Block {
-    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>, pub event:Option<usize>,pub boxes:Vec<BoxSpec>,pub cell_width:Option<f32>,pub cell_gap:f32
+    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>, pub event:Option<usize>,pub boxes:Vec<BoxSpec>,pub cell_width:Option<f32>,pub cell_gap:f32,pub cell_tracks:Vec<geometry::Track>,pub cell_index:usize
 }
 pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{layout_for(dom,external,400.)}
 pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
@@ -248,7 +250,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
         match &n.kind {
             Kind::Text(t)=>{
                 let text=if st.preserve_space{t.clone()}else{t.split_whitespace().collect::<Vec<_>>().join(" ")};
-                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
+                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;}
             }
             Kind::Element{tag,href}=>{
                 if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some(){return}
@@ -263,7 +265,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                     "a"=>{st.color=Some([40,112,210]);link=href.clone();},
                     "br"|"hr"=>{*nl=true;return;}, _=>{}
                 }
-                st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;st.padding=0.;st.flex_row=true;st.grid_cols=0;st.border_width=0.;st.border_color=None;st.radius=0.;st.max_width=None;st.width_percent=None;st.margin_left=0.;st.margin_right=0.;st.gap=0.;st.background=None;
+                st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;st.padding=0.;st.flex_row=true;st.grid_cols=0;st.border_width=0.;st.border_color=None;st.radius=0.;st.max_width=None;st.width_percent=None;st.margin_left=0.;st.margin_right=0.;st.gap=0.;st.background=None;st.grid_tracks.clear();st.flex_grow=0.;st.row_gap=0.;st.padding_edges=None;st.margin_auto_left=false;st.margin_auto_right=false;st.border_box=false;st.min_width=None;st.max_width_percent=None;
                 if tag=="pre"{st.preserve_space=true;}
                 css::apply(d,i,rules,&mut st);
                 if let Some(a)=n.attr("align"){if matches!(a,"left"|"center"|"right"){st.align=Some(a.into());}}
@@ -279,35 +281,42 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                     let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
                     if typ=="hidden"{return}
                     let label=if tag=="button" { n.children.iter().filter_map(|j|if let Kind::Text(t)=&d.nodes[*j].kind{Some(t.as_str())}else{None}).collect::<Vec<_>>().join(" ") } else { n.attr("placeholder").or_else(||n.attr("value")).unwrap_or("").into() };
-                    out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i),event:n.attr("onclick").map(|_|i),boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;return;
+                    out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i),event:n.attr("onclick").map(|_|i),boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;return;
                 }
                 if tag=="svg"{
-                    out.push(Block{text:"SVG".into(),style:st,link,image:Some(format!("rowser-inline-svg:{i}")),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;return;
+                    out.push(Block{text:"SVG".into(),style:st,link,image:Some(format!("rowser-inline-svg:{i}")),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;return;
                 }
                 if tag=="img" {
                     if st.width.is_none(){st.width=n.attr("width").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
                     if st.height.is_none(){st.height=n.attr("height").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
-                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
+                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;}
                     return;
                 }
-                if tag=="li"&&!st.no_marker{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
-                let mut cell=0usize;
+                if tag=="li"&&!st.no_marker{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;}
                 let mut children:Vec<(usize,usize)>=vec![];
                 for child in &n.children{
                     let before=out.len();
                     walk(d,*child,st.clone(),link.clone(),rules,out,nl);
                     if out.len()>before{children.push((before,out.len()));}
-                    if out.len()==before+1{
-                        if (st.display.as_deref()==Some("flex")&&st.flex_row&&cell>0)||(st.display.as_deref()==Some("grid")&&st.grid_cols>1&&cell%st.grid_cols!=0){out[before].new_line=false;}
-                        cell+=1;
-                    }else if out.len()>before{cell=0;}
+
                 }
-                // Equal-width simple cells; complex children retain their ordinary block flow.
-                if (st.display.as_deref()==Some("grid")&&st.grid_cols>1||st.display.as_deref()==Some("flex")&&st.flex_row)&&!children.is_empty()&&children.iter().all(|(a,b)|b-a==1&&out[*a].boxes.is_empty()){
-                    let cols=if st.display.as_deref()==Some("grid"){st.grid_cols}else{children.len().min(6)};
-                    if cols>1{for (j,(a,_)) in children.iter().enumerate(){out[*a].new_line=j%cols==0;out[*a].cell_width=Some(1./cols as f32);out[*a].cell_gap=st.gap;}}
-                }
-                let decorated=block&&!matches!(tag.as_str(),"body"|"html"|"#document")&&(st.background.is_some()||st.border_width>0.||st.padding>0.||st.width.is_some()||st.width_percent.is_some()||st.max_width.is_some()||st.margin_left>0.||st.margin_right>0.||st.height.is_some());
+                // Only simple, single-block cells use track layout. Nested boxes keep normal flow.
+                let grid=st.display.as_deref()==Some("grid")&&!st.grid_tracks.is_empty();
+                let flex=st.display.as_deref()==Some("flex")&&st.flex_row;
+                let table=tag=="tr";
+                if (grid||flex||table)&&!children.is_empty()&&children.iter().all(|(a,b)|b-a==1&&out[*a].boxes.is_empty()&&out[*a].cell_tracks.is_empty()){
+                    let cols=if grid{st.grid_tracks.len()}else{children.len().min(6)};
+                    let tracks=if grid{st.grid_tracks.clone()}else if flex&&children.len()<=6&&children.iter().any(|(a,_)|out[*a].style.flex_grow>0.){
+                        children.iter().map(|(a,_)|geometry::Track::Fr(out[*a].style.flex_grow.max(0.01))).collect()
+                    }else{vec![geometry::Track::Fr(1.);cols]};
+                    if cols>0{
+                        for (j,(a,_)) in children.iter().enumerate(){
+                            out[*a].new_line=j%cols==0;out[*a].cell_width=Some(1./cols as f32);out[*a].cell_gap=st.gap;out[*a].cell_tracks=tracks.clone();out[*a].cell_index=j%cols;
+                            if j%cols==cols-1&&j+1<children.len(){out[*a].style.margin_bottom=out[*a].style.margin_bottom.max(st.row_gap);}
+                        }
+                    }
+                }else if grid||flex||table{for (a,_) in &children{out[*a].new_line=true;}}
+                let decorated=block&&!matches!(tag.as_str(),"body"|"html"|"#document")&&(st.background.is_some()||st.border_width>0.||st.padding>0.||st.padding_edges.is_some_and(|p|p.iter().any(|&n|n>0.))||st.width.is_some()||st.width_percent.is_some()||st.max_width.is_some()||st.max_width_percent.is_some()||st.min_width.is_some()||st.margin_auto_left||st.margin_auto_right||st.margin_left>0.||st.margin_right>0.||st.height.is_some());
                 if decorated&&out.len()>start{
                     let spec=BoxSpec{id:i,style:st.clone()};
                     for item in &mut out[start..]{if item.boxes.len()<12{item.boxes.insert(0,spec.clone());}}
@@ -359,6 +368,18 @@ mod tests{
         let b=layout(&d,&[]);assert_eq!(b[0].boxes[0].id,b[1].boxes[0].id);
         assert_eq!(b[0].boxes[0].style.border_width,2.);assert_eq!(b[0].boxes[0].style.width_percent,Some(80.));
         assert_eq!(b[2].cell_width,Some(0.5));assert!(!b[3].new_line);
+    }
+    #[test] fn weighted_tracks_and_box_styles(){
+        let d=Dom::parse("<div style='display:grid;grid-template-columns:80px 1fr 2fr;gap:6px 10px'><span>A</span><span>B</span><span>C</span><span>D</span></div><div style='display:flex'><span style='flex-grow:1'>E</span><span style='flex-grow:3'>F</span></div><div style='width:100px;max-width:80%;padding:2px 4px 6px 8px;margin:10px auto;box-sizing:border-box'>G</div>");
+        let b=layout(&d,&[]);assert_eq!(b.len(),7);
+        assert_eq!(b[0].cell_tracks,vec![geometry::Track::Px(80.),geometry::Track::Fr(1.),geometry::Track::Fr(2.)]);
+        assert_eq!(b[2].cell_index,2);assert_eq!(b[2].style.margin_bottom,6.);assert!(b[3].new_line);
+        assert_eq!(b[4].cell_tracks,vec![geometry::Track::Fr(1.),geometry::Track::Fr(3.)]);
+        let s=&b[6].boxes[0].style;assert_eq!(s.padding_edges,Some([2.,4.,6.,8.]));assert!(s.margin_auto_left&&s.margin_auto_right&&s.border_box);assert_eq!(s.max_width_percent,Some(80.));
+    }
+    #[test] fn table_cells(){
+        let d=Dom::parse("<table><tr><td>A</td><td>B</td></tr><tr><td>C</td><td>D</td></tr></table>");
+        let b=layout(&d,&[]);assert_eq!(b.len(),4);assert!(b[0].new_line&&!b[1].new_line&&b[2].new_line&&!b[3].new_line);assert_eq!(b[0].cell_tracks.len(),2);
     }
     #[test] fn optional_tags_and_attributes(){
         let d=Dom::parse("<ul><li data-x='a'>A<li>B</ul><select><option value=a>A<option value=b selected>B</select><p>one<div>two</div>");

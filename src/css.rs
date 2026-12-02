@@ -1,13 +1,13 @@
 //! Small, intentionally incomplete CSS engine (no JS or external browser engine).
-use super::{Node,Dom};
+use super::{Node,Dom,geometry::{self,Track}};
 use std::collections::HashMap;
 use std::sync::Arc;
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
-    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32,pub preserve_space:bool,pub variables:Arc<HashMap<String,String>>
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32,pub preserve_space:bool,pub variables:Arc<HashMap<String,String>>,pub grid_tracks:Vec<Track>,pub flex_grow:f32,pub row_gap:f32,pub padding_edges:Option<[f32;4]>,pub margin_auto_left:bool,pub margin_auto_right:bool,pub border_box:bool,pub min_width:Option<f32>,pub max_width_percent:Option<f32>
 }
-impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.,preserve_space:false,variables:Arc::new(HashMap::new())}}}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.,preserve_space:false,variables:Arc::new(HashMap::new()),grid_tracks:vec![],flex_grow:0.,row_gap:0.,padding_edges:None,margin_auto_left:false,margin_auto_right:false,border_box:false,min_width:None,max_width_percent:None}}}
 pub struct Rule{selector:String,body:String,specificity:u32}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
@@ -39,6 +39,10 @@ fn expand_vars(input:&str,vars:&HashMap<String,String>,depth:usize,stack:&mut Ve
     }
     out.push_str(rest);if out.len()>2048{None}else{Some(out)}
 }
+fn sides<T:Copy>(values:&[T])->Option<[T;4]>{
+    match values{[a]=>Some([*a;4]),[a,b]=>Some([*a,*b,*a,*b]),[a,b,c]=>Some([*a,*b,*c,*b]),[a,b,c,d]=>Some([*a,*b,*c,*d]),_=>None}
+}
+fn percent(s:&str)->Option<f32>{s.strip_suffix('%')?.parse::<f32>().ok().filter(|n|n.is_finite()&&*n>=0.).map(|n|n.min(100.))}
 pub fn declarations(body:&str,st:&mut Style){
     for part in body.split(';'){
         let Some((k,v))=part.split_once(':') else{continue};
@@ -54,23 +58,30 @@ pub fn declarations(body:&str,st:&mut Style){
             "visibility"=>st.hidden=val=="hidden"||val=="collapse",
             "width"=>{st.width=px(&val);st.width_percent=val.strip_suffix('%').and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()).map(|v|v.clamp(1.,100.));},
             "height"=>st.height=px(&val),
-            "max-width"=>st.max_width=px(&val),
+            "max-width"=>{if val=="none"{st.max_width=None;st.max_width_percent=None;}else if let Some(n)=px(&val){st.max_width=Some(n);st.max_width_percent=None;}else if let Some(n)=percent(&val){st.max_width=None;st.max_width_percent=Some(n);}},
+            "min-width"=>if let Some(n)=px(&val){st.min_width=Some(n)},
+            "box-sizing"=>if matches!(val.as_str(),"border-box"|"content-box"){st.border_box=val=="border-box"},
             "border-radius"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.radius=n.min(40.)},
             "border-width"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.border_width=n.min(8.)},
             "border-color"=>st.border_color=color(&val),
             "border-style"=>if val=="none"||val=="hidden"{st.border_width=0.}else if st.border_width==0.{st.border_width=1.},
             "border"=>{if val=="none"||val=="0"{st.border_width=0.}else{for v in val.split_whitespace(){if let Some(n)=px(v){st.border_width=n.min(8.)}else if let Some(c)=color(v){st.border_color=Some(c)}else if v=="solid"&&st.border_width==0.{st.border_width=1.}}}},
-            "gap"|"column-gap"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.gap=n.min(32.)},
-            "margin-left"=>if let Some(n)=px(&val){st.margin_left=n.min(60.)},
-            "margin-right"=>if let Some(n)=px(&val){st.margin_right=n.min(60.)},
+            "gap"=>{let v:Vec<_>=val.split_whitespace().map(px).collect::<Option<Vec<_>>>().unwrap_or_default();if v.len()==1||v.len()==2{st.row_gap=v[0].min(32.);st.gap=v.get(1).copied().unwrap_or(v[0]).min(32.);}},
+            "column-gap"=>if let Some(n)=px(&val){st.gap=n.min(32.)},
+            "row-gap"=>if let Some(n)=px(&val){st.row_gap=n.min(32.)},
+            "margin-left"=>{if val=="auto"{st.margin_auto_left=true;st.margin_left=0.}else if let Some(n)=px(&val){st.margin_auto_left=false;st.margin_left=n.min(60.)}},
+            "margin-right"=>{if val=="auto"{st.margin_auto_right=true;st.margin_right=0.}else if let Some(n)=px(&val){st.margin_auto_right=false;st.margin_right=n.min(60.)}},
             "text-align"=>if matches!(val.as_str(),"left"|"center"|"right"|"start"|"end"){st.align=Some(val)},
-            "padding"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.padding=n.min(40.)},
+            "padding"=>{let v:Vec<_>=val.split_whitespace().map(px).collect::<Option<Vec<_>>>().unwrap_or_default();if let Some(a)=sides(&v){st.padding=a[0].min(40.);st.padding_edges=Some(a.map(|n|n.min(40.)));}},
+            "padding-top"|"padding-right"|"padding-bottom"|"padding-left"=>if let Some(n)=px(&val){let mut a=st.padding_edges.unwrap_or([st.padding;4]);let i=match key.as_str(){"padding-top"=>0,"padding-right"=>1,"padding-bottom"=>2,_=>3};a[i]=n.min(40.);st.padding_edges=Some(a);},
             "list-style"|"list-style-type"=>st.no_marker=val=="none",
             "flex-direction"=>st.flex_row=matches!(val.as_str(),"row"|"row-reverse"),
-            "grid-template-columns"=>{st.grid_cols=if let Some(s)=val.strip_prefix("repeat("){s.split(',').next().and_then(|v|v.trim().parse::<usize>().ok()).unwrap_or(0).min(6)}else{val.split_whitespace().count().min(6)}},
+            "grid-template-columns"=>if let Some(t)=geometry::tracks(&val){st.grid_cols=t.len();st.grid_tracks=t;}else if val=="none"{st.grid_cols=0;st.grid_tracks.clear();},
+            "flex-grow"|"flex"=>if let Some(n)=val.split_whitespace().next().and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>=0.){st.flex_grow=n.min(100.);},
             "margin-top"=>if let Some(n)=px(&val){st.margin_top=n.min(60.)},
             "margin-bottom"=>if let Some(n)=px(&val){st.margin_bottom=n.min(60.)},
-            "margin"=>{let v:Vec<_>=val.split_whitespace().collect();if let Some(n)=v.first().and_then(|s|px(s)){st.margin_top=n.min(60.);st.margin_bottom=v.get(2).and_then(|s|px(s)).unwrap_or(n).min(60.);}},
+            "margin"=>{let v:Vec<_>=val.split_whitespace().map(|s|if s=="auto"{Some((0.,true))}else{px(s).map(|n|(n.min(60.),false))}).collect::<Option<Vec<_>>>().unwrap_or_default();if let Some(a)=sides(&v){st.margin_top=a[0].0;st.margin_right=a[1].0;st.margin_bottom=a[2].0;st.margin_left=a[3].0;st.margin_auto_right=a[1].1;st.margin_auto_left=a[3].1;}},
+
             _=>{}
         }
     }

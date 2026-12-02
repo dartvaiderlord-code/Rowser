@@ -3,7 +3,7 @@ use crate::engine::{Dom,Block,layout};
 use crate::engine::js::{FetchRequest,FetchResponse};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.18.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.19.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
@@ -22,7 +22,7 @@ fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
 fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
     let url=fetch_url(document,base,&request.target)?;
     let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.18.0").build().map_err(|_|"Fetch client error")?;
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.19.0").build().map_err(|_|"Fetch client error")?;
     let response=client.get(url).timeout(Duration::from_secs(5)).send().map_err(|_|"Fetch network error")?;
     let status=response.status();
     if status.is_redirection(){return Err("Fetch redirects are disabled".into())}
@@ -65,7 +65,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.18.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.19.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -88,7 +88,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.18.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.19.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -337,7 +337,9 @@ impl Tab{
                             let estimated: f32=row.iter().map(|&i|{let b=&page.blocks[i];if b.control.is_some(){220.}else if let Some(k)=&b.image{b.style.width.or_else(||page.pictures.get(k).map(|p|p.size[0] as f32)).unwrap_or(80.)*zoom}else{(b.text.chars().count() as f32*b.style.size*zoom*0.52).min(ui.available_width())}}).sum();
                             let free=(ui.available_width()-estimated-8.).max(0.);ui.add_space(if center{free/2.}else{free});
                         }
-                        let available=ui.available_width();
+                        if !first.cell_tracks.is_empty(){ui.spacing_mut().item_spacing.x=first.cell_gap*zoom;}
+                        let available=(ui.available_width()-2.).max(1.);
+                        let widths=crate::engine::geometry::widths(&first.cell_tracks,available,first.cell_gap*zoom,zoom);
                         for &i in row{
                             let b=&page.blocks[i];
                             let mut draw=|ui:&mut egui::Ui|{
@@ -386,8 +388,8 @@ impl Tab{
                             if let Some(l)=&b.link{if ui.link(t).clicked(){clicked=Some(l.clone())}}else if let Some(id)=b.event{if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked(){run_event=Some(id);}}else{ui.label(t);}
                             };
                             if let Some(f)=b.cell_width{
-                                let gap=b.cell_gap.max(ui.spacing().item_spacing.x);
-                                let w=((available+gap)*f-gap-2.).max(20.);
+                                let gap=b.cell_gap*zoom;
+                                let w=widths.get(b.cell_index).copied().unwrap_or(((available+gap)*f-gap).max(1.)).max(1.);
                                 ui.allocate_ui_with_layout(egui::vec2(w,0.),egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(w);draw(ui);});
                             }else{draw(ui);}
                         }
@@ -518,7 +520,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 14</title><body><h1>JavaScript Lab 14</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальный HTTPS GET на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 15</title><body><h1>JavaScript Lab 15</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальный HTTPS GET на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -554,7 +556,7 @@ fn js_demo()->Page{
     let demo=document.createElement('div');let firstText=document.createTextNode('B');demo.appendChild(firstText);demo.insertBefore(document.createTextNode('A'),firstText);
     document.getElementById('items').appendChild(demo);
     document.getElementById('dom-api').textContent='DOM API: '+demo.textContent+' / '+demo.childNodes.length;
-    console.log('JS Lab 14 ready');
+    console.log('JS Lab 15 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
@@ -570,19 +572,18 @@ fn draw_boxes<F:FnMut(&mut egui::Ui,&[usize])>(ui:&mut egui::Ui,rows:&[Vec<usize
         while end<rows.len()&&blocks[rows[end][0]].boxes.get(depth).is_some_and(|s|s.id==spec.id){end+=1;}
         let s=&spec.style;
         ui.add_space(s.margin_top*zoom);
-        let full=ui.available_width().max(1.);
-        let outer=(full-(s.margin_left+s.margin_right)*zoom).max(1.);
-        let width=s.width.map(|v|v*zoom).or_else(||s.width_percent.map(|v|outer*v/100.)).unwrap_or(outer).min(s.max_width.map(|v|v*zoom).unwrap_or(outer)).clamp(1.,outer);
-        let pad=(s.padding*zoom).round().clamp(0.,40.) as i8;
+        let geometry=crate::engine::geometry::box_geometry(ui.available_width(),zoom,s);
+        let edges=s.padding_edges.unwrap_or([s.padding;4]).map(|n|(n*zoom).round().clamp(0.,100.) as i8);
+        let pad=egui::Margin{top:edges[0],right:edges[1],bottom:edges[2],left:edges[3]};
         let border=(s.border_width*zoom).clamp(0.,8.);
-        let offset=if s.align.as_deref()==Some("center"){(outer-width)/2.}else{0.};
         ui.horizontal(|ui|{
-            ui.add_space(s.margin_left*zoom+offset);
+            ui.spacing_mut().item_spacing.x=0.;
+            ui.add_space(geometry.offset);
             let fill=s.background.map(rgb).unwrap_or(egui::Color32::TRANSPARENT);
-            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(border,s.border_color.map(rgb).unwrap_or(egui::Color32::GRAY))).corner_radius((s.radius*zoom).round().clamp(0.,40.) as u8).inner_margin(egui::Margin::same(pad)).show(ui,|ui|{
-                let inner=(width-2.*(pad as f32+border)).max(1.);
+            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(border,s.border_color.map(rgb).unwrap_or(egui::Color32::GRAY))).corner_radius((s.radius*zoom).round().clamp(0.,40.) as u8).inner_margin(pad).show(ui,|ui|{
+                let inner=(geometry.width-edges[1] as f32-edges[3] as f32-2.*border).max(1.);
                 ui.set_width(inner);
-                if let Some(h)=s.height{ui.set_min_height((h*zoom-2.*(pad as f32+border)).clamp(0.,1200.));}
+                if let Some(h)=s.height{let padding=if s.border_box{edges[0] as f32+edges[2] as f32+2.*border}else{0.};ui.set_min_height((h*zoom-padding).clamp(0.,1200.));}
                 draw_boxes(ui,&rows[at..end],blocks,depth+1,zoom,draw);
             });
         });
