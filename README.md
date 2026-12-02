@@ -1,4 +1,4 @@
-# Rowser 0.23.0
+# Rowser 0.24.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.23-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.24-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -69,3 +69,7 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.23 preview
 - Explicit object prototypes, Object.create/getPrototypeOf/setPrototypeOf/hasOwn, bounded prototype lookup and cycle rejection. Ordinary objects have no built-in Object.prototype. Object.keys/values/entries and JSON omit nonenumerable class methods. Basic class declarations, new, constructor, instance methods, this, lexical this for arrows, instanceof, extends with inherited default constructor. No explicit derived constructors/super, static/private fields, accessors, class expressions, ordinary function constructors or full ECMAScript property descriptors. Prototype methods and constructor cycles participate in transaction-boundary GC. Regression tests cover property inheritance, own keys, cycles/rollback, class calls, lexical this and GC; actual Lab 19 verifies class result. No new dependencies.
+
+## 0.24 preview
+- Resumable async function declarations and anonymous async function expressions. Whole-statement await, single variable declaration/assignment with await, return await; resumes via FIFO Promise reactions (including primitive values) with saved token position and lexical environment. No replay or blocking network wait. Explicit throws and rejected awaits reject the returned promise. Suspended frames participate in GC. Tests cover order, multiple awaits, synthetic Fetch completion across transactions, rejection, return await, fatal rollback and actual Lab 20.
+- Deliberately restricted subset: no async arrows/methods, top-level await, await nested inside expressions/loops/try blocks, destructuring, or full ECMAScript async semantics. Internal resource/policy errors remain fatal to the current transaction. Existing bounds apply; no new dependencies. Real Android network behavior still needs verification.

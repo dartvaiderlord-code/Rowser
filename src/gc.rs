@@ -22,7 +22,8 @@ fn reaction(r:&Reaction,work:&mut Vec<Mark>){
         },
         Reaction::Finally{target,callback}=>{work.push(Mark::Promise(*target));work.push(Mark::Function(callback.clone()));},
         Reaction::Preserve{target,original}=>{work.push(Mark::Promise(*target));result(original,work);},
-        Reaction::Aggregate{target,..}=>work.push(Mark::Promise(*target))
+        Reaction::Aggregate{target,..}=>work.push(Mark::Promise(*target)),
+        Reaction::Resume(frame)=>{work.push(Mark::Promise(frame.target));work.push(Mark::Environment(frame.locals));for token in frame.body.iter(){if let Token::Id(name)=token{if name.starts_with("$callback"){work.push(Mark::Function(name.clone()));}}}}
     }
 }
 impl Runtime{

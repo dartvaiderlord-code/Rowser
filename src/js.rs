@@ -8,6 +8,9 @@ use std::time::{Instant,Duration};
 use std::collections::{HashMap,VecDeque};
 #[path="gc.rs"]
 mod gc;
+#[path="async_js.rs"]
+mod async_js;
+use async_js::{AsyncFrame,AwaitDestination};
 #[derive(Clone,Debug,PartialEq)]
 enum Token{Id(String),Str(String),Num(f64),P(char),Op(String),End}
 type R<T>=Result<T,String>;
@@ -44,7 +47,7 @@ impl Val{
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
 }
 #[derive(Clone)]
-struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>,arrow:bool,prototype:Option<usize>}
+struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>,arrow:bool,prototype:Option<usize>,async_fn:bool}
 #[derive(Clone)]
 struct Environment{vars:HashMap<String,Val>,parent:Option<usize>,captured:bool}
 #[derive(Clone)]
@@ -52,7 +55,8 @@ enum Reaction{
     Then{target:usize,fulfilled:Option<String>,rejected:Option<String>},
     Finally{target:usize,callback:String},
     Preserve{target:usize,original:Result<Val,Val>},
-    Aggregate{target:usize,index:usize}
+    Aggregate{target:usize,index:usize},
+    Resume(AsyncFrame)
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum AggregateMode{All,Race,AllSettled}
@@ -95,7 +99,7 @@ impl<'a> Parser<'a>{
         if self.vm.functions.len()>=64{return Err("function limit".into())}
         let n=self.vm.next_callback;self.vm.next_callback=n.checked_add(1).ok_or("callback ID limit")?;let name=format!("$callback{n}");
         if let Some(i)=self.locals{self.vm.environments[i].as_mut().ok_or("invalid environment")?.captured=true;}
-        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals,arrow:false,prototype:None});Ok(name)
+        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals,arrow:false,prototype:None,async_fn:false});Ok(name)
     }
     fn params(&mut self)->R<Vec<String>>{
         self.expect('(')?;let mut params=vec![];
@@ -179,6 +183,11 @@ impl<'a> Parser<'a>{
             if self.vm.environments.len()>=128{return Err("environment limit".into())}
             let i=self.vm.environments.len();self.vm.environments.push(Some(env));i
         };
+        if f.async_fn{
+            let target=self.vm.new_promise()?;
+            self.resume_async(AsyncFrame{target,locals,body:Arc::new(f.body),pos:0,destination:AwaitDestination::Discard},None)?;
+            return Ok(Val::Promise(target))
+        }
         let result={
             let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:true};
             p.program().map(|_|p.returned.take().unwrap_or(Val::Undefined))
@@ -441,7 +450,7 @@ impl<'a> Parser<'a>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=if let Some((params,end))=self.arrow_header(){self.pos=end;let body=self.arrow_body(depth)?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.arrow=true;Val::Function(name)}else{match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"new"=>{let name=self.id()?;let args=self.args(depth)?;if matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){self.error_value(&name,args)?}else{self.construct(&name,args)?}},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"await"=>return Err("await requires a supported standalone async statement".into()),"async"=>{if self.id()? !="function"{return Err("only async function expressions are supported".into())}let params=self.params()?;let body=self.capture('{','}')?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.async_fn=true;Val::Function(name)},"new"=>{let name=self.id()?;let args=self.args(depth)?;if matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){self.error_value(&name,args)?}else{self.construct(&name,args)?}},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
@@ -468,6 +477,8 @@ impl<'a> Parser<'a>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         if let Some((_,end))=self.arrow_header(){self.pos=end;self.arrow_body(depth)?;return Ok(())}
         match self.next(){
+            Token::Id(s) if s=="await"=>return Err("await requires a supported standalone async statement".into()),
+            Token::Id(s) if s=="async"=>{if self.id()? !="function"{return Err("unsupported async expression".into())}self.params()?;self.capture('{','}')?;},
             Token::Id(s) if s=="function"=>{self.params()?;self.capture('{','}')?;},
             Token::Id(s) if s=="new"=>{self.id()?;self.expect('(')?;if !self.eat(')'){loop{self.skip_expr(depth+1,0)?;if self.eat(')'){break}self.expect(',')?;}}},
             Token::Id(s) if s=="typeof"=>self.skip_primary(depth+1)?,
@@ -659,13 +670,16 @@ impl<'a> Parser<'a>{
         if head=="class"{self.class_statement()?;return Ok(())}
         else if head=="try"{self.try_statement()?;return Ok(())}
         else if head=="throw"{let value=self.expr(0,0)?;if self.peek()!=&Token::End{self.expect(';')?;}return self.raise(value)}
-        else if head=="function"{
+        else if head=="await"{return Err("await requires an async function".into())}
+        else if head=="function"||head=="async"{
+            let async_fn=head=="async";
+            if async_fn&&self.id()? !="function"{return Err("only async function declarations are supported".into())}
             let name=self.id()?;self.expect('(')?;let mut params=vec![];
             if !self.eat(')'){loop{if params.len()>=16{return Err("parameter limit".into())}params.push(self.id()?);if self.eat(')'){break}self.expect(',')?;}}
             let body=self.capture('{','}')?;if self.vm.functions.len()>=64&&!self.vm.functions.contains_key(&name){return Err("function limit".into())}
             if name.starts_with("$callback"){return Err("reserved function name".into())}
-            if self.locals.is_some(){let id=self.register_function(params,body)?;self.assign(name,Val::Function(id),true)?;}
-            else{self.vm.functions.insert(name,Function{params,body,environment:None,arrow:false,prototype:None});}return Ok(())
+            if self.locals.is_some(){let id=self.register_function(params,body)?;self.vm.functions.get_mut(&id).ok_or("unknown function")?.async_fn=async_fn;self.assign(name,Val::Function(id),true)?;}
+            else{self.vm.functions.insert(name,Function{params,body,environment:None,arrow:false,prototype:None,async_fn});}return Ok(())
         }else if head=="for"{
             let (init,test,update)=self.for_parts()?;let body=self.capture('{','}')?;
             self.block(init)?;
@@ -713,7 +727,7 @@ impl<'a> Parser<'a>{
         }else if head=="fetch"&&self.peek()==&Token::P('('){
             self.pos-=1;self.expr(0,0)?;
         }else if self.peek()==&Token::P('('){
-            let args=self.args(0)?;self.call(&head,args)?;
+            self.pos-=1;self.expr(0,0)?;
         }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_)|Val::Function(_))){
             self.collection_statement(&head)?;
         }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_))){
@@ -960,7 +974,8 @@ impl Runtime{
                     Reaction::Preserve{target,original}=>{
                         p.vm.settle_promise(target,if value.is_err(){value}else{original})?;
                     },
-                    Reaction::Aggregate{target,index}=>p.vm.aggregate_result(target,index,value)?
+                    Reaction::Aggregate{target,index}=>p.vm.aggregate_result(target,index,value)?,
+                    Reaction::Resume(frame)=>p.resume_async(frame,Some(value))?
                 }
             }
         }
@@ -1324,6 +1339,36 @@ mod tests{
         vm.run(&mut d,"class Box{constructor(n){this.n=n;}reader(){return ()=>this.n;}}let box=new Box(8);let read=box.reader();box=null;Box=null;").unwrap();
         vm.run(&mut d,"let result=read();").unwrap();assert_eq!(vm.vars.get("result"),Some(&Val::Num(8.)));assert!(!vm.prototypes.is_empty());
         vm.run(&mut d,"read=null;").unwrap();assert!(vm.objects.is_empty());assert!(vm.functions.is_empty());assert!(vm.prototypes.is_empty());assert!(vm.nonenumerable.is_empty());
+    }
+    #[test] fn async_await_order_and_multiple_resumptions(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let order='';async function work(n){order=order+'A';let v=await Promise.resolve(n+1);order=order+'B';v=await v*2;order=order+'C';return v;}let p=work(3);order=order+'0';queueMicrotask(()=>{order=order+'M';});p.then(v=>{order=order+v;});").unwrap();
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("A0BMC8".into())));
+        assert!(vm.environments.iter().all(Option::is_none));
+    }
+    #[test] fn async_fetch_suspends_across_transactions(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();vm.enable_fetch();
+        vm.run(&mut d,"let calls=0;async function load(){let local={n:2};calls++;let r=await fetch('/data');let v=await r.json();document.getElementById('out').textContent=local.n+v.n;return v.n;}let pending=load();").unwrap();
+        assert_eq!(vm.vars.get("calls"),Some(&Val::Num(1.)));assert_eq!(d.text_content(1),"old");
+        let req=vm.take_fetch_requests();assert_eq!(req.len(),1);
+        vm.run(&mut d,"let trash={};trash=null;let result=0;pending.then(v=>{result=v;});").unwrap();
+        assert!(vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":5}".into()})));
+        assert_eq!(d.text_content(1),"7");assert_eq!(vm.vars.get("calls"),Some(&Val::Num(1.)));assert_eq!(vm.vars.get("result"),Some(&Val::Num(5.)));
+        assert!(vm.environments.iter().all(Option::is_none));
+    }
+    #[test] fn async_throw_rejection_and_return_await(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let out='';async function fail(){await Promise.reject('bad');out='never';}fail().catch(e=>{out=out+e;});let f=async function(x){return await Promise.resolve(x+1);};f(5).then(v=>{out=out+v;});async function thrown(){throw 'X';}thrown().catch(e=>{out=out+e;});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Text("Xbad6".into())));
+        vm.run(&mut d,"async function plain(){return 4;}let p=plain();let result=0;p.then(v=>{result=v;});").unwrap();
+        assert_eq!(vm.vars.get("result"),Some(&Val::Num(4.)));
+    }
+    #[test] fn async_fatal_errors_rollback(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();vm.enable_fetch();
+        for code in ["await Promise.resolve(1);","async function bad(){await 1;while(true){}}bad();","async function bad(){let a=1+await Promise.resolve(1);}bad();","async function bad(){try{await 1;}catch(e){}}bad();","async function bad(){await 1;fetch('/x');missing();}bad();"]{
+            assert!(vm.run(&mut d,code).is_err(),"{code}");
+            assert!(vm.take_fetch_requests().is_empty());assert!(vm.promises.is_empty());assert!(vm.environments.is_empty());assert!(vm.functions.is_empty());
+        }
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
