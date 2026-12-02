@@ -1,4 +1,4 @@
-# Rowser 0.21.0
+# Rowser 0.22.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.21-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.22-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -63,3 +63,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.21 preview
 - Native transaction-boundary mark-and-sweep for unreachable arrays, objects (including cycles), settled promises, anonymous functions and captured lexical environments. Monotonic collection/Promise/callback IDs avoid stale identifier reuse. Named global functions, global values, timers, DOM click handlers, ready callbacks and pending promises are roots. Pending promises are conservatively retained; responses and DOM nodes retain existing lifetime limits. No collection during an executing script, and existing per-transaction limits remain. JSON failure restores collection maps and allocation counter. Added regression tests for hundreds of transactions, cycles, closures, timers, event callbacks, pending fetch and stale completion IDs, ready callback order and rollback. No new dependencies. This is not a complete ECMAScript GC.
+
+## 0.22 preview
+- Explicit throw of supported JS values; try/catch (including optional catch binding)/finally, nested handlers, propagation across calls, scoped catch variable and escaping closures, finally completion precedence for return/break/continue/throw. Basic Error/TypeError/RangeError constructor and function forms produce plain name/message objects (no prototype, stack or instanceof). Explicit throws inside Promise reactions reject the next promise. Uncaught throws still roll back the whole transaction. Internal parser, policy, unsupported API and resource-budget failures remain uncatchable and skip finally; this is intentional, not full ECMAScript exceptions. JSON errors remain internal outside Response.json(). Tests for exception flow, closures, promise rejection, fatal error rollback and actual Lab 18. No new dependencies.
