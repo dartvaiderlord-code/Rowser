@@ -53,6 +53,6 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.25-android-arm64
+          name: rowser-0.26-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error

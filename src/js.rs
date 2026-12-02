@@ -12,6 +12,8 @@ mod gc;
 mod async_js;
 #[path="fetch_policy.rs"]
 pub mod fetch_policy;
+#[path="storage.rs"]
+pub mod storage;
 pub use fetch_policy::{FetchRequest,FetchResponse,FetchMethod};
 use async_js::{AsyncFrame,AwaitDestination};
 #[derive(Clone,Debug,PartialEq)]
@@ -42,9 +44,9 @@ fn lex(s:&str)->R<Vec<Token>>{
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(usize),Object(usize),Promise(usize),Response(usize),Headers(usize),Function(String),Null,Undefined}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(usize),Object(usize),Promise(usize),Response(usize),Headers(usize),Storage(bool),Function(String),Null,Undefined}
 impl Val{
-    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Response(_)=>"[object Response]".into(),Self::Headers(_)=>"[object Headers]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
+    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Response(_)=>"[object Response]".into(),Self::Headers(_)=>"[object Headers]".into(),Self::Storage(_)=>"[object Storage]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
     fn truth(&self)->bool{match self{Self::Null|Self::Undefined=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
     fn type_name(&self)->&'static str{match self{Self::Undefined=>"undefined",Self::Num(_)=>"number",Self::Bool(_)=>"boolean",Self::Text(_)=>"string",Self::Function(_)=>"function",_=>"object"}}
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
@@ -72,7 +74,7 @@ enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone)]
 struct ResponseRecord{data:FetchResponse,used:bool}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>,storage_context:Option<storage::Context>,storage_areas:[storage::Area;2]}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow,in_function:bool}
@@ -86,6 +88,7 @@ impl<'a> Parser<'a>{
     fn lookup(&self,name:&str)->R<Val>{
         if let Some(i)=self.binding(name){return self.vm.environments[i].as_ref().and_then(|e|e.vars.get(name)).cloned().ok_or("invalid binding".into())}
         if name=="this"{return Ok(Val::Undefined)}
+        if self.vm.storage_context.is_some()&&matches!(name,"localStorage"|"sessionStorage"){return Ok(Val::Storage(name=="sessionStorage"))}
         self.vm.vars.get(name).cloned().or_else(||self.vm.functions.contains_key(name).then(||Val::Function(name.into()))).ok_or_else(||format!("unknown variable: {name}"))
     }
     fn assign(&mut self,name:String,v:Val,declare:bool)->R<()>{
@@ -317,6 +320,7 @@ impl<'a> Parser<'a>{
             (Val::Node(i),"childNodes")=>{let nodes=self.dom.nodes[i].children.iter().take(128).copied().map(Val::Node).collect();self.vm.new_array(nodes)},
             (Val::Node(i),"firstChild"|"lastChild")=>Ok((if key=="firstChild"{self.dom.nodes[i].children.first()}else{self.dom.nodes[i].children.last()}).copied().map(Val::Node).unwrap_or(Val::Null)),
             (Val::Node(i),"nextSibling"|"previousSibling"|"nextElementSibling"|"previousElementSibling")=>Ok(self.dom.sibling(i,key.starts_with("next"),key.contains("Element")).map(Val::Node).unwrap_or(Val::Null)),
+            (Val::Storage(session),"length") if self.vm.storage_context.is_some()=>Ok(Val::Num(self.vm.storage_areas[session as usize].len() as f64)),
             (Val::Response(id),k)=>{
                 let r=self.vm.responses.get(id).ok_or("invalid response")?;
                 match k{"status"=>Ok(Val::Num(r.data.status as f64)),"ok"=>Ok(Val::Bool((200..300).contains(&r.data.status))),"url"=>Ok(Val::Text(r.data.url.clone())),"bodyUsed"=>Ok(Val::Bool(r.used)),"headers"=>Ok(Val::Headers(id)),"redirected"=>Ok(Val::Bool(r.data.redirected)),_=>Err("unsupported Response property".into())}
@@ -335,6 +339,18 @@ impl<'a> Parser<'a>{
     fn method(&mut self,v:Val,key:&str,a:Vec<Val>)->R<Val>{
         let first=a.first().map(Val::text).unwrap_or_default();
         match v{
+            Val::Storage(session)=>{
+                if self.vm.storage_context.is_none(){return Err("storage disabled".into())}
+                let area=&mut self.vm.storage_areas[session as usize];
+                match (key,a.as_slice()){
+                    ("getItem",[key])=>Ok(area.get(&key.text()).map(|v|Val::Text(v.into())).unwrap_or(Val::Null)),
+                    ("key",[index])=>{let n=index.number()?;Ok(if n.is_finite()&&n>=0.&&n.fract()==0.{area.key(n as usize).map(|v|Val::Text(v.into())).unwrap_or(Val::Null)}else{Val::Null})},
+                    ("setItem",[key,value])=>{area.set(key.text(),value.text())?;Ok(Val::Undefined)},
+                    ("removeItem",[key])=>{area.remove(&key.text());Ok(Val::Undefined)},
+                    ("clear",[])=>{area.clear();Ok(Val::Undefined)},
+                    _=>Err("unsupported Storage method or arguments".into())
+                }
+            },
             Val::Headers(id) if key=="get"||key=="has"=>{
                 let [Val::Text(name)]=a.as_slice()else{return Err("Headers requires one name".into())};
                 let name=name.to_ascii_lowercase();
@@ -536,7 +552,7 @@ impl<'a> Parser<'a>{
     }
     fn binary(op:&str,lhs:Val,rhs:Val)->R<Val>{
         if matches!(op,"=="|"==="|"!="|"!=="){
-            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))|(Val::Response(a),Val::Response(b))|(Val::Headers(a),Val::Headers(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>a==b,(Val::Object(a),Val::Object(b))=>a==b,_=>false};
+            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))|(Val::Response(a),Val::Response(b))|(Val::Headers(a),Val::Headers(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Storage(a),Val::Storage(b))=>a==b,(Val::Array(a),Val::Array(b))=>a==b,(Val::Object(a),Val::Object(b))=>a==b,_=>false};
             let eq=strict||matches!(op,"=="|"!=")&&(matches!((&lhs,&rhs),(Val::Null,Val::Undefined)|(Val::Undefined,Val::Null))||matches!((&lhs,&rhs),(Val::Num(_),Val::Text(_))|(Val::Text(_),Val::Num(_))|(Val::Bool(_),Val::Num(_)|Val::Text(_))|(Val::Num(_)|Val::Text(_),Val::Bool(_)))&&lhs.number()?==rhs.number()?);
             return Ok(Val::Bool(if op.starts_with('!'){!eq}else{eq}))
         }
@@ -761,7 +777,7 @@ impl<'a> Parser<'a>{
             self.pos-=1;self.expr(0,0)?;
         }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_)|Val::Function(_))){
             self.collection_statement(&head)?;
-        }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_)|Val::Headers(_))){
+        }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_)|Val::Headers(_)|Val::Storage(_))){
             self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
@@ -943,6 +959,8 @@ impl Runtime{
             let array=self.new_array(values)?;self.settle_promise(target,Ok(array))?;
         }Ok(())
     }
+    pub fn enable_storage(&mut self,context:storage::Context){self.storage_context=Some(context);}
+    pub fn disable_storage(&mut self){self.storage_context=None;self.storage_areas=Default::default();}
     pub fn enable_fetch(&mut self){self.fetch_enabled=true;}
     pub fn take_fetch_requests(&mut self)->Vec<FetchRequest>{std::mem::take(&mut self.fetch_queue)}
     pub fn has_fetch_work(&self)->bool{!self.fetch_pending.is_empty()}
@@ -950,7 +968,10 @@ impl Runtime{
         let Some(pos)=self.fetch_pending.iter().position(|&p|p==id)else{return false};
         self.fetch_pending.remove(pos);
         let mut state=self.clone();let mut staged=dom.clone();state.fuel=4096;
+        let context=state.storage_context.clone();
         let completed=(||->R<()>{
+            let mut storage=context.as_ref().map(storage::Context::lock).transpose()?;
+            if let Some(tx)=&storage{state.storage_areas=tx.snapshot();}
             let value=match result{
                 Ok(mut r) if r.body.len()<=fetch_policy::BODY_LIMIT&&r.url.len()<=8192&&state.responses.len()<4=>{
                     fetch_policy::sanitize_response_headers(&mut r.headers);
@@ -962,6 +983,7 @@ impl Runtime{
             state.settle_promise(id,value)?;
             let mut p=Parser{ts:vec![Token::End],pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};
             Self::drain_microtasks(&mut p)?;
+            if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
             Ok(())
         })();
         match completed{
@@ -1016,9 +1038,13 @@ impl Runtime{
     pub fn run(&mut self,dom:&mut Dom,source:&str)->R<()>{
         let ts=lex(source)?;
         let mut staged=dom.clone();let mut state=self.clone();state.fuel=4096;
+        let context=state.storage_context.clone();
+        let mut storage=context.as_ref().map(storage::Context::lock).transpose()?;
+        if let Some(tx)=&storage{state.storage_areas=tx.snapshot();}
         let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};p.program()?;
         Self::drain_microtasks(&mut p)?;
         state.collect_garbage(&staged);
+        if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
     pub fn next_timer(&self)->Option<Instant>{self.timers.iter().map(|(at,_)|*at).min()}
@@ -1423,6 +1449,31 @@ mod tests{
             assert!(vm.run(&mut d,source).is_err(),"{source}");
             assert!(vm.take_fetch_requests().is_empty());assert!(!vm.has_fetch_work());assert_eq!(vm.fetch_count,0);
         }
+    }
+    #[test] fn storage_transactions_and_isolation(){
+        let mut d=Dom::parse("<p>test</p>");let local=storage::SharedBank::default();let session=storage::SharedBank::default();
+        let ctx=storage::Context{origin:"https://a.test".into(),local:local.clone(),session:session.clone()};
+        let mut vm=Runtime::default();vm.enable_storage(ctx.clone());
+        vm.run(&mut d,"localStorage.setItem('name','first');sessionStorage.setItem('count',7);let a=localStorage.key(0);let b=sessionStorage.getItem('count');").unwrap();
+        assert_eq!(vm.vars.get("a"),Some(&Val::Text("name".into())));assert_eq!(vm.vars.get("b"),Some(&Val::Text("7".into())));
+        assert!(vm.run(&mut d,"localStorage.setItem('name','bad');sessionStorage.clear();missing();").is_err());
+        let mut other=Runtime::default();other.enable_storage(storage::Context{session:Default::default(),..ctx.clone()});
+        other.run(&mut d,"let a=localStorage.getItem('name');let b=sessionStorage.getItem('count');localStorage.setItem('other','yes');").unwrap();
+        assert_eq!(other.vars.get("a"),Some(&Val::Text("first".into())));assert_eq!(other.vars.get("b"),Some(&Val::Null));
+        vm.run(&mut d,"let fresh=localStorage.getItem('other');let n=localStorage.length;let retained=sessionStorage.getItem('count');").unwrap();
+        assert_eq!(vm.vars.get("fresh"),Some(&Val::Text("yes".into())));assert_eq!(vm.vars.get("n"),Some(&Val::Num(2.)));assert_eq!(vm.vars.get("retained"),Some(&Val::Text("7".into())));
+        other.enable_storage(storage::Context{origin:"https://b.test".into(),..ctx});
+        other.run(&mut d,"let n=localStorage.length;let m=sessionStorage.length;").unwrap();assert_eq!(other.vars.get("n"),Some(&Val::Num(0.)));assert_eq!(other.vars.get("m"),Some(&Val::Num(0.)));
+    }
+    #[test] fn storage_async_commit_and_revocation(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();vm.enable_fetch();
+        let local=storage::SharedBank::default();vm.enable_storage(storage::Context{origin:"https://a.test".into(),local:local.clone(),session:Default::default()});
+        vm.run(&mut d,"let handle=localStorage;fetch('/data').then(r=>r.text()).then(v=>{handle.setItem('data',v);});").unwrap();
+        let id=vm.take_fetch_requests()[0].id;
+        vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://a.test/data".into(),body:"ok".into(),..Default::default()}));
+        assert_eq!(local.lock().unwrap().get("https://a.test").get("data"),Some("ok"));
+        vm.disable_storage();assert!(vm.run(&mut d,"handle.setItem('data','bad');").is_err());
+        assert_eq!(local.lock().unwrap().get("https://a.test").get("data"),Some("ok"));
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

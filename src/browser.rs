@@ -1,9 +1,9 @@
 use eframe::egui;
 use crate::engine::{Dom,Block,layout};
-use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy};
+use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy,storage};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.25.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.26.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
@@ -22,7 +22,7 @@ fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
 fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
     let mut url=fetch_url(document,base,&request.target)?;
     let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.25.0").build().map_err(|_|"Fetch client error")?;
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.26.0").build().map_err(|_|"Fetch client error")?;
     let deadline=Instant::now()+Duration::from_secs(5);
     let mut redirects=0usize;
     loop{
@@ -97,9 +97,9 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.25.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.26.0").build().map_err(|e|e.to_string())
 }
-fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32)->Result<Page,String>{
+fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32,banks:Option<(storage::SharedBank,storage::SharedBank)>)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
     let mut current=u;let mut visited=std::collections::HashSet::new();
     let (url,mut d,base)=loop{
@@ -115,12 +115,13 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
     let mut vm=crate::engine::js::Runtime::default();
     let deadline=Instant::now()+Duration::from_secs(15);
     if scripts{
+        if let Some((local,session))=banks{if let Some(origin)=storage_origin(&url){vm.enable_storage(storage::Context{origin,local,session});}}
         vm.enable_fetch();
         vm.begin_loading();
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.25.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.26.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -186,11 +187,12 @@ fn search_url(query:&str)->Url{
 enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool,light_chrome:bool,viewport:f32
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool,light_chrome:bool,viewport:f32,storage_enabled:bool,local_bank:storage::SharedBank,session_bank:storage::SharedBank
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false,viewport:400.}}
-    fn commit(&mut self,p:Page,history:Option<usize>){
+    pub fn new(local_bank:storage::SharedBank)->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false,viewport:400.,storage_enabled:false,local_bank,session_bank:Default::default()}}
+    fn commit(&mut self,mut p:Page,history:Option<usize>){
+        if !self.storage_enabled||!self.scripts{p.vm.disable_storage();}
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
     }
@@ -206,7 +208,7 @@ impl Tab{
         }
         if self.client.is_none(){match make_client(self.cookies){Ok(c)=>self.client=Some(c),Err(e)=>{self.pending=None;self.pending_history=None;self.error=e;return}}}
         let client=self.client.as_ref().unwrap().clone();
-        let scripts=self.scripts;let viewport=self.viewport;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts,client,viewport));});
+        let scripts=self.scripts;let viewport=self.viewport;let banks=self.storage_enabled.then(||(self.local_bank.clone(),self.session_bank.clone()));std::thread::spawn(move||{let _=tx.send(fetch(t,scripts,client,viewport,banks));});
     }
 }
 fn rgb(c:[u8;3])->egui::Color32{egui::Color32::from_rgb(c[0],c[1],c[2])}
@@ -269,7 +271,9 @@ impl Tab{
             if self.menu{
                 ui.separator();
                 ui.checkbox(&mut self.light_chrome,"Светлая панель браузера");
-                ui.checkbox(&mut self.scripts,"Экспериментальный JS (после обновления страницы)");
+                if ui.checkbox(&mut self.scripts,"Экспериментальный JS (после обновления страницы)").changed()&&!self.scripts{self.page.vm.disable_storage();}
+                if ui.add_enabled(self.pending.is_none(),egui::Checkbox::new(&mut self.storage_enabled,"Web Storage (после обновления страницы)")).changed()&&!self.storage_enabled{self.page.vm.disable_storage();}
+                if ui.add_enabled(self.pending.is_none(),egui::Button::new("Очистить хранилища текущего сайта")).clicked(){if let Some(origin)=storage_origin(&self.page.url){if let Ok(mut bank)=self.local_bank.lock(){let _=bank.put(&origin,Default::default());}if let Ok(mut bank)=self.session_bank.lock(){let _=bank.put(&origin,Default::default());}}}
                 if ui.checkbox(&mut self.cookies,"Cookies в этой вкладке").changed(){self.client=None;}
                 if ui.button("Очистить cookies").clicked(){self.client=None;}
                 if ui.button("История").clicked(){self.show_history=!self.show_history;}
@@ -460,16 +464,18 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
 }
-pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool,prefs:Preferences,path:Option<std::path::PathBuf>,save_error:bool}
+pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool,prefs:Preferences,path:Option<std::path::PathBuf>,save_error:bool,local_bank:storage::SharedBank,storage_path:Option<std::path::PathBuf>,saved_revision:u64}
 impl Browser{
     pub fn new()->Self{
         let data=std::env::var_os("APPDATA").or_else(||std::env::var_os("XDG_CONFIG_HOME")).map(std::path::PathBuf::from).or_else(||std::env::var_os("HOME").map(|p|std::path::PathBuf::from(p).join(".config"))).map(|p|p.join("rowser"));
         Self::with_data(data)
     }
     pub fn with_data(data:Option<std::path::PathBuf>)->Self{
+        let storage_path=data.as_ref().map(|p|p.join("rowser-storage.json"));
+        let local_bank=load_storage(storage_path.as_deref());let saved_revision=local_bank.lock().map(|b|b.revision()).unwrap_or(0);
         let path=data.map(|p|p.join("rowser-settings.json"));
         let prefs=path.as_ref().and_then(|p|std::fs::metadata(p).ok().filter(|m|m.len()<=1_000_000).and_then(|_|std::fs::read(p).ok())).and_then(|v|serde_json::from_slice::<Preferences>(&v).ok()).unwrap_or_default();
-        Self{tabs:vec![Tab::new()],active:0,next_id:1,ids:vec![0],fonts:false,prefs,path,save_error:false}
+        Self{tabs:vec![Tab::new(local_bank.clone())],active:0,next_id:1,ids:vec![0],fonts:false,prefs,path,save_error:false,local_bank,storage_path,saved_revision}
     }
 }
 impl eframe::App for Browser{
@@ -511,7 +517,7 @@ impl eframe::App for Browser{
             });
         });
         if close{self.tabs.remove(self.active);self.ids.remove(self.active);self.active=self.active.min(self.tabs.len()-1);}
-        if add{self.tabs.push(Tab::new());self.ids.push(self.next_id);self.next_id=self.next_id.wrapping_add(1);self.active=self.tabs.len()-1;}
+        if add{self.tabs.push(Tab::new(self.local_bank.clone()));self.ids.push(self.next_id);self.next_id=self.next_id.wrapping_add(1);self.active=self.tabs.len()-1;}
         // Tab-specific scroll IDs prevent reuse across pages.
         let id=self.ids[self.active];let tab=&mut self.tabs[self.active];
         let before=self.prefs.clone();
@@ -519,6 +525,13 @@ impl eframe::App for Browser{
         tab.draw(ctx,id);
         self.prefs.bookmarks=std::mem::take(&mut tab.bookmarks);self.prefs.light_chrome=tab.light_chrome;
         if before!=self.prefs{self.save_error=self.path.as_ref().is_none_or(|p|save_preferences(p,&self.prefs).is_err());}
+        if let Some(path)=&self.storage_path{
+            // No deep clone on idle frames, no disk write for reads or sessionStorage.
+            let changed=self.local_bank.try_lock().ok().and_then(|bank|(bank.revision()!=self.saved_revision).then(||(bank.revision(),bank.snapshot())));
+            if let Some((revision,snapshot))=changed{
+                match save_storage(path,snapshot){Ok(())=>self.saved_revision=revision,Err(_)=>{self.save_error=true;self.saved_revision=revision;}}
+            }
+        }
     }
 }
 
@@ -535,7 +548,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 21</title><body><h1>JavaScript Lab 21</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 22</title><body><h1>JavaScript Lab 22</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -578,7 +591,7 @@ fn js_demo()->Page{
     document.getElementById('class-demo').textContent='Classes: '+classResult;
     async function labAsync(){let v=await Promise.resolve(20);return v+22;}
     labAsync().then(v=>{document.getElementById('async-await').textContent='Async/await: '+v;});
-    console.log('JS Lab 21 ready');
+    console.log('JS Lab 22 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
@@ -616,6 +629,26 @@ fn draw_boxes<F:FnMut(&mut egui::Ui,&[usize])>(ui:&mut egui::Ui,rows:&[Vec<usize
 #[derive(Default,Clone,PartialEq,serde::Serialize,serde::Deserialize)]
 #[serde(default)]
 struct Preferences{light_chrome:bool,bookmarks:Vec<(String,String)>}
+fn storage_origin(raw:&str)->Option<String>{
+    let u=resolve("",raw)?;let origin=u.origin().ascii_serialization();(origin.len()<=1024).then_some(origin)
+}
+fn load_storage(path:Option<&std::path::Path>)->storage::SharedBank{
+    let bank=storage::SharedBank::default();
+    if let Some(data)=path.and_then(|p|std::fs::metadata(p).ok().filter(|m|m.len()<=8_000_000).and_then(|_|std::fs::read(p).ok())).and_then(|bytes|serde_json::from_slice::<HashMap<String,storage::Entries>>(&bytes).ok()){
+        if let Ok(mut target)=bank.lock(){
+            for (origin,entries) in data.into_iter().take(storage::ORIGIN_LIMIT){
+                if storage_origin(&origin).as_deref()!=Some(origin.as_str()){continue}
+                if let Some(area)=storage::Area::from_entries(entries){let _=target.put(&origin,area);}
+            }
+        }
+    }bank
+}
+fn save_storage(path:&std::path::Path,snapshot:HashMap<String,storage::Area>)->Result<(),Box<dyn std::error::Error>>{
+    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
+    let entries:HashMap<_,_>=snapshot.iter().map(|(k,a)|(k,a.entries())).collect();
+    let tmp=path.with_extension("tmp");std::fs::write(&tmp,serde_json::to_vec(&entries)?)?;
+    std::fs::rename(tmp,path)?;Ok(())
+}
 fn save_preferences(path:&std::path::Path,prefs:&Preferences)->Result<(),Box<dyn std::error::Error>>{
     if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
     let tmp=path.with_extension("tmp");std::fs::write(&tmp,serde_json::to_vec(prefs)?)?;std::fs::rename(tmp,path)?;Ok(())
@@ -641,6 +674,11 @@ fn nav_icon(ui:&mut egui::Ui,kind:&str,hint:&str,enabled:bool)->egui::Response{
 #[cfg(test)]
 mod fetch_policy_tests{
     use super::*;
+    #[test] fn storage_origin_isolation(){
+        assert_eq!(storage_origin("https://EXAMPLE.com:443/a?q=x").as_deref(),Some("https://example.com"));
+        assert_eq!(storage_origin("https://example.com:444/a").as_deref(),Some("https://example.com:444"));
+        assert!(storage_origin("http://example.com/").is_none());assert!(storage_origin("about:js").is_none());
+    }
     #[test] fn origin_and_scheme(){
         let origin="https://example.com/index";
         assert_eq!(fetch_url(origin,origin,"/data#frag").unwrap().as_str(),"https://example.com/data");

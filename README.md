@@ -1,4 +1,4 @@
-# Rowser 0.25.0
+# Rowser 0.26.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.25-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.26-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -76,3 +76,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.25 preview
 - Experimental Fetch options: GET/HEAD, credentials omit only, allowlisted Accept/Accept-Language/Cache-Control, redirect error by default or explicitly follow up to 3 same-origin HTTPS redirects. No cookies, authorization, request bodies, CORS, arbitrary headers or non-HTTPS. One total 5-second request/redirect budget and 16 KiB decoded body cap. HTTP 304 is no longer treated as redirect. Response.redirected and read-only headers.get/has for seven allowlisted response headers; Set-Cookie is not exposed. Four requests per document retained. New pure Rust policy module and synthetic response regression tests. Actual Android HTTP requests and redirects still require device testing. No new dependencies.
+
+## 0.26 preview
+- Opt-in HTTPS Web Storage: localStorage shared across browser tabs and persisted to a separate profile JSON file; sessionStorage per tab, survives navigation within that tab but not closing it. Origin includes scheme/host/port, based on final document URL. Storage disabled by default and requires JS enabled and reload. getItem/setItem/removeItem/clear/key/length, string conversion, insertion order, missing key null. 32 KiB UTF-8 per origin, 64 keys, 32 origins per bank. No property-style access, storage events, cross-process synchronization or encryption; do not store secrets. Clear current site's local/session data via menu; active scripts can write again. Transaction snapshots use Arc copy-on-write, locks acquired local then session, commit only successful scripts/microtasks/network completions. Writes to disk only on revision change, session never persisted. Bounded synchronous disk write on UI thread; write failures indicated and not retried until next mutation. No new dependencies; real-device persistence and performance not benchmarked. Existing JS fuel and other limits retained.
