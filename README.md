@@ -1,4 +1,4 @@
-# Rowser 0.12.0
+# Rowser 0.13.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.12-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.13-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -29,3 +29,6 @@ Native bounded JSON parser/serializer (no new dependency), Array.isArray, slice/
 - Bounded nested DOM subtree insertion and moves, remove/removeChild, children/childElementCount/firstElementChild/lastElementChild/isConnected, matches/contains. Queries traverse current document order. Cycles and excessive subtree depth/size rejected before detaching nodes.
 - JS break/continue in braced while/for loops; no labels. queueMicrotask with named or anonymous callbacks, FIFO at script checkpoint, shared execution budget and transactional rollback; max 32 callbacks per checkpoint. This is a simplified event loop, not full Promise or async/await semantics. No new dependencies or network APIs.
 - Regression tests for loop flow, microtask order/rollback, DOM moves/cycle rejection and actual Lab 8. Existing Android UI and keyboard retained. Google compatibility remains unverified.
+
+## 0.13 preview
+Native experimental Promise records with resolve/reject, then/catch, FIFO microtask reactions, value forwarding and adoption of native promises. Named and function-expression callbacks, no closures or arrow functions. Limits: 128 records per document (no GC yet), 32 queued tasks per checkpoint; direct self-resolution rejects. Callback execution errors still roll back the interpreter transaction rather than producing ECMAScript rejection. No Promise constructor, general thenables, finally, Promise.all, async/await, Fetch API or guaranteed Google compatibility. Regression tests cover chaining, reaction order, rejection recovery, adoption, rollback, record limits and actual Lab 9. No new dependencies.

@@ -33,17 +33,23 @@ fn lex(s:&str)->R<Vec<Token>>{
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Null,Undefined}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Promise(usize),Null,Undefined}
 impl Val{
-    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
+    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
     fn truth(&self)->bool{match self{Self::Null|Self::Undefined=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
     fn type_name(&self)->&'static str{match self{Self::Undefined=>"undefined",Self::Num(_)=>"number",Self::Bool(_)=>"boolean",Self::Text(_)=>"string",_=>"object"}}
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
 }
 #[derive(Clone)]
 struct Function{params:Vec<String>,body:Vec<Token>}
+#[derive(Clone)]
+struct Reaction{target:usize,fulfilled:Option<String>,rejected:Option<String>}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<String>}
+struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>}
+#[derive(Clone)]
+enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
+#[derive(Clone,Default)]
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
@@ -91,6 +97,36 @@ impl<'a> Parser<'a>{
         let locals=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
         let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
         p.program()?;Ok(p.returned.unwrap_or(Val::Undefined))
+    }
+    fn promise_callback(&mut self)->R<Option<String>>{
+        if matches!(self.peek(),Token::Id(s) if s=="null"||s=="undefined"){self.next();return Ok(None)}
+        let name=self.callback()?;
+        if !self.vm.functions.contains_key(&name){return Err("unsupported Promise callback".into())}
+        Ok(Some(name))
+    }
+    fn promise_static(&mut self,depth:usize)->R<Val>{
+        let method=self.property()?;
+        if !matches!(method.as_str(),"resolve"|"reject"){return Err("unsupported Promise static method".into())}
+        let args=self.args(depth)?;
+        if args.len()>1{return Err("Promise supports one argument".into())}
+        let value=args.into_iter().next().unwrap_or(Val::Undefined);
+        if method=="resolve"{if let Val::Promise(id)=&value{return Ok(Val::Promise(*id))}}
+        let id=self.vm.new_promise()?;
+        self.vm.settle_promise(id,if method=="resolve"{Ok(value)}else{Err(value)})?;
+        Ok(Val::Promise(id))
+    }
+    fn promise_method(&mut self,id:usize,key:&str)->R<Val>{
+        if !matches!(key,"then"|"catch"){return Err("unsupported Promise method".into())}
+        self.expect('(')?;
+        let first=if self.peek()==&Token::P(')'){None}else{self.promise_callback()?};
+        let (fulfilled,rejected)=if key=="then"{
+            let second=if self.eat(','){self.promise_callback()?}else{None};
+            (first,second)
+        }else{(None,first)};
+        self.expect(')')?;
+        let target=self.vm.new_promise()?;
+        self.vm.attach_reaction(id,Reaction{target,fulfilled,rejected})?;
+        Ok(Val::Promise(target))
     }
     fn callback(&mut self)->R<String>{
         let name=self.id()?;
@@ -159,7 +195,7 @@ impl<'a> Parser<'a>{
             },
             Val::Array(items) if key=="includes"||key=="indexOf"=>{
                 let sought=a.first().unwrap_or(&Val::Undefined);
-                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
+                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
                 Ok(if key=="includes"{Val::Bool(i.is_some())}else{Val::Num(i.map(|i|i as f64).unwrap_or(-1.))})
             },
             Val::Array(items) if key=="join"=>{let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();for (i,v) in items.iter().enumerate(){let t=v.text();if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))},
@@ -195,7 +231,7 @@ impl<'a> Parser<'a>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
@@ -203,7 +239,7 @@ impl<'a> Parser<'a>{
             Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}Val::Object(Arc::new(a))},
             _=>return Err("expression expected".into())
         };
-        loop{if self.eat('.') {let key=self.id()?;if key=="getAttribute"&&self.peek()==&Token::P('('){let a=self.args(depth)?;let k=a.first().ok_or("attribute expected")?.text();let Val::Node(i)=v else{return Err("element expected".into())};v=self.dom.nodes[i].attr(&k).map(|s|Val::Text(s.into())).unwrap_or(Val::Null);}else if self.peek()==&Token::P('('){let a=self.args(depth)?;v=self.method(v,&key,a)?;}else{v=self.read_prop(v,&key)?;}}
+        loop{if self.eat('.') {let key=self.id()?;if let Val::Promise(id)=&v{let id=*id;v=self.promise_method(id,&key)?;}else if key=="getAttribute"&&self.peek()==&Token::P('('){let a=self.args(depth)?;let k=a.first().ok_or("attribute expected")?.text();let Val::Node(i)=v else{return Err("element expected".into())};v=self.dom.nodes[i].attr(&k).map(|s|Val::Text(s.into())).unwrap_or(Val::Null);}else if self.peek()==&Token::P('('){let a=self.args(depth)?;v=self.method(v,&key,a)?;}else{v=self.read_prop(v,&key)?;}}
             else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=match v{Val::Array(a)=>{let n=idx.number()?;if n>=0.&&n.fract()==0.{a.get(n as usize).cloned().unwrap_or(Val::Undefined)}else{Val::Undefined}},Val::Object(a)=>a.get(&idx.text()).cloned().unwrap_or(Val::Undefined),_=>return Err("indexing unsupported".into())};}
             else{break}}
         Ok(v)
@@ -243,7 +279,7 @@ impl<'a> Parser<'a>{
     }
     fn binary(op:&str,lhs:Val,rhs:Val)->R<Val>{
         if matches!(op,"=="|"==="|"!="|"!=="){
-            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};
+            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};
             let eq=strict||matches!(op,"=="|"!=")&&(matches!((&lhs,&rhs),(Val::Null,Val::Undefined)|(Val::Undefined,Val::Null))||matches!((&lhs,&rhs),(Val::Num(_),Val::Text(_))|(Val::Text(_),Val::Num(_))|(Val::Bool(_),Val::Num(_)|Val::Text(_))|(Val::Num(_)|Val::Text(_),Val::Bool(_)))&&lhs.number()?==rhs.number()?);
             return Ok(Val::Bool(if op.starts_with('!'){!eq}else{eq}))
         }
@@ -306,7 +342,7 @@ impl<'a> Parser<'a>{
         }else if head=="queueMicrotask"{
             self.expect('(')?;let name=self.callback()?;self.expect(')')?;
             if !self.vm.functions.contains_key(&name)||self.vm.microtasks.len()>=32{return Err("microtask limit or unsupported callback".into())}
-            self.vm.microtasks.push_back(name);
+            self.vm.enqueue(Microtask::Callback(name))?;
         }else if head=="setTimeout"{
             self.expect('(')?;let name=self.callback()?;self.expect(',')?;let delay=self.expr(0,0)?.number()?;self.expect(')')?;
             if !self.vm.functions.contains_key(&name)||!delay.is_finite()||self.vm.timers.len()>=8||self.vm.timer_count>=32{return Err("timer limit or unsupported callback".into())}
@@ -338,6 +374,8 @@ impl<'a> Parser<'a>{
             self.dom.set_title(&v)?;
         }else if self.peek()==&Token::P('('){
             let args=self.args(0)?;self.call(&head,args)?;
+        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_))){
+            self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
             let Val::Node(i)=v else{return Err("element not found".into())};
@@ -377,15 +415,52 @@ impl<'a> Parser<'a>{
     }
 }
 impl Runtime{
+    fn enqueue(&mut self,task:Microtask)->R<()>{
+        if self.microtasks.len()>=32{return Err("microtask queue limit".into())}
+        self.microtasks.push_back(task);Ok(())
+    }
+    fn new_promise(&mut self)->R<usize>{
+        if self.promises.len()>=128{return Err("document Promise limit".into())}
+        let id=self.promises.len();self.promises.push(PromiseRecord::default());Ok(id)
+    }
+    fn attach_reaction(&mut self,id:usize,reaction:Reaction)->R<()>{
+        let p=self.promises.get_mut(id).ok_or("invalid Promise")?;
+        if let Some(value)=p.result.clone(){self.enqueue(Microtask::Reaction(reaction,value))}
+        else{if p.waiting.len()>=32{return Err("Promise listener limit".into())}p.waiting.push(reaction);Ok(())}
+    }
+    fn settle_promise(&mut self,id:usize,value:Result<Val,Val>)->R<()>{
+        let p=self.promises.get_mut(id).ok_or("invalid Promise")?;
+        if p.result.is_some(){return Err("Promise already settled".into())}
+        p.result=Some(value.clone());
+        let waiting=std::mem::take(&mut p.waiting);
+        for reaction in waiting{self.enqueue(Microtask::Reaction(reaction,value.clone()))?;}Ok(())
+    }
+    fn resolve_promise(&mut self,id:usize,value:Val)->R<()>{
+        if let Val::Promise(source)=value{
+            if source==id{return self.settle_promise(id,Err(Val::Text("Promise cycle".into())))}
+            self.attach_reaction(source,Reaction{target:id,fulfilled:None,rejected:None})
+        }else{self.settle_promise(id,Ok(value))}
+    }
     pub fn run(&mut self,dom:&mut Dom,source:&str)->R<()>{
         let ts=lex(source)?;
         let mut staged=dom.clone();let mut state=self.clone();state.fuel=4096;
         let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal};p.program()?;
         // Drain at the end of a successful script, with the same fuel and rollback.
         let mut drained=0;
-        while let Some(name)=p.vm.microtasks.pop_front(){
+        while let Some(task)=p.vm.microtasks.pop_front(){
             drained+=1;if drained>32{return Err("microtask checkpoint limit".into())}
-            p.call(&name,vec![])?;
+            match task{
+                Microtask::Callback(name)=>{p.call(&name,vec![])?;},
+                Microtask::Reaction(reaction,value)=>{
+                    let handler=if value.is_ok(){reaction.fulfilled}else{reaction.rejected};
+                    if let Some(name)=handler{
+                        let input=match value{Ok(v)|Err(v)=>v};
+                        // Execution errors retain the interpreter's existing transaction rollback semantics.
+                        let result=p.call(&name,vec![input])?;
+                        p.vm.resolve_promise(reaction.target,result)?;
+                    }else{p.vm.settle_promise(reaction.target,value)?;}
+                }
+            }
         }
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
@@ -483,6 +558,28 @@ mod tests{
         assert!(vm.run(&mut d,"x.appendChild(b);").is_err());
         vm.run(&mut d,"b.removeChild(x);let detached=x.isConnected;let missing=document.getElementById('x');let outer=document.createElement('div');let inner=document.createElement('span');inner.textContent='new';outer.appendChild(inner);a.appendChild(outer);").unwrap();
         assert_eq!(vm.vars.get("detached"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("missing"),Some(&Val::Null));assert!(super::super::layout(&d,&[]).iter().any(|b|b.text=="new"));
+    }
+    #[test] fn promise_order_and_chain(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let order='A';let p=Promise.resolve(2);let chain=p.then(function(x){order=order+'B';return x*3;}).then(function(x){order=order+x;});queueMicrotask(function(){order=order+'M';});order=order+'0';").unwrap();
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("A0BM6".into())));
+        assert!(vm.microtasks.is_empty());
+        vm.run(&mut d,"p.then(function(x){order=order+x;});").unwrap();
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("A0BM62".into())));
+    }
+    #[test] fn promise_rejection_and_adoption(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let out='';Promise.reject('bad').then(null).catch(function(e){out=e;return Promise.resolve(7);}).then(function(x){out=out+x;});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Text("bad7".into())));
+        vm.run(&mut d,"let a=Promise.resolve(1);let b=Promise.resolve(a);let same=a===b;").unwrap();
+        assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));
+    }
+    #[test] fn promise_rollback_and_limit(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        assert!(vm.run(&mut d,"Promise.resolve(1).then(function(x){document.getElementById('out').textContent=x;missing();});").is_err());
+        assert_eq!(d.text_content(1),"old");assert!(vm.promises.is_empty());assert!(vm.microtasks.is_empty());
+        assert!(vm.run(&mut d,"for(let i=0;i<129;i++){let p=Promise.resolve(i);}").is_err());
+        assert!(vm.promises.is_empty());
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
