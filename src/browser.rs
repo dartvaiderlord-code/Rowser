@@ -4,7 +4,7 @@ use std::ops::Range;
 use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy,storage};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.31.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.32.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,plan:RenderPlan,radios:forms::RadioGroups,layout_width:f32,layout_revision:u64,fetch_client:Option<reqwest::blocking::Client>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
@@ -102,7 +102,7 @@ fn download_accept(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:D
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Mozilla/5.0 Rowser/0.31.0").build().map_err(|e|e.to_string())
+        .user_agent("Mozilla/5.0 Rowser/0.32.0").build().map_err(|e|e.to_string())
 }
 fn remaining_timeout(deadline:Instant,cap:Duration)->Option<Duration>{
     deadline.checked_duration_since(Instant::now()).filter(|d|!d.is_zero()).map(|d|d.min(cap))
@@ -166,9 +166,9 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().cookie_store(false).connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.31.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().cookie_store(false).connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.32.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
-            if Instant::now()>=deadline{vm.skipped+=1;break}
+            if Instant::now()>=deadline{vm.note_script_failure("script loading deadline");break}
             if let Some(src)=src{
                 let resource=resolve(&base,&src).filter(|u|Some(u.origin())==origin);
                 if let Some(u)=resource{
@@ -177,7 +177,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
                             if let Ok(s)=std::str::from_utf8(&bytes){vm.execute(&mut d,s);continue;}
                         }
                     }}
-                }vm.skipped+=1;
+                }vm.note_script_failure("external script unavailable, over size limit, unsupported MIME/encoding, or blocked by origin policy");
             }else{vm.execute(&mut d,&code);}
         }
         vm.finish_loading(&mut d);
@@ -901,6 +901,7 @@ mod fetch_policy_tests{
                     p.relayout(1024.);
                     println!("ROWSER_SMOKE {name} content={has_content} marker={marker_found:?} ms={} nodes={} mobile_blocks={mobile} desktop_blocks={} links={links} controls={controls} images={image_count} rgba_bytes={rgba_bytes} js_ok={} js_skipped={} scripts={scripts} final_url={:?} title={:?}",
                         start.elapsed().as_millis(),p.dom.nodes.len(),p.blocks.len(),p.vm.executed,p.vm.skipped,p.url,p.title.chars().take(120).collect::<String>());
+                    if scripts{for reason in &p.vm.script_errors{println!("ROWSER_SMOKE {name} script_error={reason:?}");}}
                 },
                 Err(e)=>println!("ROWSER_SMOKE {name} unavailable ms={} error={:?}",start.elapsed().as_millis(),e.chars().take(240).collect::<String>())
             }

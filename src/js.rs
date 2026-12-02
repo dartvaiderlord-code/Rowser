@@ -3,6 +3,8 @@
 use super::Dom;
 #[path="json.rs"]
 mod json;
+#[path="js_lex.rs"]
+mod js_lex;
 use std::sync::Arc;
 use std::time::{Instant,Duration};
 use std::collections::{HashMap,VecDeque};
@@ -23,22 +25,27 @@ fn lex(s:&str)->R<Vec<Token>>{
     if s.len()>32768{return Err("script too large".into())}
     let mut it=s.chars().peekable();let mut out=Vec::new();
     while let Some(c)=it.next(){
-        if c.is_whitespace(){continue}
+        if c.is_whitespace()||c=='\u{feff}'{continue}
         if c=='/'&&it.peek()==Some(&'/'){while let Some(v)=it.next(){if v=='\n'{break}}continue}
         if c=='/'&&it.peek()==Some(&'*'){it.next();let mut closed=false;while let Some(v)=it.next(){if v=='*'&&it.peek()==Some(&'/'){it.next();closed=true;break}}if !closed{return Err("unclosed comment".into())}continue}
-        let t=if c=='\''||c=='"'{
-            let mut v=String::new();let mut closed=false;
-            while let Some(x)=it.next(){if x==c{closed=true;break}if x=='\\'{let y=it.next().ok_or("unfinished escape")?;v.push(match y{'n'=>'\n','r'=>'\r','t'=>'\t','\\'=>'\\','\''=>'\'','"'=>'"',_=>return Err("unsupported escape".into())});}else{v.push(x)}}
-            if !closed{return Err("unterminated string".into())}Token::Str(v)
-        }else if c.is_ascii_digit(){let mut n=c.to_string();while it.peek().is_some_and(|x|x.is_ascii_digit()||*x=='.'){n.push(it.next().unwrap());}Token::Num(n.parse().map_err(|_|"invalid number")?)
+        let t=if c=='\''||c=='"'{Token::Str(js_lex::string(&mut it,c)?)
+        }else if c.is_ascii_digit()||c=='.'&&it.peek().is_some_and(|x|x.is_ascii_digit()){js_lex::number(&mut it,c)?
         }else if c.is_alphabetic()||c=='_'||c=='$'{let mut id=c.to_string();while it.peek().is_some_and(|x|x.is_alphanumeric()||*x=='_'||*x=='$'){id.push(it.next().unwrap());}Token::Id(id)
         }else if matches!(c,'&'|'|'|'?')&&it.peek()==Some(&c){it.next();Token::Op(format!("{c}{c}"))}
+        else if matches!(c,'<'|'>')&&it.peek()==Some(&c){
+            it.next();let mut op=format!("{c}{c}");
+            if c=='>'&&it.peek()==Some(&'>'){it.next();op.push('>');}
+            if it.peek()==Some(&'='){it.next();op.push('=');}Token::Op(op)
+        }
+        else if matches!(c,'&'|'|'|'^'){
+            let mut op=c.to_string();if it.peek()==Some(&'='){it.next();op.push('=');}Token::Op(op)
+        }
         else if matches!(c,'+'|'-'|'*'|'/'|'%')&&it.peek()==Some(&'='){it.next();Token::Op(format!("{c}="))}
         else if c=='='&&it.peek()==Some(&'>'){it.next();Token::Op("=>".into())}
         else if matches!(c,'='|'!'|'<'|'>'){
             if it.peek()==Some(&'='){it.next();let mut op=format!("{c}=");if matches!(c,'='|'!')&&it.peek()==Some(&'='){it.next();op.push('=');}Token::Op(op)}
             else if c=='='||c=='!'{Token::P(c)}else{Token::Op(c.to_string())}
-        }else if ";.+-*/(),{}[]:%?".contains(c){Token::P(c)}else{return Err("unsupported token".into())};
+        }else if ";.+-*/(),{}[]:%?~".contains(c){Token::P(c)}else{return Err(format!("unsupported character U+{:04X} after {} tokens",c as u32,out.len()))};
         out.push(t);if out.len()>4096{return Err("token limit".into())}
     }
     out.push(Token::End);Ok(out)
@@ -74,7 +81,7 @@ enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone)]
 struct ResponseRecord{data:Arc<FetchResponse>,used:bool}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>,storage_context:Option<storage::Context>,storage_areas:[storage::Area;2]}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub script_errors:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>,storage_context:Option<storage::Context>,storage_areas:[storage::Area;2]}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Arc<Vec<Token>>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow,in_function:bool}
@@ -497,9 +504,11 @@ impl<'a> Parser<'a>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=if let Some((params,end))=self.arrow_header(){self.pos=end;let body=self.arrow_body(depth)?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.arrow=true;Val::Function(name)}else{match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"await"=>return Err("await requires a supported standalone async statement".into()),"async"=>{if self.id()? !="function"{return Err("only async function expressions are supported".into())}let params=self.params()?;let body=self.capture('{','}')?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.async_fn=true;Val::Function(name)},"new"=>{let name=self.id()?;let args=self.args(depth)?;if matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){self.error_value(&name,args)?}else{self.construct(&name,args)?}},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"await"=>return Err("await requires a supported standalone async statement".into()),"async"=>{if self.id()? !="function"{return Err("only async function expressions are supported".into())}let params=self.params()?;let body=self.capture('{','}')?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.async_fn=true;Val::Function(name)},"new"=>{let name=self.id()?;let args=self.args(depth)?;if matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){self.error_value(&name,args)?}else{self.construct(&name,args)?}},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"Infinity"=>Val::Num(f64::INFINITY),"void"=>{self.primary(depth+1)?;Val::Undefined},"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"Infinity"|"document"|"Math"|"typeof"|"void")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
+            Token::P('+')=>Val::Num(self.primary(depth+1)?.number()?),
+            Token::P('~')=>Val::Num((!js_lex::uint32(self.primary(depth+1)?.number()?) as i32) as f64),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
             Token::P('[')=>{let mut a=vec![];if !self.eat(']'){loop{if a.len()>=128{return Err("array limit".into())}a.push(self.expr(depth+1,0)?);if self.eat(']'){break}self.expect(',')?;}}self.vm.new_array(a)?},
             Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}self.vm.new_object(a)?},
@@ -513,10 +522,10 @@ impl<'a> Parser<'a>{
     }
     fn precedence(t:&Token)->Option<(String,u8)>{
         match t{
-            Token::Id(s) if s=="instanceof"=>Some((s.clone(),4)),
-            Token::Op(s)=>Some((s.clone(),match s.as_str(){"||"|"??"=>1,"&&"=>2,"=="|"==="|"!="|"!=="=>3,"<"|">"|"<="|">="=>4,_=>return None})),
-            Token::P(c @ ('+'|'-'))=>Some((c.to_string(),5)),
-            Token::P(c @ ('*'|'/'|'%'))=>Some((c.to_string(),6)),_=>None
+            Token::Id(s) if s=="instanceof"=>Some((s.clone(),7)),
+            Token::Op(s)=>Some((s.clone(),match s.as_str(){"||"|"??"=>1,"&&"=>2,"|"=>3,"^"=>4,"&"=>5,"=="|"==="|"!="|"!=="=>6,"<"|">"|"<="|">="=>7,"<<"|">>"|">>>"=>8,_=>return None})),
+            Token::P(c @ ('+'|'-'))=>Some((c.to_string(),9)),
+            Token::P(c @ ('*'|'/'|'%'))=>Some((c.to_string(),10)),_=>None
         }
     }
     // Consume supported expression syntax without evaluating it (no calls, DOM changes or lookups).
@@ -528,9 +537,9 @@ impl<'a> Parser<'a>{
             Token::Id(s) if s=="async"=>{if self.id()? !="function"{return Err("unsupported async expression".into())}self.params()?;self.capture('{','}')?;},
             Token::Id(s) if s=="function"=>{self.params()?;self.capture('{','}')?;},
             Token::Id(s) if s=="new"=>{self.id()?;self.expect('(')?;if !self.eat(')'){loop{self.skip_expr(depth+1,0)?;if self.eat(')'){break}self.expect(',')?;}}},
-            Token::Id(s) if s=="typeof"=>self.skip_primary(depth+1)?,
+            Token::Id(s) if s=="typeof"||s=="void"=>self.skip_primary(depth+1)?,
             Token::Id(_)|Token::Str(_)|Token::Num(_)=>{},
-            Token::P(c @ ('-'|'!'))=>{let _=c;self.skip_primary(depth+1)?;},
+            Token::P(c @ ('-'|'!'|'+'|'~'))=>{let _=c;self.skip_primary(depth+1)?;},
             Token::P('(')=>{self.skip_expr(depth+1,0)?;self.expect(')')?;},
             Token::P('[')=>{if !self.eat(']'){loop{self.skip_expr(depth+1,0)?;if self.eat(']'){break}self.expect(',')?;}}},
             Token::P('{')=>{if !self.eat('}'){loop{match self.next(){Token::Id(_)|Token::Str(_)=>{},_=>return Err("property expected".into())}self.expect(':')?;self.skip_expr(depth+1,0)?;if self.eat('}'){break}self.expect(',')?;}}},
@@ -541,7 +550,7 @@ impl<'a> Parser<'a>{
         if min==0&&self.eat('?'){self.skip_expr(depth+1,0)?;self.expect(':')?;self.skip_expr(depth+1,0)?;}
         Ok(())
     }
-    fn skip_primary(&mut self,depth:usize)->R<()>{self.skip_expr(depth,7)}
+    fn skip_primary(&mut self,depth:usize)->R<()>{self.skip_expr(depth,11)}
     fn skip_postfix(&mut self,depth:usize)->R<()>{
         loop{
             if self.eat('.') {self.id()?;}
@@ -563,7 +572,16 @@ impl<'a> Parser<'a>{
         if op=="+"&&(matches!(&lhs,Val::Text(_))||matches!(&rhs,Val::Text(_))){
             let a=lhs.text();let b=rhs.text();if a.len()+b.len()>16384{return Err("string limit".into())}return Ok(Val::Text(a+&b))
         }
-        let a=lhs.number()?;let b=rhs.number()?;Ok(Val::Num(match op{"+"=>a+b,"-"=>a-b,"*"=>a*b,"%"=>a%b,"/"=>a/b,_=>return Err("unsupported operator".into())}))
+        let a=lhs.number()?;let b=rhs.number()?;
+        if matches!(op,"&"|"|"|"^"|"<<"|">>"|">>>"){
+            let a=js_lex::uint32(a);let b=js_lex::uint32(b);let shift=b&31;
+            return Ok(Val::Num(match op{
+                "&"=>((a&b) as i32) as f64,"|"=>((a|b) as i32) as f64,"^"=>((a^b) as i32) as f64,
+                "<<"=>(a.wrapping_shl(shift) as i32) as f64,">>"=>((a as i32)>>shift) as f64,
+                _=>(a>>shift) as f64
+            }))
+        }
+        Ok(Val::Num(match op{"+"=>a+b,"-"=>a-b,"*"=>a*b,"%"=>a%b,"/"=>a/b,_=>return Err("unsupported operator".into())}))
     }
     fn expr(&mut self,depth:usize,min:u8)->R<Val>{
         if depth>32{return Err("expression depth".into())}
@@ -601,7 +619,7 @@ impl<'a> Parser<'a>{
             let key=if self.eat('.') {self.id()?}else if self.eat('['){let key=self.expr(0,0)?.text();self.expect(']')?;key}else{return Err("property expected".into())};
             if self.eat('='){let value=self.expr(0,0)?;return self.vm.collection_set(&receiver,&key,value)}
             if let Token::Op(op)=self.peek().clone(){
-                if matches!(op.as_str(),"+="|"-="|"*="|"/="|"%="){self.next();let old=self.vm.collection_get(&receiver,&key)?;let rhs=self.expr(0,0)?;let value=Self::binary(&op[..1],old,rhs)?;return self.vm.collection_set(&receiver,&key,value)}
+                if matches!(op.as_str(),"+="|"-="|"*="|"/="|"%="|"&="|"|="|"^="|"<<="|">>="|">>>="){self.next();let old=self.vm.collection_get(&receiver,&key)?;let rhs=self.expr(0,0)?;let value=Self::binary(&op[..op.len()-1],old,rhs)?;return self.vm.collection_set(&receiver,&key,value)}
             }
             if self.eat('+'){self.expect('+')?;let n=self.vm.collection_get(&receiver,&key)?.number()?;return self.vm.collection_set(&receiver,&key,Val::Num(n+1.))}
             if self.eat('-'){self.expect('-')?;let n=self.vm.collection_get(&receiver,&key)?.number()?;return self.vm.collection_set(&receiver,&key,Val::Num(n-1.))}
@@ -713,6 +731,11 @@ impl<'a> Parser<'a>{
     }
     fn statement(&mut self)->R<()>{
         if self.eat(';'){return Ok(())}
+        if matches!(self.peek(),Token::P('('|'!'|'~'))||matches!(self.peek(),Token::Id(s) if s=="void"){
+            self.expr(0,0)?;
+            if self.peek()!=&Token::End{self.expect(';')?;}
+            return Ok(())
+        }
         let head=self.id()?;
         if head=="class"{self.class_statement()?;return Ok(())}
         else if head=="try"{self.try_statement()?;return Ok(())}
@@ -807,7 +830,7 @@ impl<'a> Parser<'a>{
         }else{
             if self.eat('+'){self.expect('+')?;let v=self.lookup(&head)?.number()?;self.assign(head,Val::Num(v+1.),false)?;}
             else if self.eat('-'){self.expect('-')?;let v=self.lookup(&head)?.number()?;self.assign(head,Val::Num(v-1.),false)?;}
-            else if let Token::Op(op)=self.peek().clone(){if !matches!(op.as_str(),"+="|"-="|"*="|"/="|"%="){return Err("assignment expected".into())}self.next();let lhs=self.lookup(&head)?;let rhs=self.expr(0,0)?;let v=Self::binary(&op[..1],lhs,rhs)?;self.assign(head,v,false)?;}
+            else if let Token::Op(op)=self.peek().clone(){if !matches!(op.as_str(),"+="|"-="|"*="|"/="|"%="|"&="|"|="|"^="|"<<="|">>="|">>>="){return Err("assignment expected".into())}self.next();let lhs=self.lookup(&head)?;let rhs=self.expr(0,0)?;let v=Self::binary(&op[..op.len()-1],lhs,rhs)?;self.assign(head,v,false)?;}
             else{self.expect('=')?;let v=self.expr(0,0)?;self.assign(head,v,false)?;}
         }
         if self.peek()!=&Token::End{self.expect(';')?;}Ok(())
@@ -1062,7 +1085,16 @@ impl Runtime{
         for code in scripts{self.execute(dom,&code);}
         self.finish_loading(dom);
     }
-    pub fn execute(&mut self,dom:&mut Dom,code:&str){if let Err(e)=self.run(dom,code){self.skipped+=1;self.last_error=Some(e);}else{self.last_error=None;}
+    pub fn note_script_failure(&mut self,reason:&str){
+        self.skipped+=1;
+        if self.script_errors.len()<16{self.script_errors.push(reason.chars().take(240).collect());}
+        self.last_error=Some(reason.chars().take(240).collect());
+    }
+    pub fn execute(&mut self,dom:&mut Dom,code:&str){
+        if let Err(e)=self.run(dom,code){
+            let reason=if e.starts_with("JavaScript throw:"){"uncaught JavaScript exception"}else{e.as_str()};
+            self.note_script_failure(&format!("{} bytes: {reason}",code.len()));
+        }else{self.last_error=None;}
     }
 }
 #[cfg(test)]
@@ -1493,6 +1525,23 @@ mod tests{
         assert!(d.shares_nodes(&snapshot));assert_eq!(d.revision(),revision);
         vm.run(&mut d,"document.querySelector('p').textContent='good';").unwrap();
         assert!(!d.shares_nodes(&snapshot));assert_eq!(snapshot.text_content(2),"row");assert_eq!(d.text_content(2),"good");
+    }
+    #[test] fn numeric_literals_escapes_bitwise_and_iife(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,r#"let x=0;!function(){x=(0xff&0b1010)|0o4;}();let s="\u041f\u0440\u0438\u0432\u0435\u0442 \x21 \u{1F600} \uD83D\uDE00";let n=1.2e3+.5;let a=(-1>>>0);let b=~0;let c=1+2<<3;let k=7;k^=3;k<<=2;let t=false&&(~3+1e2);let v=void 0;document.getElementById('out').textContent=s;"#).unwrap();
+        for (key,expected) in [("x",14.),("n",1200.5),("a",4294967295.),("b",-1.),("c",24.),("k",16.)]{assert_eq!(vm.vars.get(key),Some(&Val::Num(expected)),"{key}");}
+        assert_eq!(vm.vars.get("v"),Some(&Val::Undefined));assert_eq!(vm.vars.get("t"),Some(&Val::Bool(false)));
+        assert_eq!(d.text_content(1),"Привет ! 😀 😀");
+        let original=d.clone();
+        for bad in ["let y=0x;","let y=0b102;","let y=1e+;","let y='\\uD800';","let y='\\u{110000}';"]{
+            assert!(vm.run(&mut d,bad).is_err(),"{bad}");assert!(d.shares_nodes(&original));
+        }
+    }
+    #[test] fn script_failure_history_survives_later_success(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.execute(&mut d,"let a=@;");vm.execute(&mut d,"let b=1;");
+        assert_eq!(vm.skipped,1);assert_eq!(vm.executed,1);assert!(vm.last_error.is_none());
+        assert_eq!(vm.script_errors.len(),1);assert!(vm.script_errors[0].contains("U+0040"));
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

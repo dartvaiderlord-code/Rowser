@@ -61,7 +61,7 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.31-android-arm64
+          name: rowser-0.32-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error
 
@@ -94,7 +94,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rowser-0.31-web-compatibility
+          name: rowser-0.32-web-compatibility
           path: |
             /tmp/rowser-live-smoke.log
             /tmp/rowser-google-acceptance.log
