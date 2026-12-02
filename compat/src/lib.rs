@@ -1,0 +1,110 @@
+//! Native browser controller. Android WebView handles web standards.
+use serde::Serialize;
+use url::Url;
+const HOME:&str="https://www.google.com/";
+const MAX_TABS:usize=6;
+pub fn allowed(raw:&str)->bool{
+    raw.len()<=8192&&Url::parse(raw).ok().is_some_and(|u|
+        matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
+}
+pub fn target(raw:&str)->Result<String,&'static str>{
+    let s=raw.trim();
+    if s.is_empty(){return Ok(HOME.into())}
+    if s.len()>8192||s.chars().any(|c|c.is_control()){return Err("Недопустимый адрес")}
+    if s.contains("://")||["about:","javascript:","file:","data:","intent:"].iter().any(|p|s.to_ascii_lowercase().starts_with(p)){
+        return if allowed(s){Ok(Url::parse(s).map_err(|_|"Неверный адрес")?.to_string())}else{Err("Разрешены только HTTP и HTTPS")};
+    }
+    let first=s.split('/').next().unwrap_or("");
+    if !s.contains(char::is_whitespace)&&(first.contains('.')||first=="localhost"||first.starts_with("localhost:")){
+        let candidate=format!("https://{s}");
+        if allowed(&candidate){return Ok(Url::parse(&candidate).map_err(|_|"Неверный адрес")?.to_string())}
+    }
+    let mut u=Url::parse("https://www.google.com/search").map_err(|_|"Ошибка адреса Google")?;
+    u.query_pairs_mut().append_pair("q",s);Ok(u.to_string())
+}
+#[derive(Clone,Serialize)]
+struct Tab{id:i32,url:String,title:String}
+#[derive(Serialize)]
+struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool}
+struct Browser{tabs:Vec<Tab>,active:i32,next:i32}
+impl Default for Browser{
+    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2}}
+}
+impl Browser{
+    fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
+        Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit}
+    }
+    fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
+        let mut load=None;
+        match cmd{
+            "reset"=>{*self=Self::default();load=Some(HOME.into());},
+            "new"=>{
+                if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
+                let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
+                let id=self.next;self.next=next;self.tabs.push(Tab{id,url:HOME.into(),title:"Google".into()});
+                self.active=id;load=Some(HOME.into());
+            },
+            "select"=>{if self.tabs.iter().any(|t|t.id==id){self.active=id;}},
+            "close"=>{
+                if let Some(i)=self.tabs.iter().position(|t|t.id==id){
+                    if self.tabs.len()==1{return self.reply(None,Some("Нельзя закрыть последнюю вкладку".into()),false)}
+                    self.tabs.remove(i);
+                    if self.active==id{self.active=self.tabs[i.min(self.tabs.len()-1)].id;}
+                }
+            },
+            "navigate"=>match target(value){
+                Ok(url)=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}load=Some(url);},
+                Err(e)=>return self.reply(None,Some(e.into()),false)
+            },
+            "url"=>{if allowed(value){if let Some(t)=self.tabs.iter_mut().find(|t|t.id==id){t.url=value.into();}}},
+            "title"=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==id){t.title=value.chars().take(120).collect();}},
+            "allow"=>return self.reply(None,None,allowed(value)),
+            "state"=>{},
+            _=>return self.reply(None,Some("Неизвестная команда".into()),false)
+        }
+        self.reply(load,None,true)
+    }
+}
+#[cfg(target_os="android")]
+mod android{
+    use super::*;
+    use jni::{JNIEnv,objects::{JClass,JString},sys::{jint,jstring}};
+    use std::{sync::{Mutex,OnceLock},ptr};
+    static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeCommand(
+        mut env:JNIEnv<'_>,_:JClass<'_>,cmd:JString<'_>,id:jint,value:JString<'_>
+    )->jstring{
+        let command:String=match env.get_string(&cmd){Ok(s)=>s.into(),Err(_)=>return ptr::null_mut()};
+        let value:String=match env.get_string(&value){Ok(s)=>s.into(),Err(_)=>return ptr::null_mut()};
+        let result=match STATE.get_or_init(||Mutex::new(Browser::default())).lock(){
+            Ok(mut state)=>serde_json::to_string(&state.command(&command,id,&value)),
+            Err(_)=>return ptr::null_mut()
+        };
+        match result.ok().and_then(|s|env.new_string(s).ok()){Some(s)=>s.into_raw(),None=>ptr::null_mut()}
+    }
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test] fn google_query_and_url_policy(){
+        let u=Url::parse(&target("Википедия & Rust +").unwrap()).unwrap();
+        assert_eq!(u.host_str(),Some("www.google.com"));assert_eq!(u.path(),"/search");
+        assert_eq!(u.query_pairs().find(|(k,_)|k=="q").unwrap().1,"Википедия & Rust +");
+        assert_eq!(target("www.google.com").unwrap(),HOME);
+        assert!(target("https://user:pass@example.com/").is_err());
+        assert!(!allowed("javascript:alert(1)"));assert!(!allowed("file:///data/local"));
+        assert!(!allowed("https://example.com@evil.example/"));
+        assert!(allowed("https://example.com/"));assert!(allowed("http://example.com/"));
+    }
+    #[test] fn tabs_are_isolated_and_bounded(){
+        let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();
+        let reply=b.command("new",0,"");assert_eq!(reply.active,2);
+        b.command("url",2,"https://example.com/");assert_eq!(b.tabs[0].url,old);
+        b.command("select",1,"");assert_eq!(b.active,1);
+        for _ in 0..4{b.command("new",0,"");}
+        assert_eq!(b.tabs.len(),6);assert!(b.command("new",0,"").error.is_some());
+        b.command("close",b.active,"");assert_eq!(b.tabs.len(),5);
+        assert!(b.tabs.iter().any(|t|t.id==b.active));
+    }
+}
