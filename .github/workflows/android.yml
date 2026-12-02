@@ -2,7 +2,10 @@ name: Build Android APK
 on:
   workflow_dispatch:
   push:
-    branches: [main, master, preview-0.11, preview-0.12, preview-0.13, preview-0.14, preview-0.15, preview-0.16, preview-0.17, preview-0.18, preview-0.19, preview-0.20]
+    branches:
+      - main
+      - master
+      - 'preview-*'
 permissions:
   contents: read
 jobs:
@@ -19,7 +22,11 @@ jobs:
         with:
           targets: aarch64-linux-android
       - name: Test engine
-        run: rustc --edition 2021 --test src/engine.rs -o /tmp/engine-tests && /tmp/engine-tests
+        run: |
+          set -o pipefail
+          rustc --edition 2021 --test src/engine.rs -o /tmp/engine-tests
+          /tmp/engine-tests | tee /tmp/rowser-engine-tests.log
+          { echo '### Rust engine tests'; echo '```'; tail -n 4 /tmp/rowser-engine-tests.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: Install SDK and NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
