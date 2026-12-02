@@ -1,4 +1,4 @@
-# Rowser 0.15.0
+# Rowser 0.16.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.15-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.16-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -40,3 +40,7 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.15 preview
 - Native shared object/array identities in a bounded per-document arena with copy-on-write transaction snapshots. Property/index assignments (including nested paths, += and standalone ++/--), dense array push/pop/shift/unshift/reverse and length truncation. Callback iterations read current values with original length. JSON reads heap references and rejects cycles. Tests cover aliasing, rollback, cycles, callback mutation, Promise sharing and actual Lab 11.
 - Limits: 512 collections per document, 128 entries per collection, no reclamation until page disposal, no sparse arrays, general expression assignment, prototypes, property descriptors, this, or full ECMAScript semantics. JSON property order remains sorted. No new dependencies. Fetch and Google compatibility remain unimplemented/unverified.
+
+## 0.16 preview
+- Native Promise.all, race, allSettled for dense arrays (max 16 entries), finally with pass-through and adoption of native promises, aggregation reactions via FIFO microtask queue. Empty race remains pending. Aggregate rejection settles once; subsequent results ignored. Tests cover order, rejection, empty inputs, limits and rollback; Lab 12 includes all/finally.
+- Existing 128 Promise record / 32 microtask limits and transactional script errors remain. No constructor, general thenables/iterables, async/await, Fetch, unhandled-rejection events or garbage collection yet. Full ECMAScript compatibility is not claimed. No new dependencies.

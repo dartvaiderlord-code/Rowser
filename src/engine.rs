@@ -366,7 +366,7 @@ mod lab_regression{
         assert_eq!(vm.skipped,0,"{:?}",vm.last_error);
         let id=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("json")).unwrap();
         assert_eq!(d.text_content(id),"JSON: [4,6] / true");
-        for (name,expected) in [("heap","Objects: [4,2,3] / true"),("functions","Functions: 26"),("promise","Promise: 42"),("async","Microtask: ABC"),("loop-control","Циклы: 5"),("move-result","DOM: true / false")]{let i=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some(name)).unwrap();assert_eq!(d.text_content(i),expected);}
+        for (name,expected) in [("aggregate","Promise.all: [4,5,6]"),("heap","Objects: [4,2,3] / true"),("functions","Functions: 26"),("promise","Promise: 42"),("async","Microtask: ABC"),("loop-control","Циклы: 5"),("move-result","DOM: true / false")]{let i=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some(name)).unwrap();assert_eq!(d.text_content(i),expected);}
         let counter=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("counter")).unwrap();
         vm.run(&mut d,"inc();").unwrap();assert_eq!(d.text_content(counter),"1");
     }

@@ -46,9 +46,18 @@ struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>}
 #[derive(Clone)]
 struct Environment{vars:HashMap<String,Val>,parent:Option<usize>,captured:bool}
 #[derive(Clone)]
-struct Reaction{target:usize,fulfilled:Option<String>,rejected:Option<String>}
+enum Reaction{
+    Then{target:usize,fulfilled:Option<String>,rejected:Option<String>},
+    Finally{target:usize,callback:String},
+    Preserve{target:usize,original:Result<Val,Val>},
+    Aggregate{target:usize,index:usize}
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum AggregateMode{All,Race,AllSettled}
+#[derive(Clone)]
+struct Aggregate{mode:AggregateMode,remaining:usize,values:Vec<Option<Val>>}
 #[derive(Clone,Default)]
-struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>}
+struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>,aggregate:Option<Aggregate>}
 #[derive(Clone)]
 enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone,Default)]
@@ -162,26 +171,37 @@ impl<'a> Parser<'a>{
     }
     fn promise_static(&mut self,depth:usize)->R<Val>{
         let method=self.property()?;
-        if !matches!(method.as_str(),"resolve"|"reject"){return Err("unsupported Promise static method".into())}
+        if !matches!(method.as_str(),"resolve"|"reject"|"all"|"race"|"allSettled"){return Err("unsupported Promise static method".into())}
         let args=self.args(depth)?;
         if args.len()>1{return Err("Promise supports one argument".into())}
         let value=args.into_iter().next().unwrap_or(Val::Undefined);
+        let mode=match method.as_str(){"all"=>Some(AggregateMode::All),"race"=>Some(AggregateMode::Race),"allSettled"=>Some(AggregateMode::AllSettled),_=>None};
+        if let Some(mode)=mode{
+            let Val::Array(id)=value else{return Err("Promise aggregate expects an array".into())};
+            let items=self.vm.array(id)?.clone();
+            return self.vm.aggregate_promise(mode,items)
+        }
         if method=="resolve"{if let Val::Promise(id)=&value{return Ok(Val::Promise(*id))}}
         let id=self.vm.new_promise()?;
         self.vm.settle_promise(id,if method=="resolve"{Ok(value)}else{Err(value)})?;
         Ok(Val::Promise(id))
     }
     fn promise_method(&mut self,id:usize,key:&str)->R<Val>{
-        if !matches!(key,"then"|"catch"){return Err("unsupported Promise method".into())}
+        if !matches!(key,"then"|"catch"|"finally"){return Err("unsupported Promise method".into())}
         self.expect('(')?;
         let first=if self.peek()==&Token::P(')'){None}else{self.promise_callback()?};
+        if key=="finally"{
+            self.expect(')')?;let target=self.vm.new_promise()?;
+            let reaction=if let Some(callback)=first{Reaction::Finally{target,callback}}else{Reaction::Then{target,fulfilled:None,rejected:None}};
+            self.vm.attach_reaction(id,reaction)?;return Ok(Val::Promise(target))
+        }
         let (fulfilled,rejected)=if key=="then"{
             let second=if self.eat(','){self.promise_callback()?}else{None};
             (first,second)
         }else{(None,first)};
         self.expect(')')?;
         let target=self.vm.new_promise()?;
-        self.vm.attach_reaction(id,Reaction{target,fulfilled,rejected})?;
+        self.vm.attach_reaction(id,Reaction::Then{target,fulfilled,rejected})?;
         Ok(Val::Promise(target))
     }
     fn callback(&mut self)->R<String>{
@@ -581,15 +601,55 @@ impl Runtime{
     fn settle_promise(&mut self,id:usize,value:Result<Val,Val>)->R<()>{
         let p=self.promises.get_mut(id).ok_or("invalid Promise")?;
         if p.result.is_some(){return Err("Promise already settled".into())}
-        p.result=Some(value.clone());
+        p.result=Some(value.clone());p.aggregate=None;
         let waiting=std::mem::take(&mut p.waiting);
         for reaction in waiting{self.enqueue(Microtask::Reaction(reaction,value.clone()))?;}Ok(())
     }
     fn resolve_promise(&mut self,id:usize,value:Val)->R<()>{
         if let Val::Promise(source)=value{
             if source==id{return self.settle_promise(id,Err(Val::Text("Promise cycle".into())))}
-            self.attach_reaction(source,Reaction{target:id,fulfilled:None,rejected:None})
+            self.attach_reaction(source,Reaction::Then{target:id,fulfilled:None,rejected:None})
         }else{self.settle_promise(id,Ok(value))}
+    }
+    fn aggregate_promise(&mut self,mode:AggregateMode,items:Vec<Val>)->R<Val>{
+        // Limit fan-out independently of the general dense array limit.
+        if items.len()>16{return Err("Promise aggregate item limit".into())}
+        let target=self.new_promise()?;
+        if items.is_empty(){
+            if mode!=AggregateMode::Race{let empty=self.new_array(vec![])?;self.settle_promise(target,Ok(empty))?;}
+            return Ok(Val::Promise(target))
+        }
+        self.promises[target].aggregate=Some(Aggregate{mode,remaining:items.len(),values:vec![None;items.len()]});
+        for (index,item) in items.into_iter().enumerate(){
+            let reaction=Reaction::Aggregate{target,index};
+            if let Val::Promise(source)=item{self.attach_reaction(source,reaction)?;}
+            else{self.enqueue(Microtask::Reaction(reaction,Ok(item)))?;}
+        }
+        Ok(Val::Promise(target))
+    }
+    fn aggregate_result(&mut self,target:usize,index:usize,result:Result<Val,Val>)->R<()>{
+        let p=self.promises.get(target).ok_or("invalid Promise")?;
+        if p.result.is_some(){return Ok(())}
+        let mode=p.aggregate.as_ref().ok_or("missing Promise aggregate")?.mode;
+        if mode==AggregateMode::Race||mode==AggregateMode::All&&result.is_err(){return self.settle_promise(target,result)}
+        let value=match (mode,result){
+            (AggregateMode::All,Ok(v))=>v,
+            (AggregateMode::AllSettled,r)=>{
+                let mut o=HashMap::new();
+                match r{Ok(v)=>{o.insert("status".into(),Val::Text("fulfilled".into()));o.insert("value".into(),v);},
+                    Err(v)=>{o.insert("status".into(),Val::Text("rejected".into()));o.insert("reason".into(),v);}}
+                self.new_object(o)?
+            },
+            _=>return Err("invalid aggregate state".into())
+        };
+        let aggregate=self.promises[target].aggregate.as_mut().ok_or("missing Promise aggregate")?;
+        let slot=aggregate.values.get_mut(index).ok_or("invalid aggregate index")?;
+        if slot.is_some(){return Err("duplicate Promise aggregate result".into())}
+        *slot=Some(value);aggregate.remaining-=1;
+        if aggregate.remaining==0{
+            let values=aggregate.values.iter().map(|v|v.clone().ok_or("missing Promise result")).collect::<Result<Vec<_>,_>>()?;
+            let array=self.new_array(values)?;self.settle_promise(target,Ok(array))?;
+        }Ok(())
     }
     pub fn run(&mut self,dom:&mut Dom,source:&str)->R<()>{
         let ts=lex(source)?;
@@ -601,14 +661,27 @@ impl Runtime{
             drained+=1;if drained>32{return Err("microtask checkpoint limit".into())}
             match task{
                 Microtask::Callback(name)=>{p.call_function(&name,vec![])?;},
-                Microtask::Reaction(reaction,value)=>{
-                    let handler=if value.is_ok(){reaction.fulfilled}else{reaction.rejected};
-                    if let Some(name)=handler{
-                        let input=match value{Ok(v)|Err(v)=>v};
-                        // Execution errors retain the interpreter's existing transaction rollback semantics.
-                        let result=p.call_function(&name,vec![input])?;
-                        p.vm.resolve_promise(reaction.target,result)?;
-                    }else{p.vm.settle_promise(reaction.target,value)?;}
+                Microtask::Reaction(reaction,value)=>match reaction{
+                    Reaction::Then{target,fulfilled,rejected}=>{
+                        let handler=if value.is_ok(){fulfilled}else{rejected};
+                        if let Some(name)=handler{
+                            let input=match value{Ok(v)|Err(v)=>v};
+                            // Interpreter errors preserve transaction rollback semantics.
+                            let result=p.call_function(&name,vec![input])?;
+                            p.vm.resolve_promise(target,result)?;
+                        }else{p.vm.settle_promise(target,value)?;}
+                    },
+                    Reaction::Finally{target,callback}=>{
+                        let result=p.call_function(&callback,vec![])?;
+                        if let Val::Promise(source)=result{
+                            if source==target{p.vm.settle_promise(target,Err(Val::Text("Promise cycle".into())))?;}
+                            else{p.vm.attach_reaction(source,Reaction::Preserve{target,original:value})?;}
+                        }else{p.vm.settle_promise(target,value)?;}
+                    },
+                    Reaction::Preserve{target,original}=>{
+                        p.vm.settle_promise(target,if value.is_err(){value}else{original})?;
+                    },
+                    Reaction::Aggregate{target,index}=>p.vm.aggregate_result(target,index,value)?
                 }
             }
         }
@@ -776,6 +849,37 @@ mod tests{
         vm.run(&mut d,"let list=[1,2,3];list.forEach((v,i,a)=>{if(i===0){a[1]=9;}});let out=list.join(',');let obj={n:2};Promise.resolve(obj).then(v=>{v.n=8;});").unwrap();
         assert_eq!(vm.vars.get("out"),Some(&Val::Text("1,9,3".into())));
         vm.run(&mut d,"let result=obj.n;").unwrap();assert_eq!(vm.vars.get("result"),Some(&Val::Num(8.)));
+    }
+    #[test] fn promise_all_order_and_empty(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let out='';let first=Promise.resolve(2).then(x=>x*3);Promise.all([first,4,Promise.resolve(9)]).then(v=>{out=JSON.stringify(v);});let empty='';Promise.all([]).then(v=>{empty=JSON.stringify(v);});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Text("[6,4,9]".into())));
+        assert_eq!(vm.vars.get("empty"),Some(&Val::Text("[]".into())));
+        vm.run(&mut d,"let pending=Promise.race([]);let never=0;pending.then(v=>{never=1;});").unwrap();
+        assert_eq!(vm.vars.get("never"),Some(&Val::Num(0.)));
+    }
+    #[test] fn promise_race_and_rejection(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let winner='';let slow=Promise.resolve('slow').then(x=>x);Promise.race([slow,'fast']).then(x=>{winner=x;});let error='';Promise.all([1,Promise.reject('bad'),3]).catch(x=>{error=x;});").unwrap();
+        assert_eq!(vm.vars.get("winner"),Some(&Val::Text("fast".into())));
+        assert_eq!(vm.vars.get("error"),Some(&Val::Text("bad".into())));
+        vm.run(&mut d,"let rejected='';Promise.race([Promise.reject('no'),4]).catch(x=>{rejected=x;});").unwrap();
+        assert_eq!(vm.vars.get("rejected"),Some(&Val::Text("no".into())));
+    }
+    #[test] fn promise_settled_and_finally(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let summary='';Promise.allSettled([2,Promise.reject('bad')]).then(v=>{summary=JSON.stringify(v);});let order='';Promise.resolve(4).finally(()=>{order=order+'F';return Promise.resolve(9);}).then(v=>{order=order+v;});Promise.reject('old').finally(()=>Promise.reject('new')).catch(v=>{order=order+v;});").unwrap();
+        assert_eq!(vm.vars.get("summary"),Some(&Val::Text("[{\"status\":\"fulfilled\",\"value\":2},{\"reason\":\"bad\",\"status\":\"rejected\"}]".into())));
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("F4new".into())));
+        vm.run(&mut d,"let pass='';Promise.reject('original').finally(()=>2).catch(v=>{pass=v;});").unwrap();
+        assert_eq!(vm.vars.get("pass"),Some(&Val::Text("original".into())));
+    }
+    #[test] fn promise_aggregate_limits_and_rollback(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        assert!(vm.run(&mut d,"let a=[];for(let i=0;i<17;i++){a.push(i);}Promise.all(a);").is_err());
+        assert!(vm.promises.is_empty());assert!(vm.arrays.is_empty());
+        assert!(vm.run(&mut d,"Promise.all([1,2]).then(()=>missing());").is_err());
+        assert!(vm.promises.is_empty());assert!(vm.microtasks.is_empty());
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
