@@ -246,7 +246,7 @@ impl Tab{
         for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.last().and_then(|r|r.first()).is_none_or(|&j|self.page.blocks[j].boxes.iter().map(|x|x.id).ne(b.boxes.iter().map(|x|x.id))){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
         let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;let last_query=self.last_query.as_deref();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
-            ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1.,egui::Color32::from_gray(180));
+            ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1_f32,egui::Color32::from_gray(180));
             
             if page.url=="about:home"{
                 ui.add_space(36.);
@@ -283,7 +283,7 @@ impl Tab{
                         let available=ui.available_width();
                         for &i in row{
                             let b=&page.blocks[i];
-                            let draw=|ui:&mut egui::Ui|{
+                            let mut draw=|ui:&mut egui::Ui|{
                             if let Some(id)=b.control {
                                 let node=&page.dom.nodes[id];let tag=page.dom.tag(id);
                                 let typ=node.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
@@ -297,7 +297,7 @@ impl Tab{
                                         if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
                                     }else{
                                         let label=if val.is_empty(){hint.to_string()}else{val.chars().take(100).collect()};
-                                        if ui.add_sized([w,36.],egui::Button::new(label).fill(egui::Color32::WHITE).stroke(egui::Stroke::new(1.,egui::Color32::from_gray(175))).truncate()).clicked(){edit_field=Some(id);}
+                                        if ui.add_sized([w,36.],egui::Button::new(label).fill(egui::Color32::WHITE).stroke(egui::Stroke::new(1_f32,egui::Color32::from_gray(175))).truncate()).clicked(){edit_field=Some(id);}
                                     }
                                 }else if b.event.is_some()&&(js_enabled||page.url=="about:js")&&(tag=="button"||tag=="input")&&matches!(typ.as_str(),"button"|"submit"){
                                     let name=if b.text.trim().is_empty(){"OK"}else{&b.text};if ui.button(name).clicked(){run_event=b.event;}
@@ -327,7 +327,7 @@ impl Tab{
                                 let gap=b.cell_gap.max(ui.spacing().item_spacing.x);
                                 let w=((available+gap)*f-gap-2.).max(20.);
                                 ui.allocate_ui_with_layout(egui::vec2(w,0.),egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(w);draw(ui);});
-                            }else{let mut draw=draw;draw(ui);}
+                            }else{draw(ui);}
                         }
                     });
                     if bottom>0.{ui.add_space(bottom);}
@@ -421,7 +421,7 @@ impl eframe::App for Browser{
                 ui.menu_button(format!("Вкладки {}",self.tabs.len()),|ui|{
                     for (i,t) in self.tabs.iter().enumerate(){
                         let name:String=if t.page.url=="about:home"{"Новая вкладка".into()}else{t.page.title.chars().take(40).collect()};
-                        if ui.selectable_label(i==self.active,if name.is_empty(){"Страница".into()}else{name}).clicked(){self.active=i;ui.close_menu();}
+                        if ui.selectable_label(i==self.active,if name.is_empty(){"Страница".into()}else{name}).clicked(){self.active=i;ui.close();}
                     }
                 });
                 if ui.add_enabled(self.tabs.len()<6,egui::Button::new("+")).clicked(){add=true;}
@@ -519,11 +519,11 @@ fn nav_icon(ui:&mut egui::Ui,kind:&str,hint:&str,enabled:bool)->egui::Response{
     let (r,response)=ui.allocate_exact_size(egui::vec2(38.,32.),if enabled{egui::Sense::click()}else{egui::Sense::hover()});
     let v=ui.visuals();let c=if !enabled{v.weak_text_color()}else{v.text_color()};
     if response.hovered()&&enabled{ui.painter().rect_filled(r,8,v.widgets.hovered.bg_fill);}
-    let p=r.center();let line=|a:(f32,f32),b:(f32,f32)|{ui.painter().line_segment([p+egui::vec2(a.0,a.1),p+egui::vec2(b.0,b.1)],egui::Stroke::new(1.8,c));};
+    let p=r.center();let line=|a:(f32,f32),b:(f32,f32)|{ui.painter().line_segment([p+egui::vec2(a.0,a.1),p+egui::vec2(b.0,b.1)],egui::Stroke::new(1.8_f32,c));};
     match kind{
         "back"|"forward"=>{let k=if kind=="back"{1.}else{-1.};line((-8.*k,0.),(8.*k,0.));line((-8.*k,0.),(-1.*k,-7.));line((-8.*k,0.),(-1.*k,7.));},
         "home"=>{line((-9.,-1.),(0.,-9.));line((0.,-9.),(9.,-1.));line((-6.,-2.),(-6.,8.));line((-6.,8.),(6.,8.));line((6.,8.),(6.,-2.));},
-        "reload"=>{let pts=(0..=20).map(|i|{let a=0.7+i as f32*5.2/20.;p+egui::vec2(a.cos()*8.,a.sin()*8.)}).collect::<Vec<_>>();ui.painter().add(egui::Shape::line(pts,egui::Stroke::new(1.8,c)));line((8.,-3.),(8.,-9.));line((8.,-3.),(2.,-3.));},
+        "reload"=>{let pts=(0..=20).map(|i|{let a=0.7+i as f32*5.2/20.;p+egui::vec2(a.cos()*8.,a.sin()*8.)}).collect::<Vec<_>>();ui.painter().add(egui::Shape::line(pts,egui::Stroke::new(1.8_f32,c)));line((8.,-3.),(8.,-9.));line((8.,-3.),(2.,-3.));},
         _=>{for y in [-6.,0.,6.]{ui.painter().circle_filled(p+egui::vec2(0.,y),1.7,c);}}
     }response.on_hover_text(hint)
 }
