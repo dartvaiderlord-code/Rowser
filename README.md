@@ -1,4 +1,4 @@
-# Rowser 0.14.0
+# Rowser 0.15.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.14-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.15-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -36,3 +36,7 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.14 preview
 - Native JavaScript function values, arrow functions (simple parameters, expression or block bodies), anonymous function expressions, nested functions and shared lexical function environments with bounded arena. Uncaptured call frames are reused; captured frames and function records are retained until document disposal. Transaction cloning preserves rollback. No full block scoping, hoisting, this/arguments binding, default/rest parameters, destructuring or garbage collection.
 - Array.map/filter/reduce/forEach/some/every on existing immutable arrays; callback arguments and short-circuit behavior. Arrow callbacks work with the limited Promise and event APIs. Added regression tests for lexical environments, rollback, array methods, and actual embedded Lab 10. No new dependencies. Google compatibility remains unverified.
+
+## 0.15 preview
+- Native shared object/array identities in a bounded per-document arena with copy-on-write transaction snapshots. Property/index assignments (including nested paths, += and standalone ++/--), dense array push/pop/shift/unshift/reverse and length truncation. Callback iterations read current values with original length. JSON reads heap references and rejects cycles. Tests cover aliasing, rollback, cycles, callback mutation, Promise sharing and actual Lab 11.
+- Limits: 512 collections per document, 128 entries per collection, no reclamation until page disposal, no sparse arrays, general expression assignment, prototypes, property descriptors, this, or full ECMAScript semantics. JSON property order remains sorted. No new dependencies. Fetch and Google compatibility remain unimplemented/unverified.

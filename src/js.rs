@@ -34,7 +34,7 @@ fn lex(s:&str)->R<Vec<Token>>{
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Promise(usize),Function(String),Null,Undefined}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(usize),Object(usize),Promise(usize),Function(String),Null,Undefined}
 impl Val{
     fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
     fn truth(&self)->bool{match self{Self::Null|Self::Undefined=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
@@ -52,7 +52,7 @@ struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>}
 #[derive(Clone)]
 enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>,environments:Vec<Option<Environment>>}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>,environments:Vec<Option<Environment>>,arrays:Vec<Arc<Vec<Val>>>,objects:Vec<Arc<HashMap<String,Val>>>}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
@@ -209,15 +209,15 @@ impl<'a> Parser<'a>{
             "documentElement"=>Ok(self.find("html").map(Val::Node).unwrap_or(Val::Null)),
             "readyState"=>Ok(Val::Text(if self.vm.loading{"loading"}else{"complete"}.into())),
             "createElement"=>{let a=self.args(depth)?;let tag=a.first().ok_or("tag expected")?.text();Ok(Val::Node(self.dom.create_element(&tag)?))},
-            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=self.dom.document_order().into_iter().filter(|&i|self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();Ok(Val::Array(Arc::new(nodes)))},
+            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=self.dom.document_order().into_iter().filter(|&i|self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();self.vm.new_array(nodes)},
             "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok((if name=="getElementById"{self.dom.document_order().into_iter().find(|&i|self.dom.nodes[i].attr("id")==s.strip_prefix('#'))}else{self.find(&s)}).map(Val::Node).unwrap_or(Val::Null))},
             _=>Err("unsupported document API".into())
         }
     }
-    fn read_prop(&self,v:Val,key:&str)->R<Val>{
+    fn read_prop(&mut self,v:Val,key:&str)->R<Val>{
         match (v,key){(Val::Node(i),"textContent"|"innerText")=>Ok(Val::Text(self.dom.text_content(i))),
             (Val::Node(i),"tagName")=>Ok(Val::Text(self.dom.tag(i).to_ascii_uppercase())),(Val::Node(i),"id"|"className")=>Ok(Val::Text(self.dom.nodes[i].attr(if key=="id"{"id"}else{"class"}).unwrap_or("").into())),(Val::Node(i),"parentElement")=>Ok(self.dom.nodes[i].parent.filter(|&p|p!=0).map(Val::Node).unwrap_or(Val::Null)),
-            (Val::Node(i),"children")=>Ok(Val::Array(Arc::new(self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty()).take(128).map(Val::Node).collect()))),
+            (Val::Node(i),"children")=>{let nodes=self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty()).take(128).map(Val::Node).collect();self.vm.new_array(nodes)},
             (Val::Node(i),"childElementCount")=>Ok(Val::Num(self.dom.nodes[i].children.iter().filter(|&&n|!self.dom.tag(n).is_empty()).count() as f64)),
             (Val::Node(i),"firstElementChild"|"lastElementChild")=>{
                 let mut children=self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty());
@@ -226,7 +226,7 @@ impl<'a> Parser<'a>{
             },
             (Val::Node(i),"isConnected")=>Ok(Val::Bool(self.dom.connected(i))),
             (Val::Node(i),"value")=>Ok(Val::Text(self.dom.nodes[i].attr("value").unwrap_or("").into())),
-            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(Val::Array(a),"length")=>Ok(Val::Num(a.len() as f64)),(Val::Object(a),k)=>Ok(a.get(k).cloned().unwrap_or(Val::Undefined)),_=>Err("unsupported property".into())}
+            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(v @ (Val::Array(_)|Val::Object(_)),k)=>self.vm.collection_get(&v,k),_=>Err("unsupported property".into())}
     }
     fn method(&mut self,v:Val,key:&str,a:Vec<Val>)->R<Val>{
         let first=a.first().map(Val::text).unwrap_or_default();
@@ -236,33 +236,54 @@ impl<'a> Parser<'a>{
                 "includes"=>Val::Bool(s.contains(&first)),"startsWith"=>Val::Bool(s.starts_with(&first)),"endsWith"=>Val::Bool(s.ends_with(&first)),
                 "indexOf"=>Val::Num(s.find(&first).map(|i|s[..i].encode_utf16().count() as f64).unwrap_or(-1.)),
                 "replace"=>{let replacement=a.get(1).map(Val::text).unwrap_or_default();if s.len()+replacement.len()>16384{return Err("string limit".into())}Val::Text(s.replacen(&first,&replacement,1))},
-                "split"=>{let items:Vec<_>=if first.is_empty(){s.chars().take(128).map(|c|Val::Text(c.to_string())).collect()}else{s.split(&first).take(128).map(|t|Val::Text(t.into())).collect()};Val::Array(Arc::new(items))},
+                "split"=>{let items:Vec<_>=if first.is_empty(){s.chars().take(128).map(|c|Val::Text(c.to_string())).collect()}else{s.split(&first).take(128).map(|t|Val::Text(t.into())).collect()};self.vm.new_array(items)?},
                 _=>return Err("unsupported string method".into())
             }),
-            Val::Array(items) if matches!(key,"map"|"filter"|"forEach"|"some"|"every"|"reduce")=>{
+            Val::Array(id) if matches!(key,"push"|"pop"|"shift"|"unshift"|"reverse")=>{
+                let items=self.vm.array_mut(id)?;
+                match key{
+                    "push"|"unshift"=>{if items.len()+a.len()>128{return Err("array limit".into())}
+                        if key=="push"{items.extend(a)}else{items.splice(0..0,a);}
+                        Ok(Val::Num(items.len() as f64))},
+                    "pop"=>Ok(items.pop().unwrap_or(Val::Undefined)),
+                    "shift"=>Ok(if items.is_empty(){Val::Undefined}else{items.remove(0)}),
+                    _=>{items.reverse();Ok(Val::Array(id))}
+                }
+            },
+            Val::Array(id) if matches!(key,"map"|"filter"|"forEach"|"some"|"every"|"reduce")=>{
                 let Some(Val::Function(name))=a.first()else{return Err("array callback expected".into())};
-                let mut out=vec![];
+                let len=self.vm.array(id)?.len();let mut out=vec![];
                 if key=="reduce"{
-                    let (mut acc,start)=if let Some(v)=a.get(1){(v.clone(),0)}else{(items.first().cloned().ok_or("reduce of empty array")?,1)};
-                    for (i,v) in items.iter().enumerate().skip(start){acc=self.call_function(name,vec![acc,v.clone(),Val::Num(i as f64),Val::Array(items.clone())])?;}return Ok(acc)
+                    let (mut acc,start)=if let Some(v)=a.get(1){(v.clone(),0)}else{(self.vm.array(id)?.first().cloned().ok_or("reduce of empty array")?,1)};
+                    for i in start..len{let Some(v)=self.vm.array(id)?.get(i).cloned()else{continue};acc=self.call_function(name,vec![acc,v,Val::Num(i as f64),Val::Array(id)])?;}return Ok(acc)
                 }
-                for (i,v) in items.iter().enumerate(){
-                    let result=self.call_function(name,vec![v.clone(),Val::Num(i as f64),Val::Array(items.clone())])?;
-                    match key{"map"=>out.push(result),"filter"=>if result.truth(){out.push(v.clone())},"some"=>if result.truth(){return Ok(Val::Bool(true))},"every"=>if !result.truth(){return Ok(Val::Bool(false))},_=>{}}
+                for i in 0..len{
+                    let Some(v)=self.vm.array(id)?.get(i).cloned()else{if key=="map"{out.push(Val::Undefined);}continue};
+                    let result=self.call_function(name,vec![v.clone(),Val::Num(i as f64),Val::Array(id)])?;
+                    match key{"map"=>out.push(result),"filter"=>if result.truth(){out.push(v)},"some"=>if result.truth(){return Ok(Val::Bool(true))},"every"=>if !result.truth(){return Ok(Val::Bool(false))},_=>{}}
                 }
-                Ok(match key{"some"=>Val::Bool(false),"every"=>Val::Bool(true),"forEach"=>Val::Undefined,_=>Val::Array(Arc::new(out))})
+                match key{"some"=>Ok(Val::Bool(false)),"every"=>Ok(Val::Bool(true)),"forEach"=>Ok(Val::Undefined),_=>self.vm.new_array(out)}
             },
-            Val::Array(items) if key=="slice"=>{
-                let len=items.len() as i64;let index=|v:&Val|->R<usize>{let n=v.number()? as i64;Ok(if n<0{(len+n).max(0)}else{n.min(len)} as usize)};
+            Val::Array(id) if key=="slice"=>{
+                let items=self.vm.array(id)?;let len=items.len() as i64;
+                let index=|v:&Val|->R<usize>{let n=v.number()? as i64;Ok(if n<0{(len+n).max(0)}else{n.min(len)} as usize)};
                 let start=a.first().map(index).transpose()?.unwrap_or(0);let end=a.get(1).map(index).transpose()?.unwrap_or(items.len()).max(start);
-                Ok(Val::Array(Arc::new(items[start..end].to_vec())))
+                let result=items[start..end].to_vec();self.vm.new_array(result)
             },
-            Val::Array(items) if key=="includes"||key=="indexOf"=>{
-                let sought=a.first().unwrap_or(&Val::Undefined);
-                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
+            Val::Array(id) if key=="includes"||key=="indexOf"=>{
+                let items=self.vm.array(id)?;let sought=a.first().unwrap_or(&Val::Undefined);
+                let len=items.len() as i64;let from=a.get(1).map(Val::number).transpose()?.unwrap_or(0.) as i64;
+                let start=if from<0{(len+from).max(0)}else{from.min(len)} as usize;
+                let i=items.iter().enumerate().skip(start).find(|(_,v)|*v==sought||key=="includes"&&matches!((*v,sought),(Val::Num(a),Val::Num(b)) if a.is_nan()&&b.is_nan())).map(|(i,_)|i);
                 Ok(if key=="includes"{Val::Bool(i.is_some())}else{Val::Num(i.map(|i|i as f64).unwrap_or(-1.))})
             },
-            Val::Array(items) if key=="join"=>{let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();for (i,v) in items.iter().enumerate(){let t=v.text();if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))},
+            Val::Array(id) if key=="join"=>{
+                let items=self.vm.array(id)?;let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();
+                for (i,v) in items.iter().enumerate(){let t=if matches!(v,Val::Null|Val::Undefined){String::new()}else{v.text()};if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))
+            },
+            Val::Object(id)=>{
+                let Some(Val::Function(name))=self.vm.object(id)?.get(key).cloned()else{return Err("unsupported object method".into())};self.call_function(&name,a)
+            },
             Val::Node(i) if key=="matches"=>Ok(Val::Bool(self.dom.selector_matches(i,&first))),
             Val::Node(i) if key=="contains"=>{
                 let Some(Val::Node(child))=a.first()else{return Ok(Val::Bool(false))};
@@ -277,16 +298,16 @@ impl<'a> Parser<'a>{
         if args.len()!=1{return Err("builtin requires exactly one argument".into())}
         let v=&args[0];
         match (namespace,method.as_str()){
-            ("JSON","parse")=>json::parse(&v.text()),
-            ("JSON","stringify")=>json::stringify(v),
+            ("JSON","parse")=>json::parse(&v.text(),self.vm),
+            ("JSON","stringify")=>json::stringify(v,self.vm),
             ("Array","isArray")=>Ok(Val::Bool(matches!(v,Val::Array(_)))),
             ("Object","keys"|"values"|"entries")=>{
                 let pairs:Vec<(String,Val)>=match v{
-                    Val::Object(o)=>{let mut keys:Vec<_>=o.keys().collect();keys.sort();keys.into_iter().map(|k|(k.clone(),o[k].clone())).collect()},
-                    Val::Array(a)=>a.iter().enumerate().map(|(i,v)|(i.to_string(),v.clone())).collect(),
+                    Val::Object(id)=>{let o=self.vm.object(*id)?;let mut keys:Vec<_>=o.keys().collect();keys.sort();keys.into_iter().map(|k|(k.clone(),o[k].clone())).collect()},
+                    Val::Array(id)=>self.vm.array(*id)?.iter().enumerate().map(|(i,v)|(i.to_string(),v.clone())).collect(),
                     _=>return Err("unsupported Object input".into())
                 };
-                Ok(Val::Array(Arc::new(pairs.into_iter().map(|(k,v)|match method.as_str(){"keys"=>Val::Text(k),"values"=>v,_=>Val::Array(Arc::new(vec![Val::Text(k),v]))}).collect())))
+                let mut out=vec![];for (k,v) in pairs{out.push(match method.as_str(){"keys"=>Val::Text(k),"values"=>v,_=>self.vm.new_array(vec![Val::Text(k),v])?});}self.vm.new_array(out)
             },
             _=>Err("unsupported builtin".into())
         }
@@ -299,13 +320,13 @@ impl<'a> Parser<'a>{
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
-            Token::P('[')=>{let mut a=vec![];if !self.eat(']'){loop{if a.len()>=128{return Err("array limit".into())}a.push(self.expr(depth+1,0)?);if self.eat(']'){break}self.expect(',')?;}}Val::Array(Arc::new(a))},
-            Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}Val::Object(Arc::new(a))},
+            Token::P('[')=>{let mut a=vec![];if !self.eat(']'){loop{if a.len()>=128{return Err("array limit".into())}a.push(self.expr(depth+1,0)?);if self.eat(']'){break}self.expect(',')?;}}self.vm.new_array(a)?},
+            Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}self.vm.new_object(a)?},
             _=>return Err("expression expected".into())
         }};
         loop{if self.eat('.') {let key=self.id()?;if let Val::Promise(id)=&v{let id=*id;v=self.promise_method(id,&key)?;}else if key=="getAttribute"&&self.peek()==&Token::P('('){let a=self.args(depth)?;let k=a.first().ok_or("attribute expected")?.text();let Val::Node(i)=v else{return Err("element expected".into())};v=self.dom.nodes[i].attr(&k).map(|s|Val::Text(s.into())).unwrap_or(Val::Null);}else if self.peek()==&Token::P('('){let a=self.args(depth)?;v=self.method(v,&key,a)?;}else{v=self.read_prop(v,&key)?;}}
             else if self.peek()==&Token::P('('){let Val::Function(name)=v else{return Err("value is not callable".into())};let args=self.args(depth)?;v=self.call_function(&name,args)?;}
-            else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=match v{Val::Array(a)=>{let n=idx.number()?;if n>=0.&&n.fract()==0.{a.get(n as usize).cloned().unwrap_or(Val::Undefined)}else{Val::Undefined}},Val::Object(a)=>a.get(&idx.text()).cloned().unwrap_or(Val::Undefined),_=>return Err("indexing unsupported".into())};}
+            else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=self.vm.collection_get(&v,&idx.text())?;}
             else{break}}
         Ok(v)
     }
@@ -346,7 +367,7 @@ impl<'a> Parser<'a>{
     }
     fn binary(op:&str,lhs:Val,rhs:Val)->R<Val>{
         if matches!(op,"=="|"==="|"!="|"!=="){
-            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};
+            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>a==b,(Val::Object(a),Val::Object(b))=>a==b,_=>false};
             let eq=strict||matches!(op,"=="|"!=")&&(matches!((&lhs,&rhs),(Val::Null,Val::Undefined)|(Val::Undefined,Val::Null))||matches!((&lhs,&rhs),(Val::Num(_),Val::Text(_))|(Val::Text(_),Val::Num(_))|(Val::Bool(_),Val::Num(_)|Val::Text(_))|(Val::Num(_)|Val::Text(_),Val::Bool(_)))&&lhs.number()?==rhs.number()?);
             return Ok(Val::Bool(if op.starts_with('!'){!eq}else{eq}))
         }
@@ -386,6 +407,21 @@ impl<'a> Parser<'a>{
             "style"=>return Err("use style.property".into()),
             _=>return Err("unsupported assignment".into())
         }Ok(())
+    }
+    fn collection_statement(&mut self,head:&str)->R<()>{
+        let mut receiver=self.lookup(head)?;
+        loop{
+            self.tick()?;
+            let key=if self.eat('.') {self.id()?}else if self.eat('['){let key=self.expr(0,0)?.text();self.expect(']')?;key}else{return Err("property expected".into())};
+            if self.eat('='){let value=self.expr(0,0)?;return self.vm.collection_set(&receiver,&key,value)}
+            if let Token::Op(op)=self.peek().clone(){
+                if matches!(op.as_str(),"+="|"-="|"*="|"/="|"%="){self.next();let old=self.vm.collection_get(&receiver,&key)?;let rhs=self.expr(0,0)?;let value=Self::binary(&op[..1],old,rhs)?;return self.vm.collection_set(&receiver,&key,value)}
+            }
+            if self.eat('+'){self.expect('+')?;let n=self.vm.collection_get(&receiver,&key)?.number()?;return self.vm.collection_set(&receiver,&key,Val::Num(n+1.))}
+            if self.eat('-'){self.expect('-')?;let n=self.vm.collection_get(&receiver,&key)?.number()?;return self.vm.collection_set(&receiver,&key,Val::Num(n-1.))}
+            if self.peek()==&Token::P('('){let args=self.args(0)?;self.method(receiver,&key,args)?;return Ok(())}
+            receiver=self.vm.collection_get(&receiver,&key)?;
+        }
     }
     fn statement(&mut self)->R<()>{
         if self.eat(';'){return Ok(())}
@@ -443,7 +479,9 @@ impl<'a> Parser<'a>{
             self.dom.set_title(&v)?;
         }else if self.peek()==&Token::P('('){
             let args=self.args(0)?;self.call(&head,args)?;
-        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Array(_))){
+        }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_))){
+            self.collection_statement(&head)?;
+        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_))){
             self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
@@ -484,6 +522,49 @@ impl<'a> Parser<'a>{
     }
 }
 impl Runtime{
+    fn array(&self,id:usize)->R<&Vec<Val>>{self.arrays.get(id).map(Arc::as_ref).ok_or("invalid array reference".into())}
+    fn object(&self,id:usize)->R<&HashMap<String,Val>>{self.objects.get(id).map(Arc::as_ref).ok_or("invalid object reference".into())}
+    fn new_array(&mut self,values:Vec<Val>)->R<Val>{
+        if self.arrays.len()+self.objects.len()>=512||values.len()>128{return Err("heap or array limit".into())}
+        let id=self.arrays.len();self.arrays.push(Arc::new(values));Ok(Val::Array(id))
+    }
+    fn new_object(&mut self,values:HashMap<String,Val>)->R<Val>{
+        if self.arrays.len()+self.objects.len()>=512||values.len()>128||values.keys().any(|k|k.len()>1024){return Err("heap or object limit".into())}
+        let id=self.objects.len();self.objects.push(Arc::new(values));Ok(Val::Object(id))
+    }
+    fn array_mut(&mut self,id:usize)->R<&mut Vec<Val>>{self.arrays.get_mut(id).map(Arc::make_mut).ok_or("invalid array reference".into())}
+    fn object_mut(&mut self,id:usize)->R<&mut HashMap<String,Val>>{self.objects.get_mut(id).map(Arc::make_mut).ok_or("invalid object reference".into())}
+    // Dense array subset: canonical indices only. Do not silently create sparse arrays.
+    fn array_index(key:&str)->Option<usize>{
+        let n=key.parse::<usize>().ok()?;if n.to_string()==key{Some(n)}else{None}
+    }
+    fn collection_get(&self,v:&Val,key:&str)->R<Val>{
+        match v{
+            Val::Array(id)=>{let a=self.array(*id)?;if key=="length"{Ok(Val::Num(a.len() as f64))}else{Ok(Self::array_index(key).and_then(|i|a.get(i)).cloned().unwrap_or(Val::Undefined))}},
+            Val::Object(id)=>Ok(self.object(*id)?.get(key).cloned().unwrap_or(Val::Undefined)),
+            _=>Err("collection expected".into())
+        }
+    }
+    fn collection_set(&mut self,v:&Val,key:&str,value:Val)->R<()>{
+        match v{
+            Val::Array(id)=>{
+                let a=self.array_mut(*id)?;
+                if key=="length"{
+                    let n=value.number()?;if !n.is_finite()||n<0.||n.fract()!=0.||n>a.len() as f64{return Err("only array length truncation is supported".into())}
+                    a.truncate(n as usize);
+                }else{
+                    let i=Self::array_index(key).ok_or("unsupported array property")?;
+                    if i>=128||i>a.len(){return Err("sparse array or array limit".into())}
+                    if i==a.len(){a.push(value)}else{a[i]=value}
+                }Ok(())
+            },
+            Val::Object(id)=>{
+                let o=self.object_mut(*id)?;
+                if key.len()>1024||o.len()>=128&&!o.contains_key(key){return Err("object property limit".into())}
+                o.insert(key.into(),value);Ok(())
+            },_=>Err("collection expected".into())
+        }
+    }
     fn enqueue(&mut self,task:Microtask)->R<()>{
         if self.microtasks.len()>=32{return Err("microtask queue limit".into())}
         self.microtasks.push_back(task);Ok(())
@@ -670,6 +751,31 @@ mod tests{
         vm.run(&mut d,"let out=0;let double=x=>x*2;Promise.resolve(6).then(double).then(x=>{out=x;});").unwrap();
         assert_eq!(vm.vars.get("out"),Some(&Val::Num(12.)));
         assert!(vm.run(&mut d,"let bad=(x,)=>x;").is_err());
+    }
+    #[test] fn shared_objects_and_arrays(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let a={items:[1,2]};let b=a;let c=a.items;b.items.push(3);c[0]+=9;b.name='ok';let same=a===b;let sameArray=c===a.items;let out=JSON.stringify(a);").unwrap();
+        assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("sameArray"),Some(&Val::Bool(true)));
+        assert_eq!(vm.vars.get("out"),Some(&Val::Text("{\"items\":[10,2,3],\"name\":\"ok\"}".into())));
+        vm.run(&mut d,"let tail=c.pop();c.unshift(4);let start=c.shift();c.reverse();c.length=1;let state=JSON.stringify(c);").unwrap();
+        assert_eq!(vm.vars.get("tail"),Some(&Val::Num(3.)));assert_eq!(vm.vars.get("start"),Some(&Val::Num(4.)));assert_eq!(vm.vars.get("state"),Some(&Val::Text("[2]".into())));
+    }
+    #[test] fn heap_rollback_and_cycles(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let obj={n:1};let alias=obj;let list=[obj];").unwrap();
+        assert!(vm.run(&mut d,"alias.n=7;list.push(9);document.getElementById('out').textContent='bad';missing();").is_err());
+        assert_eq!(d.text_content(1),"old");
+        vm.run(&mut d,"let state=JSON.stringify(list);obj.self=obj;let same=obj.self===obj;").unwrap();
+        assert_eq!(vm.vars.get("state"),Some(&Val::Text("[{\"n\":1}]".into())));assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));
+        assert!(vm.run(&mut d,"let invalid=JSON.stringify(obj);").is_err());
+        assert!(vm.run(&mut d,"list[99]=0;").is_err());
+        assert!(vm.run(&mut d,"for(let i=0;i<513;i++){let x={};}").is_err());
+    }
+    #[test] fn shared_array_callback_and_async(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let list=[1,2,3];list.forEach((v,i,a)=>{if(i===0){a[1]=9;}});let out=list.join(',');let obj={n:2};Promise.resolve(obj).then(v=>{v.n=8;});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Text("1,9,3".into())));
+        vm.run(&mut d,"let result=obj.n;").unwrap();assert_eq!(vm.vars.get("result"),Some(&Val::Num(8.)));
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
