@@ -14,6 +14,49 @@ fn submit_button(d:&Dom,i:usize)->bool{
 fn control(d:&Dom,i:usize)->bool{
     matches!(d.tag(i),"input"|"button"|"textarea"|"select")
 }
+pub fn is_toggle(d:&Dom,i:usize)->bool{
+    d.nodes.get(i).is_some_and(|n|n.attr("type").is_some_and(|t|t.eq_ignore_ascii_case("checkbox")||t.eq_ignore_ascii_case("radio")))
+}
+fn is_radio(d:&Dom,i:usize)->bool{
+    d.tag(i)=="input"&&d.nodes[i].attr("type").is_some_and(|t|t.eq_ignore_ascii_case("radio"))
+}
+#[derive(Default)]
+pub struct RadioGroups{by_node:HashMap<usize,usize>,groups:Vec<RadioGroup>}
+#[derive(Default)]
+struct RadioGroup{members:Vec<usize>,selected:Option<usize>}
+impl RadioGroups{
+    pub fn new(d:&Dom)->Self{
+        let order=d.document_order();
+        let mut ids=HashMap::new();
+        for &i in &order{if let Some(id)=d.nodes[i].attr("id"){ids.entry(id).or_insert(i);}}
+        let mut named=HashMap::new();let mut result=Self::default();
+        for i in order{
+            if !is_radio(d,i){continue}
+            let n=&d.nodes[i];
+            let owner=if let Some(name)=n.attr("form"){ids.get(name).copied().filter(|&id|d.tag(id)=="form")}else{
+                let mut parent=n.parent;let mut owner=None;
+                while let Some(p)=parent{if d.tag(p)=="form"{owner=Some(p);break}parent=d.nodes[p].parent;}
+                owner
+            };
+            let group=if let Some(name)=n.attr("name").filter(|s|!s.is_empty()){
+                *named.entry((owner,name)).or_insert_with(||{let id=result.groups.len();result.groups.push(RadioGroup::default());id})
+            }else{let id=result.groups.len();result.groups.push(RadioGroup::default());id};
+            let entry=&mut result.groups[group];entry.members.push(i);
+            if n.attr("checked").is_some(){entry.selected=Some(i);}
+            result.by_node.insert(i,group);
+        }
+        result
+    }
+    pub fn checked(&self,i:usize)->bool{self.by_node.get(&i).is_some_and(|&g|self.groups[g].selected==Some(i))}
+    pub fn select(&self,d:&mut Dom,i:usize)->bool{
+        let Some(&group)=self.by_node.get(&i)else{return false};
+        if !d.connected(i)||d.control_disabled(i)||!is_radio(d,i){return false}
+        for &member in &self.groups[group].members{
+            if member==i{d.set_attr(member,"checked","");}else{d.remove_attr(member,"checked");}
+        }
+        true
+    }
+}
 fn crlf(s:&str)->String{
     let mut result=String::new();let mut chars=s.chars().peekable();
     while let Some(c)=chars.next(){
@@ -33,6 +76,7 @@ pub fn prepare(d:&Dom,clicked:usize,values:&HashMap<usize,String>)->Result<Submi
     let method=override_attr("formmethod").or(f.attr("method")).unwrap_or("get");
     if !method.eq_ignore_ascii_case("get"){return Err("Only GET forms are supported; do not enter sensitive data".into())}
     let action=override_attr("formaction").or(f.attr("action")).filter(|s|!s.trim().is_empty()).map(str::to_owned);
+    let radios=RadioGroups::new(d);
     let mut fields=vec![];let mut bytes=0usize;
     for i in order{
         if !control(d,i)||d.owner_form(i)!=Some(form)||d.control_disabled(i){continue}
@@ -56,7 +100,8 @@ pub fn prepare(d:&Dom,clicked:usize,values:&HashMap<usize,String>)->Result<Submi
                 "checkbox"=>{if !values.get(&i).map(|v|v=="1").unwrap_or(n.attr("checked").is_some()){continue}n.attr("value").unwrap_or("on").into()},
                 // These types cannot yet be edited in Rowser. Reject a named one
                 // rather than silently sending a different form from the user.
-                "radio"|"image"|"range"|"color"|"date"|"datetime-local"|"month"|"week"|"time"=>return Err("Unsupported form field type".into()),
+                "radio"=>{if !radios.checked(i){continue}n.attr("value").unwrap_or("on").into()},
+                "image"|"range"|"color"|"date"|"datetime-local"|"month"|"week"|"time"=>return Err("Unsupported form field type".into()),
                 "button"|"reset"=>continue,
                 "hidden"=>n.attr("value").unwrap_or("").into(),
                 _=>values.get(&i).cloned().or_else(||n.attr("value").map(str::to_owned)).unwrap_or_default()
@@ -75,6 +120,16 @@ pub fn prepare(d:&Dom,clicked:usize,values:&HashMap<usize,String>)->Result<Submi
 mod tests{
     use super::*;
     fn id(d:&Dom,name:&str)->usize{d.document_order().into_iter().find(|&i|d.nodes[i].attr("id")==Some(name)).unwrap()}
+    #[test] fn radio_groups_and_submission(){
+        let mut d=Dom::parse("<form id='f'><input id='a' type='radio' name='choice' value='a' checked><input id='b' type='RADIO' name='choice' value='b' checked><input id='disabled' type='radio' name='choice' disabled><button id='go'>Go</button></form><input id='c' form='f' type='radio' name='choice' value='c'><form><input id='other' type='radio' name='choice' checked></form>");
+        let a=id(&d,"a");let b=id(&d,"b");let c=id(&d,"c");let other=id(&d,"other");let go=id(&d,"go");
+        let groups=RadioGroups::new(&d);assert!(!groups.checked(a));assert!(groups.checked(b));assert!(groups.checked(other));
+        assert_eq!(prepare(&d,go,&HashMap::new()).unwrap().fields,vec![("choice".into(),"b".into())]);
+        let disabled=id(&d,"disabled");assert!(!groups.select(&mut d,disabled));assert!(groups.select(&mut d,c));
+        let groups=RadioGroups::new(&d);assert!(groups.checked(c));assert!(!groups.checked(b));assert!(groups.checked(other));
+        assert_eq!(prepare(&d,go,&HashMap::new()).unwrap().fields,vec![("choice".into(),"c".into())]);
+        assert_eq!(d.nodes[c].attr("value"),Some("c"));
+    }
     #[test] fn successful_controls_and_order(){
         let mut d=Dom::parse("<form id='f' action='/search'><input id='q' name='q' value='old'><input name='token' type='hidden' value='T'><fieldset disabled><legend><input name='legend' value='yes'></legend><input name='disabled' value='no'></fieldset><input id='gone' name='gone' value='no'><input id='c' name='check' type='checkbox' checked><input name='unchecked' type='checkbox'><textarea name='note'>a\nb</textarea><select name='lang'><option value='ru'>RU<option value='en' selected>EN</select><button id='go' name='submit' value='1'>Go</button><button name='other' value='2'>Other</button><button type='button' name='not-submit'>X</button></form><input form='f' name='external' value='E'>");
         let q=id(&d,"q");let gone=id(&d,"gone");let c=id(&d,"c");d.remove_node(gone).unwrap();

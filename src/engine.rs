@@ -96,6 +96,8 @@ pub mod geometry;
 pub mod render_plan;
 #[path="forms.rs"]
 pub mod forms;
+#[path="html_widgets.rs"]
+pub mod html_widgets;
 #[path="js.rs"]
 pub mod js;
 #[path="svg.rs"]
@@ -275,7 +277,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
             }
             Kind::Element{tag,href}=>{
                 if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some(){return}
-                let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form");
+                let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form"|"details"|"summary"|"fieldset"|"legend"|"figure"|"figcaption");
                 let mut link=link;
                 match tag.as_str() {
                     "h1"=>{st.size=30.;st.bold=true;},
@@ -297,6 +299,14 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                 if block{*nl=true;}
                 let start=out.len();
                 let top=st.margin_top;let bottom=st.margin_bottom;
+                if tag=="details"{
+                    out.push(Block{text:html_widgets::details_label(d,i),style:st.clone(),link:None,image:None,new_line:true,control:Some(i),event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});
+                    *nl=true;
+                    if n.attr("open").is_none(){return}
+                }
+                if matches!(tag.as_str(),"progress"|"meter"){
+                    out.push(Block{text:String::new(),style:st,link:None,image:None,new_line:*nl,control:Some(i),event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;return
+                }
                 if tag=="input"||tag=="button"||tag=="textarea"||tag=="select" {
                     if d.control_disabled(i){return}
                     let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
@@ -315,7 +325,9 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                 }
                 if tag=="li"&&!st.no_marker{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.,cell_tracks:vec![],cell_index:0});*nl=false;}
                 let mut children:Vec<(usize,usize)>=vec![];
+                let summary=html_widgets::summary_node(d,i);
                 for child in &n.children{
+                    if Some(*child)==summary{continue}
                     let before=out.len();
                     walk(d,*child,st.clone(),link.clone(),rules,out,nl);
                     if out.len()>before{children.push((before,out.len()));}

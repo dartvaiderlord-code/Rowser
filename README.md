@@ -1,4 +1,4 @@
-# Rowser 0.27.0
+# Rowser 0.28.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.27-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.28-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -83,3 +83,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.27 preview
 - Cached render plan of contiguous row ranges and visible-content flag rebuilt only on layout changes, not every frame. No vector allocation per row on every redraw. Page layout width tracked across async navigation, resize and reload. Offscreen images keep their layout space but defer GPU texture upload and painting until visible. Existing decoded image limits and texture lifetime remain; not full list virtualization. UI menu shows block/row/texture counts for diagnostics.
 - CSS combinator selectors are tokenized once per stylesheet parse; rules sorted once in stable specificity order instead of per element. Existing supported selector matching semantics and cascade preserved. Tests check old/new row equivalence, 1,200 rows, attribute/combinator selectors and cascade. No dependencies added. Device FPS/RAM gains not measured; text widgets are still laid out on each frame. Includes the previous 0.26 persistence retry fix, whose separate CI result was not yet available at branching.
+
+## 0.28 preview
+- Native details/summary disclosure (first summary flattened to label, nested state retained), progress/meter indicators (bounded finite values, static indeterminate marker), radio buttons with mutually exclusive named groups scoped to form owner, including explicitly associated controls. Radio metadata built on layout changes, constant-time checked lookup, selected value submitted in GET forms. Radio selection updates checked attributes rather than separate dirty/default state. No change events, label activation, form reset, meter threshold coloring, named details exclusivity, or dynamically fetching images newly exposed by details. Existing GET-only security limits preserved. Regression tests for nested disclosure, indicators and radio submission; visual HTML5 Lab. No new dependencies; device verification required.

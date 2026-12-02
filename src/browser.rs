@@ -1,14 +1,14 @@
 use eframe::egui;
-use crate::engine::{Dom,Block,layout,render_plan::RenderPlan};
+use crate::engine::{Dom,Block,layout,render_plan::RenderPlan,forms,html_widgets};
 use std::ops::Range;
 use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy,storage};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.27.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.28.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
-struct Page{url:String,base:String,title:String,blocks:Vec<Block>,plan:RenderPlan,layout_width:f32,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
+struct Page{url:String,base:String,title:String,blocks:Vec<Block>,plan:RenderPlan,radios:forms::RadioGroups,layout_width:f32,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
-    fn home()->Self{let d=Dom::parse(HOME);let blocks=layout(&d,&[]);let plan=RenderPlan::new(&blocks);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks,plan,layout_width:400.,pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default(),net_jobs:vec![]}}
+    fn home()->Self{let d=Dom::parse(HOME);let blocks=layout(&d,&[]);let plan=RenderPlan::new(&blocks);let radios=forms::RadioGroups::new(&d);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks,plan,radios,layout_width:400.,pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default(),net_jobs:vec![]}}
 }
 fn resolve(base:&str,raw:&str)->Option<Url>{
     Url::parse(raw).or_else(|_|Url::parse(base).and_then(|u|u.join(raw))).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none())
@@ -23,7 +23,7 @@ fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
 fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
     let mut url=fetch_url(document,base,&request.target)?;
     let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.27.0").build().map_err(|_|"Fetch client error")?;
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.28.0").build().map_err(|_|"Fetch client error")?;
     let deadline=Instant::now()+Duration::from_secs(5);
     let mut redirects=0usize;
     loop{
@@ -67,7 +67,7 @@ fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchRes
     }
 }
 impl Page{
-    fn relayout(&mut self,width:f32){self.blocks=crate::engine::layout_for(&self.dom,&self.styles,width);self.plan=RenderPlan::new(&self.blocks);self.layout_width=width;}
+    fn relayout(&mut self,width:f32){self.blocks=crate::engine::layout_for(&self.dom,&self.styles,width);self.plan=RenderPlan::new(&self.blocks);self.radios=forms::RadioGroups::new(&self.dom);self.layout_width=width;}
     fn poll_fetch(&mut self)->bool{
         let mut changed=false;let mut i=0;
         while i<self.net_jobs.len(){
@@ -99,7 +99,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.27.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.28.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32,banks:Option<(storage::SharedBank,storage::SharedBank)>)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -123,7 +123,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.27.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.28.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -174,7 +174,8 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         }
     }
     let plan=RenderPlan::new(&blocks);
-    Ok(Page{url,base,title:d.title(),blocks,plan,layout_width:viewport,pictures,dom:d,styles,vm,net_jobs:vec![]})
+    let radios=forms::RadioGroups::new(&d);
+    Ok(Page{url,base,title:d.title(),blocks,plan,radios,layout_width:viewport,pictures,dom:d,styles,vm,net_jobs:vec![]})
 }
 fn target(s:&str)->String{
     let s=s.trim();
@@ -229,16 +230,16 @@ impl Tab{
         }
         if self.scripts||self.page.url=="about:js"{
             if self.pending.is_none()&&self.page.vm.has_fetch_work(){
-                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
+                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&!forms::is_toggle(&self.page.dom,i){self.page.dom.set_attr(i,"value",v);}}
                 if self.page.poll_fetch(){
                     self.page.relayout(self.viewport);self.page.title=self.page.dom.title();
-                    for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}
+                    for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if !forms::is_toggle(&self.page.dom,i){if let Some(value)=n.attr("value"){*v=value.into();}}}}}
                 }
                 if self.page.vm.has_fetch_work(){ctx.request_repaint_after(Duration::from_millis(100));}
             }
             if self.page.vm.next_timer().is_some_and(|at|at<=Instant::now()){
-                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
-                if self.page.vm.poll_timer(&mut self.page.dom){self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
+                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&!forms::is_toggle(&self.page.dom,i){self.page.dom.set_attr(i,"value",v);}}
+                if self.page.vm.poll_timer(&mut self.page.dom){self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if !forms::is_toggle(&self.page.dom,i){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
             }
             if let Some(at)=self.page.vm.next_timer(){ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
         }
@@ -339,7 +340,7 @@ impl Tab{
             if hide||done{self.keyboard=None;}
             if done{match field{EditTarget::Address=>self.open(self.address.clone(),None),EditTarget::Field(i)=>submit=Some(i)}}
         }
-        let mut clicked=None;
+        let mut clicked=None;let mut toggle_details=None;let mut choose_radio=None;
         let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;let last_query=self.last_query.as_deref();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
             ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1_f32,egui::Color32::from_gray(180));
@@ -385,7 +386,20 @@ impl Tab{
                             if let Some(id)=b.control {
                                 let node=&page.dom.nodes[id];let tag=page.dom.tag(id);
                                 let typ=node.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
-                                if tag=="select"{
+                                if tag=="details"{
+                                    let marker=if node.attr("open").is_some(){"▼"}else{"▶"};
+                                    if ui.button(format!("{marker} {}",b.text)).clicked(){toggle_details=Some(id);}
+                                }else if let Some(indicator)=html_widgets::indicator(&page.dom,id){
+                                    match indicator{
+                                        html_widgets::Indicator::Determinate(f)=>{
+                                            let w=b.style.width.map(|v|v*zoom).or_else(||b.style.width_percent.map(|v|ui.available_width()*v/100.)).unwrap_or(180.*zoom).min(ui.available_width()).max(1.);
+                                            ui.add(egui::ProgressBar::new(f).desired_width(w).show_percentage());
+                                        },
+                                        html_widgets::Indicator::Indeterminate=>{ui.weak("…");}
+                                    }
+                                }else if tag=="input"&&typ=="radio"{
+                                    if ui.radio(page.radios.checked(id),node.attr("aria-label").unwrap_or("")).clicked(){choose_radio=Some(id);}
+                                }else if tag=="select"{
                                     let opts=page.dom.select_options(id);
                                     if !opts.is_empty(){let val=values.entry(id).or_insert_with(||opts.iter().rev().find(|x|x.2).unwrap_or(&opts[0]).0.clone());let label=opts.iter().find(|x|&x.0==val).map(|x|x.1.as_str()).unwrap_or("Выбрать");egui::ComboBox::from_id_salt((page_id,id)).selected_text(label).show_ui(ui,|ui|{for (v,t,_) in &opts{ui.selectable_value(val,v.clone(),t);}});}
                                 }else if tag=="input"&&typ=="checkbox"{
@@ -441,14 +455,16 @@ impl Tab{
                 });
             });
         });
+        if let Some(id)=toggle_details{if html_widgets::toggle_details(&mut self.page.dom,id){self.page.relayout(self.viewport);ctx.request_repaint();}}
+        if let Some(id)=choose_radio{if self.page.radios.select(&mut self.page.dom,id){self.page.relayout(self.viewport);ctx.request_repaint();}}
         if let Some(id)=edit_field{self.keyboard=Some(EditTarget::Field(id));}
         if let Some(l)=clicked{if l=="about:home"||l=="about:js"{self.open(l,None);}else if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
         if let Some(id)=run_event{
             if self.scripts||self.page.url=="about:js"{
                 if let Some(code)=self.page.dom.nodes.get(id).and_then(|n|n.attr("onclick")).map(str::to_owned){
-                    for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
+                    for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&!forms::is_toggle(&self.page.dom,i){self.page.dom.set_attr(i,"value",v);}}
                     match self.page.vm.run(&mut self.page.dom,&code){
-                        Ok(())=>{self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}self.error.clear();},
+                        Ok(())=>{self.page.relayout(self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if !forms::is_toggle(&self.page.dom,i){if let Some(value)=n.attr("value"){*v=value.into();}}}}}self.error.clear();},
                         Err(e)=>self.error=format!("JS: {e}")
                     }
                 }
@@ -567,7 +583,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 23</title><body><h1>JavaScript Lab 23</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 24</title><body><h1>JavaScript Lab 24</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><h3>HTML5 Lab</h3><details><summary>Раскрыть раздел</summary><p>HTML5 details работает.</p></details><p>Progress: <progress value="3" max="4"></progress></p><p>Meter: <meter min="0" max="100" value="60"></meter></p><p><input type="radio" name="lab-mode" value="a" checked aria-label="A"><input type="radio" name="lab-mode" value="b" aria-label="B"></p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -610,12 +626,13 @@ fn js_demo()->Page{
     document.getElementById('class-demo').textContent='Classes: '+classResult;
     async function labAsync(){let v=await Promise.resolve(20);return v+22;}
     labAsync().then(v=>{document.getElementById('async-await').textContent='Async/await: '+v;});
-    console.log('JS Lab 23 ready');
+    console.log('JS Lab 24 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
     let blocks=layout(&dom,&[]);let plan=RenderPlan::new(&blocks);
-    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks,plan,layout_width:400.,pictures,dom,styles:vec![],vm,net_jobs:vec![]}
+    let radios=forms::RadioGroups::new(&dom);
+    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks,plan,radios,layout_width:400.,pictures,dom,styles:vec![],vm,net_jobs:vec![]}
 }
 
 fn draw_boxes<F:FnMut(&mut egui::Ui,&Range<usize>)>(ui:&mut egui::Ui,rows:&[Range<usize>],blocks:&[Block],depth:usize,zoom:f32,draw:&mut F){
