@@ -61,7 +61,7 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.30-android-arm64
+          name: rowser-0.31-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error
 
@@ -83,9 +83,19 @@ jobs:
           set -o pipefail
           cargo test --lib real_site_smoke -- --ignored --nocapture --test-threads=1 | tee /tmp/rowser-live-smoke.log
           { echo '### Real site smoke (not a full compatibility certification)'; echo '~~~'; grep -o 'ROWSER_SMOKE .*' /tmp/rowser-live-smoke.log || true; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Google search acceptance (real results required)
+        if: success()
+        run: |
+          set -o pipefail
+          status=0
+          cargo test --lib google_search_acceptance -- --ignored --nocapture --test-threads=1 2>&1 | tee /tmp/rowser-google-acceptance.log || status=$?
+          { echo '### Google search acceptance'; echo '~~~'; grep -o 'GOOGLE_ACCEPT .*' /tmp/rowser-google-acceptance.log || true; echo "Exit status: $status"; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rowser-0.30-web-compatibility
-          path: /tmp/rowser-live-smoke.log
+          name: rowser-0.31-web-compatibility
+          path: |
+            /tmp/rowser-live-smoke.log
+            /tmp/rowser-google-acceptance.log
           if-no-files-found: warn

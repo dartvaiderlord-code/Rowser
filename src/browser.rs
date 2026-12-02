@@ -4,7 +4,7 @@ use std::ops::Range;
 use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy,storage};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.30.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.31.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,plan:RenderPlan,radios:forms::RadioGroups,layout_width:f32,layout_revision:u64,fetch_client:Option<reqwest::blocking::Client>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
@@ -90,7 +90,10 @@ impl Page{
     }
 }
 fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration)->Result<(String,String,Vec<u8>),String>{
-    let response=client.get(url).timeout(timeout).send().map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
+    download_accept(client,url,max,timeout,"*/*")
+}
+fn download_accept(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration,accept:&str)->Result<(String,String,Vec<u8>),String>{
+    let response=client.get(url).header(reqwest::header::ACCEPT,accept).timeout(timeout).send().map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
     let final_url=response.url().to_string();
     let ct=response.headers().get(reqwest::header::CONTENT_TYPE).and_then(|v|v.to_str().ok()).unwrap_or("").to_ascii_lowercase();
     let mut bytes=Vec::new();response.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
@@ -99,7 +102,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.30.0").build().map_err(|e|e.to_string())
+        .user_agent("Mozilla/5.0 Rowser/0.31.0").build().map_err(|e|e.to_string())
 }
 fn remaining_timeout(deadline:Instant,cap:Duration)->Option<Duration>{
     deadline.checked_duration_since(Instant::now()).filter(|d|!d.is_zero()).map(|d|d.min(cap))
@@ -142,13 +145,13 @@ fn decode_document(bytes:&[u8],content_type:&str)->Result<(Dom,bool),String>{
     Ok((if html{Dom::parse(&text)}else{Dom::plain_text(&text)},html))
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32,banks:Option<(storage::SharedBank,storage::SharedBank)>)->Result<Page,String>{
-    let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
+    let u=google_web_filter(resolve("",&input).ok_or("Only HTTPS URLs are supported")?);
     let mut current=u;let mut visited=std::collections::HashSet::new();
     let total_deadline=Instant::now()+Duration::from_secs(25);
     let (url,mut d,base,is_html)=loop{
         if visited.len()>=5||!visited.insert(current.to_string()){return Err("Слишком много перенаправлений HTML".into())}
         let timeout=remaining_timeout(total_deadline,Duration::from_secs(12)).ok_or("Navigation deadline exceeded")?;
-        let (url,ct,bytes)=download(&client,current,2_000_000,timeout)?;
+        let (url,ct,bytes)=download_accept(&client,current,2_000_000,timeout,"text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.1")?;
         let (d,is_html)=decode_document(&bytes,&ct)?;
         let base=d.base_href().and_then(|h|resolve(&url,h)).map(|u|u.to_string()).unwrap_or_else(||url.clone());
         if let Some((delay,dest))=d.refresh(){if let Some(next)=resolve(&base,&dest){if next.as_str()!=url{if delay>0.{let wait=Duration::from_secs_f32(delay);if remaining_timeout(total_deadline,wait)!=Some(wait){return Err("Navigation deadline exceeded".into())}std::thread::sleep(wait);}current=next;continue}}}
@@ -163,7 +166,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().cookie_store(false).connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.30.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().cookie_store(false).connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.31.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -237,9 +240,38 @@ fn target(s:&str)->String{
     if !s.contains(char::is_whitespace)&&s.contains('.') {return format!("https://{s}")}
     search_url(s).to_string()
 }
+fn is_google(u:&Url)->bool{matches!(u.host_str(),Some("google.com"|"www.google.com"))&&u.scheme()=="https"&&u.port_or_known_default()==Some(443)&&u.username().is_empty()&&u.password().is_none()}
+fn google_web_filter(mut u:Url)->Url{
+    if is_google(&u)&&u.path()=="/search"&&u.query_pairs().any(|(k,v)|k=="q"&&!v.trim().is_empty())
+        &&!u.query_pairs().any(|(k,_)|matches!(k.as_ref(),"udm"|"tbm"|"tbs")){
+        u.query_pairs_mut().append_pair("udm","14");
+    }
+    u
+}
 fn search_url(query:&str)->Url{
-    let mut u=Url::parse("https://html.duckduckgo.com/html/").unwrap();
-    u.query_pairs_mut().append_pair("q",query);u
+    let mut u=Url::parse("https://www.google.com/search").unwrap();
+    u.query_pairs_mut().append_pair("q",query).append_pair("ie","UTF-8").append_pair("oe","UTF-8").append_pair("udm","14");u
+}
+fn google_blocked(u:&Url)->bool{
+    is_google(u)&&(u.path().starts_with("/httpservice/retry/")||u.path()=="/sorry"||u.path().starts_with("/sorry/"))
+        ||u.host_str()==Some("consent.google.com")
+}
+// Decode ordinary Google outbound result links, never non-HTTPS or credentialed URLs.
+// Do not apply this to arbitrary websites' redirect endpoints.
+fn result_navigation(page_url:&str,base:&str,raw:&str)->Option<Url>{
+    let u=resolve(base,raw)?;
+    if Url::parse(page_url).ok().is_some_and(|p|is_google(&p))&&is_google(&u)&&u.path()=="/url"{
+        if let Some((_,dest))=u.query_pairs().find(|(key,_)|key=="q"||key=="url"){
+            if let Some(target)=resolve("",&dest){return Some(target)}
+        }
+    }
+    Some(u)
+}
+fn google_external_links(page:&Page)->std::collections::HashSet<Url>{
+    page.blocks.iter().filter(|b|!b.text.trim().is_empty()).filter_map(|b|b.link.as_deref())
+        .filter_map(|raw|result_navigation(&page.url,&page.base,raw))
+        .filter(|u|!is_google(u)&&!u.host_str().is_some_and(|h|h=="google.com"||h.ends_with(".google.com")||h=="gstatic.com"||h.ends_with(".gstatic.com")||h=="googleusercontent.com"||h.ends_with(".googleusercontent.com")))
+        .map(|mut u|{u.set_fragment(None);u}).collect()
 }
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum EditTarget{Address,Field(usize)}
@@ -257,7 +289,7 @@ impl Tab{
     }
     fn open(&mut self,s:String,history:Option<usize>){
         if self.pending.is_some()||s.trim().is_empty(){return}
-        let t=target(&s);self.error.clear();self.keyboard=None;self.menu=false;
+        let t=target(&s);let t=Url::parse(&t).ok().map(google_web_filter).map(|u|u.to_string()).unwrap_or(t);self.error.clear();self.keyboard=None;self.menu=false;
         if t=="about:home"{self.commit(Page::home(),history);return}
         if t=="about:js"{self.commit(js_demo(),history);return}
         self.pending_history=Some((t.clone(),history));let(tx,rx)=mpsc::channel();self.pending=Some(rx);
@@ -405,20 +437,25 @@ impl Tab{
                 ui.vertical_centered(|ui|{
                     ui.heading(egui::RichText::new("Rowser").size(34.).strong().color(egui::Color32::from_rgb(36,102,205)));
                     ui.label("Независимый браузер на Rust");ui.add_space(24.);
-                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Поиск HTML","https://html.duckduckgo.com/html/"),("Google","https://google.com/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/"),("JS Lab","about:js")] {
+                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Google","https://www.google.com/"),("DuckDuckGo","https://html.duckduckgo.com/html/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/"),("JS Lab","about:js")] {
                         if ui.add_sized([108.,48.],egui::Button::new(name).corner_radius(12).fill(egui::Color32::from_rgb(229,236,247))).clicked(){clicked=Some(url.into());}
                     }});ui.add_space(12.);
                 });
                 return;
             }
             if let Ok(u)=Url::parse(&page.url){
-                let google=u.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com");
-                let blocked=google&&(u.path().contains("/httpservice/retry/")||u.path()=="/search"&&page.blocks.len()<8);
-                if blocked{ui.group(|ui|{ui.label("Google требует возможности, которые Rowser пока не поддерживает.");if let Some(q)=last_query{if ui.button("Искать тот же запрос через HTML-поиск").clicked(){clicked=Some(search_url(q).to_string());}}});ui.add_space(8.);}
+                if google_blocked(&u){
+                    ui.group(|ui|{
+                        ui.label("Google не предоставил поисковую выдачу. Это ограничение совместимости Rowser, а не результат поиска.");
+                        if let Some(q)=last_query{if ui.button("Повторить запрос в Google — Веб").clicked(){clicked=Some(search_url(q).to_string());}}
+                    });ui.add_space(8.);
+                }else if is_google(&u)&&u.path()=="/search"{
+                    ui.small("Google — результаты из Интернета");
+                }
             }
             if !page.plan.has_content{
                 ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser поддерживает лишь небольшой поднабор JavaScript.");
-                if let Ok(u)=Url::parse(&page.url){if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){if ui.button("Повторить запрос через HTML-поиск").clicked(){clicked=Some(search_url(&q).to_string());}}}
+                if let Ok(u)=Url::parse(&page.url){if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){if ui.button("Повторить запрос в Google").clicked(){clicked=Some(search_url(&q).to_string());}}}
                 if ui.button("На главную").clicked(){clicked=Some("about:home".into());}
             }
             egui::ScrollArea::vertical().id_salt(page_id).show(ui,|ui|{
@@ -513,7 +550,7 @@ impl Tab{
         if let Some(id)=toggle_details{if html_widgets::toggle_details(&mut self.page.dom,id){self.page.relayout(self.viewport);ctx.request_repaint();}}
         if let Some(id)=choose_radio{if self.page.radios.select(&mut self.page.dom,id){self.page.relayout(self.viewport);ctx.request_repaint();}}
         if let Some(id)=edit_field{self.keyboard=Some(EditTarget::Field(id));}
-        if let Some(l)=clicked{if l=="about:home"||l=="about:js"{self.open(l,None);}else if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
+        if let Some(l)=clicked{if l=="about:home"||l=="about:js"{self.open(l,None);}else if let Some(u)=result_navigation(&self.page.url,&self.page.base,&l){self.open(u.to_string(),None);}}
         if let Some(id)=run_event{
             if self.scripts||self.page.url=="about:js"{
                 if let Some(code)=self.page.dom.nodes.get(id).and_then(|n|n.attr("onclick")).map(str::to_owned){
@@ -540,6 +577,7 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
     let mut pairs=submission.fields;
     if url.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com")&&url.path()=="/search"{pairs.retain(|(k,_)|k!="ie"&&k!="oe");pairs.push(("ie".into(),"UTF-8".into()));pairs.push(("oe".into(),"UTF-8".into()));}
     url.query_pairs_mut().extend_pairs(pairs);
+    let url=google_web_filter(url);
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
 }
@@ -767,6 +805,53 @@ fn nav_icon(ui:&mut egui::Ui,kind:&str,hint:&str,enabled:bool)->egui::Response{
 #[cfg(test)]
 mod fetch_policy_tests{
     use super::*;
+    #[test] fn google_search_navigation_and_encoding(){
+        let u=search_url("привет мир & +");
+        assert!(is_google(&u));assert_eq!(u.path(),"/search");
+        assert!(u.query_pairs().any(|(k,v)|k=="q"&&v=="привет мир & +"));
+        assert!(u.query_pairs().any(|(k,v)|k=="udm"&&v=="14"));
+        assert_eq!(target("rust programming language"),search_url("rust programming language").as_str());
+        let original=Url::parse("https://www.google.com/search?q=x&tbm=isch").unwrap();
+        assert_eq!(google_web_filter(original.clone()),original);
+        let other=Url::parse("https://google.com.example/search?q=x").unwrap();assert_eq!(google_web_filter(other.clone()),other);
+        let base="https://www.google.com/search?q=rust";
+        assert_eq!(result_navigation(base,base,"/url?q=https%3A%2F%2Frust-lang.org%2F&sa=U").unwrap().as_str(),"https://rust-lang.org/");
+        assert_eq!(result_navigation(base,base,"/url?url=https%3A%2F%2Fexample.com%2F").unwrap().as_str(),"https://example.com/");
+        assert!(result_navigation(base,base,"/url?q=http%3A%2F%2Fexample.com").is_some_and(|u|is_google(&u)));
+        assert!(google_blocked(&Url::parse("https://www.google.com/httpservice/retry/enablejs").unwrap()));
+        assert!(!google_blocked(&u));
+    }
+    #[test]
+    #[ignore = "requires live Google search; CI acceptance gate"]
+    fn google_search_acceptance(){
+        let client=make_client(false).expect("HTTPS client");
+        // A successfully downloaded challenge or consent page is NOT a search result.
+        // Two distinct real queries, including Cyrillic, and a real result navigation.
+        let cases=[("rust programming language","rust-lang.org"),("Википедия","wikipedia.org")];
+        let mut failures=Vec::new();
+        for (query,expected_host) in cases{
+            let requested=search_url(query);
+            match fetch(requested.to_string(),false,client.clone(),400.,None){
+                Ok(p)=>{
+                    let final_url=Url::parse(&p.url).expect("valid final URL");
+                    let links=google_external_links(&p);
+                    let expected=links.iter().find(|u|u.host_str().is_some_and(|host|host==expected_host||host.ends_with(&format!(".{expected_host}"))));
+                    println!("GOOGLE_ACCEPT query={query:?} final_url={:?} title={:?} visible_external_links={} expected_link={} blocked={}",p.url,p.title,links.len(),expected.is_some(),google_blocked(&final_url));
+                    if google_blocked(&final_url)||!is_google(&final_url)||final_url.path()!="/search"||links.len()<2||expected.is_none(){
+                        failures.push(format!("{query}: actual result links not found"));continue
+                    }
+                    let dest=expected.unwrap().clone();
+                    match fetch(dest.to_string(),false,client.clone(),400.,None){
+                        Ok(result) if result.plan.has_content=>println!("GOOGLE_ACCEPT follow={:?} content=true",result.url),
+                        Ok(_)=>failures.push(format!("{query}: result opened without content")),
+                        Err(e)=>failures.push(format!("{query}: result navigation failed: {e}"))
+                    }
+                },
+                Err(e)=>{println!("GOOGLE_ACCEPT query={query:?} error={e:?}");failures.push(format!("{query}: {e}"))}
+            }
+        }
+        assert!(failures.is_empty(),"Google acceptance FAILED: {failures:?}");
+    }
     #[test] fn document_decoding_and_mime(){
         let (d,html)=decode_document(b"<script>bad()</script>\n&amp;", "text/plain; charset = 'utf-8'").unwrap();
         assert!(!html);assert_eq!(d.text_content(1),"<script>bad()</script>\n&amp;");
@@ -798,7 +883,7 @@ mod fetch_policy_tests{
             ("Wikipedia", "https://en.wikipedia.org/wiki/Rust_(programming_language)", "Rust",false),
             ("DuckDuckGo HTML", "https://html.duckduckgo.com/html/?q=rust", "Rust",false),
             ("Yandex", "https://ya.ru/", "",false),
-            ("Google", "https://www.google.com/search?q=rust", "Rust",true),
+            ("Google Web", "https://www.google.com/search?q=rust&udm=14", "Rust",true),
         ];
         let client=make_client(false).expect("HTTPS client");
         for (name,url,marker,scripts) in cases{
