@@ -1,5 +1,5 @@
 //! Small, intentionally incomplete CSS engine (no JS or external browser engine).
-use super::Node;
+use super::{Node,Dom};
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
@@ -40,7 +40,7 @@ pub fn declarations(body:&str,st:&mut Style){
     }
 }
 fn valid(s:&str)->bool{
-    !s.is_empty() && s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'#'|b'*'))
+    !s.is_empty() && s.len()<=256 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b.is_ascii_whitespace()||matches!(b,b'-'|b'_'|b'.'|b'#'|b'*'|b'>'))
 }
 pub fn parse(input:&str,rules:&mut Vec<Rule>){
     let mut clean=String::new();let mut rest=input;
@@ -53,7 +53,7 @@ pub fn parse(input:&str,rules:&mut Vec<Rule>){
         let Some(j)=end else{break};let body=&s[i+1..j];s=&s[j+1..];
         if selector.starts_with('@')||body.contains('{'){continue}
         for sel in selector.split(',').map(str::trim).filter(|s|valid(s)).take(20){
-            let specificity=sel.matches('#').count() as u32*10000+sel.matches('.').count() as u32*100+u32::from(!sel.starts_with(['#','.','*']));
+            let specificity=sel.matches('#').count() as u32*10000+sel.matches('.').count() as u32*100+sel.split_whitespace().filter(|s|s.starts_with(|c:char|c.is_ascii_alphabetic())).count() as u32;
             rules.push(Rule{selector:sel.into(),body:body.into(),specificity});
             if rules.len()>=1500{break}
         }
@@ -70,8 +70,27 @@ fn matches(n:&Node,tag:&str,s:&str)->bool{
         if marker==b'.'&&!n.attr("class").is_some_and(|c|c.split_whitespace().any(|x|x==v)){return false}
     }true
 }
-pub fn apply(n:&Node,tag:&str,rules:&[Rule],st:&mut Style){
-    let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|matches(n,tag,&r.selector)).collect();
+fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
+    let normalized=s.replace('>'," > ");
+    let mut parts=normalized.split_whitespace().rev();
+    let Some(last)=parts.next() else{return false};
+    if !matches(&d.nodes[i],d.tag(i),last){return false}
+    let mut current=i;
+    while let Some(part)=parts.next(){
+        if part==">"{
+            let Some(sel)=parts.next() else{return false};
+            let Some(p)=d.nodes[current].parent else{return false};
+            if !matches(&d.nodes[p],d.tag(p),sel){return false}
+            current=p;
+        }else{
+            let mut p=d.nodes[current].parent;let mut found=None;
+            while let Some(j)=p{if matches(&d.nodes[j],d.tag(j),part){found=Some(j);break}p=d.nodes[j].parent;}
+            let Some(j)=found else{return false};current=j;
+        }
+    }true
+}
+pub fn apply(d:&Dom,i:usize,rules:&[Rule],st:&mut Style){
+    let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|selector_matches(d,i,&r.selector)).collect();
     applicable.sort_by_key(|(i,r)|(r.specificity,*i));
     for (_,r) in applicable{declarations(&r.body,st)}
 }

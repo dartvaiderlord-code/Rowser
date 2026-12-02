@@ -2,12 +2,23 @@
 #[derive(Debug, Clone, PartialEq)]
 pub enum Kind { Element { tag: String, href: Option<String> }, Text(String) }
 #[derive(Debug, Clone, PartialEq)]
-pub struct Node { pub kind: Kind, pub children: Vec<usize>, pub attrs: Vec<(String,String)> }
+pub struct Node { pub kind: Kind, pub children: Vec<usize>, pub attrs: Vec<(String,String)>, pub parent: Option<usize> }
 #[derive(Debug, Clone)]
 pub struct Dom { pub nodes: Vec<Node> }
-fn element(tag: &str, href: Option<String>) -> Node { Node { kind: Kind::Element { tag: tag.into(), href }, children: vec![], attrs: vec![] } }
-fn decode(s: &str) -> String {
-    s.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&nbsp;", " ").replace("&amp;", "&")
+fn element(tag: &str, href: Option<String>) -> Node { Node { kind: Kind::Element { tag: tag.into(), href }, children: vec![], attrs: vec![], parent:None } }
+pub fn decode(mut s: &str) -> String {
+    let mut out=String::with_capacity(s.len());
+    while let Some(i)=s.find('&'){
+        out.push_str(&s[..i]);s=&s[i+1..];
+        let end=s.bytes().take(34).position(|b|b==b';');
+        let decoded=end.and_then(|j|{
+            let e=&s[..j];
+            let number=if let Some(h)=e.strip_prefix("#x").or_else(||e.strip_prefix("#X")){u32::from_str_radix(h,16).ok()}else if let Some(d)=e.strip_prefix('#'){d.parse::<u32>().ok()}else{None};
+            if e.starts_with('#'){return number.map(|n|char::from_u32(n).filter(|c|*c!='\0').unwrap_or('\u{fffd}'));}
+            Some(match e{"amp"=>'&',"lt"=>'<',"gt"=>'>',"quot"=>'"',"apos"=>'\'',"nbsp"=>'\u{a0}',"copy"=>'©',"reg"=>'®',"trade"=>'™',"mdash"=>'—',"ndash"=>'–',"hellip"=>'…',"laquo"=>'«',"raquo"=>'»',"bull"=>'•',"euro"=>'€',"times"=>'×',"middot"=>'·',_=>return None})
+        });
+        if let (Some(c),Some(j))=(decoded,end){out.push(c);s=&s[j+1..];}else{out.push('&');}
+    }out.push_str(s);out
 }
 fn attr(mut s: &str, name: &str) -> Option<String> {
     while !s.trim_start().is_empty() {
@@ -33,7 +44,7 @@ fn tag_end(s: &str) -> Option<usize> {
     None
 }
 impl Dom {
-    fn add(&mut self, parent: usize, node: Node) -> usize { let i = self.nodes.len(); self.nodes.push(node); self.nodes[parent].children.push(i); i }
+    fn add(&mut self, parent: usize, mut node: Node) -> usize { let i = self.nodes.len(); node.parent=Some(parent); self.nodes.push(node); self.nodes[parent].children.push(i); i }
     pub fn parse(html: &str) -> Self {
         let mut d = Self { nodes: vec![element("#document", None)] }; let mut stack = vec![0]; let mut s = html;
         while !s.is_empty() && d.nodes.len() < 50_000 {
@@ -47,19 +58,19 @@ impl Dom {
                 let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len()); let tag = raw[..n].to_ascii_lowercase();
                 if closing { if let Some(i) = stack.iter().rposition(|id| matches!(&d.nodes[*id].kind, Kind::Element { tag: t, .. } if t == &tag)) { if i > 0 { stack.truncate(i); } } continue; }
                 let mut node = element(&tag, attr(&raw[n..], "href"));
-                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden"] {
+                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected"] {
                     if let Some(value) = attr(&raw[n..], key) { node.attrs.push((key.into(),value)); }
                 }
                 let id = d.add(parent,node);
                 if matches!(tag.as_str(), "script" | "style" | "title" | "textarea" | "noscript" | "xmp") {
                     let close = format!("</{}", tag);
-                    if let Some(pos) = s.as_bytes().windows(close.len()).position(|w| w.eq_ignore_ascii_case(close.as_bytes())) { d.add(id, Node { kind: Kind::Text(decode(&s[..pos])), children: vec![], attrs: vec![] }); s = &s[pos..]; }
+                    if let Some(pos) = s.as_bytes().windows(close.len()).position(|w| w.eq_ignore_ascii_case(close.as_bytes())) { d.add(id, Node { kind: Kind::Text(if tag=="style"||tag=="script"{s[..pos].into()}else{decode(&s[..pos])}), children: vec![], attrs: vec![], parent:None }); s = s[pos..].find('>').map(|j|&s[pos+j+1..]).unwrap_or(""); }
                     else { s = ""; } continue;
                 }
                 if !matches!(tag.as_str(), "area"|"base"|"br"|"col"|"embed"|"hr"|"img"|"input"|"link"|"meta"|"param"|"source"|"track"|"wbr") && !raw.ends_with('/') && stack.len() < 128 { stack.push(id); }
             } else {
                 let n = s.char_indices().skip(1).find(|(_, c)| *c == '<').map(|(i,_)| i).unwrap_or(s.len());
-                d.add(parent, Node { kind: Kind::Text(decode(&s[..n])), children: vec![], attrs: vec![] }); s = &s[n..];
+                d.add(parent, Node { kind: Kind::Text(decode(&s[..n])), children: vec![], attrs: vec![], parent:None }); s = &s[n..];
             }
         }
         d
@@ -84,13 +95,20 @@ impl Dom {
             _=>None
         }).take(4).collect()
     }
+    pub fn tag(&self,i:usize)->&str{ match &self.nodes[i].kind{Kind::Element{tag,..}=>tag, _=>""} }
+    pub fn owner_form(&self,i:usize)->Option<usize>{
+        if let Some(name)=self.nodes[i].attr("form"){return self.nodes.iter().enumerate().find(|(j,n)|self.tag(*j)=="form"&&n.attr("id")==Some(name)).map(|(j,_)|j);}
+        let mut p=self.nodes[i].parent;
+        while let Some(j)=p{if self.tag(j)=="form"{return Some(j)}p=self.nodes[j].parent;}
+        None
+    }
     pub fn base_href(&self)->Option<&str> {
         self.nodes.iter().find_map(|n|match &n.kind { Kind::Element{tag,href:Some(h)} if tag=="base"=>Some(h.as_str()), _=>None })
     }
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
-    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool
+    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>
 }
 pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
     let mut rules=Vec::new();
@@ -106,10 +124,10 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
         match &n.kind {
             Kind::Text(t)=>{
                 let text=t.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl});*nl=false;}
+                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None});*nl=false;}
             }
             Kind::Element{tag,href}=>{
-                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"noscript"|"svg"|"textarea"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
+                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"noscript"|"svg"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
                 let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form");
                 let mut link=link;
                 match tag.as_str() {
@@ -122,18 +140,25 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                     "br"|"hr"=>{*nl=true;return;}, _=>{}
                 }
                 st.display=None;st.width=None;st.height=None;
-                css::apply(n,tag,rules,&mut st);
+                css::apply(d,i,rules,&mut st);
                 if n.attr("style").is_some(){css::declarations(n.attr("style").unwrap_or(""),&mut st);}
                 match st.display.as_deref(){Some("none")=>return,Some("block"|"flex"|"grid")=>block=true,Some("inline"|"inline-block")=>block=false,_=>{}}
                 if st.hidden{return}
                 if block{*nl=true;}
+                if tag=="input"||tag=="button"||tag=="textarea"||tag=="select" {
+                    if n.attr("disabled").is_some(){return}
+                    let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
+                    if typ=="hidden"{return}
+                    let label=if tag=="button" { n.children.iter().filter_map(|j|if let Kind::Text(t)=&d.nodes[*j].kind{Some(t.as_str())}else{None}).collect::<Vec<_>>().join(" ") } else { n.attr("placeholder").or_else(||n.attr("value")).unwrap_or("").into() };
+                    out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i)});*nl=false;return;
+                }
                 if tag=="img" {
                     if st.width.is_none(){st.width=n.attr("width").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
                     if st.height.is_none(){st.height=n.attr("height").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
-                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl});*nl=false;}
+                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl,control:None});*nl=false;}
                     return;
                 }
-                if tag=="li"{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:true});*nl=false;}
+                if tag=="li"{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None});*nl=false;}
                 for child in &n.children{walk(d,*child,st.clone(),link.clone(),rules,out,nl);}
                 if block{*nl=true;}
             }
@@ -151,6 +176,14 @@ mod tests{
     #[test] fn images_and_hidden(){
         let d=Dom::parse("<p hidden>no</p><script>if(a<b)alert('x')</script><img src='/a.png' alt='кот' width='40'><p>ok</p>");
         let b=layout(&d,&[]);assert_eq!(b[0].image.as_deref(),Some("/a.png"));assert_eq!(b[0].style.width,Some(40.));assert_eq!(b[1].text,"ok");
+    }
+    #[test] fn numeric_entities_and_raw_text(){
+        assert_eq!(decode("&#1055;&#x440; &copy; &amp;#65;"),"Пр © &#65;");
+        let d=Dom::parse("<div><script>hi</script><p>ok</p></div>");assert_eq!(layout(&d,&[])[0].text,"ok");
+    }
+    #[test] fn forms_and_descendant_css(){
+        let d=Dom::parse("<style>form .q{font-size:22px}</style><form action='/search'><input name='q' class='q'><button>Go</button></form>");
+        let b=layout(&d,&[]);assert_eq!(b.len(),2);let i=b[0].control.unwrap();assert_eq!(b[0].style.size,22.);assert_eq!(d.tag(d.owner_form(i).unwrap()),"form");assert_eq!(b[1].text,"Go");
     }
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");
