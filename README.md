@@ -1,4 +1,4 @@
-# Rowser 0.13.0
+# Rowser 0.14.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.13-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.14-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -32,3 +32,7 @@ Native bounded JSON parser/serializer (no new dependency), Array.isArray, slice/
 
 ## 0.13 preview
 Native experimental Promise records with resolve/reject, then/catch, FIFO microtask reactions, value forwarding and adoption of native promises. Named and function-expression callbacks, no closures or arrow functions. Limits: 128 records per document (no GC yet), 32 queued tasks per checkpoint; direct self-resolution rejects. Callback execution errors still roll back the interpreter transaction rather than producing ECMAScript rejection. No Promise constructor, general thenables, finally, Promise.all, async/await, Fetch API or guaranteed Google compatibility. Regression tests cover chaining, reaction order, rejection recovery, adoption, rollback, record limits and actual Lab 9. No new dependencies.
+
+## 0.14 preview
+- Native JavaScript function values, arrow functions (simple parameters, expression or block bodies), anonymous function expressions, nested functions and shared lexical function environments with bounded arena. Uncaptured call frames are reused; captured frames and function records are retained until document disposal. Transaction cloning preserves rollback. No full block scoping, hoisting, this/arguments binding, default/rest parameters, destructuring or garbage collection.
+- Array.map/filter/reduce/forEach/some/every on existing immutable arrays; callback arguments and short-circuit behavior. Arrow callbacks work with the limited Promise and event APIs. Added regression tests for lexical environments, rollback, array methods, and actual embedded Lab 10. No new dependencies. Google compatibility remains unverified.

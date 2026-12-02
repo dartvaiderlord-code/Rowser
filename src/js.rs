@@ -24,6 +24,7 @@ fn lex(s:&str)->R<Vec<Token>>{
         }else if c.is_alphabetic()||c=='_'||c=='$'{let mut id=c.to_string();while it.peek().is_some_and(|x|x.is_alphanumeric()||*x=='_'||*x=='$'){id.push(it.next().unwrap());}Token::Id(id)
         }else if matches!(c,'&'|'|'|'?')&&it.peek()==Some(&c){it.next();Token::Op(format!("{c}{c}"))}
         else if matches!(c,'+'|'-'|'*'|'/'|'%')&&it.peek()==Some(&'='){it.next();Token::Op(format!("{c}="))}
+        else if c=='='&&it.peek()==Some(&'>'){it.next();Token::Op("=>".into())}
         else if matches!(c,'='|'!'|'<'|'>'){
             if it.peek()==Some(&'='){it.next();let mut op=format!("{c}=");if matches!(c,'='|'!')&&it.peek()==Some(&'='){it.next();op.push('=');}Token::Op(op)}
             else if c=='='||c=='!'{Token::P(c)}else{Token::Op(c.to_string())}
@@ -33,15 +34,17 @@ fn lex(s:&str)->R<Vec<Token>>{
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Promise(usize),Null,Undefined}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Promise(usize),Function(String),Null,Undefined}
 impl Val{
-    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
+    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
     fn truth(&self)->bool{match self{Self::Null|Self::Undefined=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
-    fn type_name(&self)->&'static str{match self{Self::Undefined=>"undefined",Self::Num(_)=>"number",Self::Bool(_)=>"boolean",Self::Text(_)=>"string",_=>"object"}}
+    fn type_name(&self)->&'static str{match self{Self::Undefined=>"undefined",Self::Num(_)=>"number",Self::Bool(_)=>"boolean",Self::Text(_)=>"string",Self::Function(_)=>"function",_=>"object"}}
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
 }
 #[derive(Clone)]
-struct Function{params:Vec<String>,body:Vec<Token>}
+struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>}
+#[derive(Clone)]
+struct Environment{vars:HashMap<String,Val>,parent:Option<usize>,captured:bool}
 #[derive(Clone)]
 struct Reaction{target:usize,fulfilled:Option<String>,rejected:Option<String>}
 #[derive(Clone,Default)]
@@ -49,17 +52,54 @@ struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>}
 #[derive(Clone)]
 enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>,environments:Vec<Option<Environment>>}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
-struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
+struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
 impl<'a> Parser<'a>{
     fn tick(&mut self)->R<()>{if self.vm.fuel==0{return Err("execution limit exceeded".into())}self.vm.fuel-=1;Ok(())}
-    fn lookup(&self,name:&str)->R<Val>{self.locals.as_ref().and_then(|l|l.get(name)).or_else(||self.vm.vars.get(name)).cloned().ok_or_else(||format!("unknown variable: {name}"))}
+    fn binding(&self,name:&str)->Option<usize>{
+        let mut at=self.locals;
+        for _ in 0..64{let i=at?;let env=self.vm.environments.get(i)?.as_ref()?;if env.vars.contains_key(name){return Some(i)}at=env.parent;}
+        None
+    }
+    fn lookup(&self,name:&str)->R<Val>{
+        if let Some(i)=self.binding(name){return self.vm.environments[i].as_ref().and_then(|e|e.vars.get(name)).cloned().ok_or("invalid binding".into())}
+        self.vm.vars.get(name).cloned().or_else(||self.vm.functions.contains_key(name).then(||Val::Function(name.into()))).ok_or_else(||format!("unknown variable: {name}"))
+    }
     fn assign(&mut self,name:String,v:Val,declare:bool)->R<()>{
-        if let Some(l)=self.locals.as_mut(){if declare||l.contains_key(&name){if l.len()>=128&&!l.contains_key(&name){return Err("local variable limit".into())}l.insert(name,v);return Ok(())}}
-        if !declare&&!self.vm.vars.contains_key(&name){return Err("unknown variable".into())}
+        let local=if declare{self.locals}else{self.binding(&name)};
+        if let Some(i)=local{let env=self.vm.environments[i].as_mut().ok_or("invalid environment")?;if env.vars.len()>=128&&!env.vars.contains_key(&name){return Err("local variable limit".into())}env.vars.insert(name,v);return Ok(())}
+        if !declare&&!self.vm.vars.contains_key(&name)&&!self.vm.functions.contains_key(&name){return Err("unknown variable".into())}
         if self.vm.vars.len()>=128&&!self.vm.vars.contains_key(&name){return Err("global variable limit".into())}self.vm.vars.insert(name,v);Ok(())
+    }
+    fn register_function(&mut self,params:Vec<String>,body:Vec<Token>)->R<String>{
+        if self.vm.functions.len()>=64{return Err("function limit".into())}
+        let mut n=0;let name=loop{let name=format!("$callback{n}");if !self.vm.functions.contains_key(&name){break name}n+=1;};
+        if let Some(i)=self.locals{self.vm.environments[i].as_mut().ok_or("invalid environment")?.captured=true;}
+        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals});Ok(name)
+    }
+    fn params(&mut self)->R<Vec<String>>{
+        self.expect('(')?;let mut params=vec![];
+        if !self.eat(')'){loop{if params.len()>=16{return Err("parameter limit".into())}params.push(self.id()?);if self.eat(')'){break}self.expect(',')?;}}
+        Ok(params)
+    }
+    fn arrow_header(&self)->Option<(Vec<String>,usize)>{
+        let arrow=Token::Op("=>".into());let mut at=self.pos;
+        if let Some(Token::Id(name))=self.ts.get(at){if self.ts.get(at+1)==Some(&arrow){return Some((vec![name.clone()],at+2))}return None}
+        if self.ts.get(at)!=Some(&Token::P('(')){return None}at+=1;
+        let mut params=vec![];
+        if self.ts.get(at)!=Some(&Token::P(')')){loop{
+            let Token::Id(name)=self.ts.get(at)? else{return None};
+            if params.len()>=16{return None}params.push(name.clone());at+=1;
+            if self.ts.get(at)==Some(&Token::P(')')){break}if self.ts.get(at)!=Some(&Token::P(',')){return None}at+=1;
+        }}
+        at+=1;if self.ts.get(at)==Some(&arrow){Some((params,at+1))}else{None}
+    }
+    fn arrow_body(&mut self,depth:usize)->R<Vec<Token>>{
+        if self.peek()==&Token::P('{'){return self.capture('{','}')}
+        let start=self.pos;self.skip_expr(depth+1,0)?;
+        let mut body=vec![Token::Id("return".into())];body.extend_from_slice(&self.ts[start..self.pos]);body.push(Token::End);Ok(body)
     }
     fn capture(&mut self,open:char,close:char)->R<Vec<Token>>{
         self.expect(open)?;let mut level=1usize;let start=self.pos;
@@ -90,13 +130,29 @@ impl<'a> Parser<'a>{
         self.locals=p.locals.take();result
     }
     fn call(&mut self,name:&str,args:Vec<Val>)->R<Val>{
+        if let Ok(value)=self.lookup(name){
+            if let Val::Function(id)=value{return self.call_function(&id,args)}
+            return Err("value is not callable".into())
+        }
         self.tick()?;
         let first=args.first().cloned().unwrap_or(Val::Null);
-        match name{"String"=>return Ok(Val::Text(first.text())),"Number"=>return Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>return Ok(Val::Bool(first.truth())),_=>{}}if self.depth>=20{return Err("call depth".into())}
+        match name{"String"=>Ok(Val::Text(first.text())),"Number"=>Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>Ok(Val::Bool(first.truth())),_=>Err("unknown function".into())}
+    }
+    fn call_function(&mut self,name:&str,args:Vec<Val>)->R<Val>{
+        self.tick()?;if self.depth>=20{return Err("call depth".into())}
         let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
-        let locals=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
-        let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
-        p.program()?;Ok(p.returned.unwrap_or(Val::Undefined))
+        let vars=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
+        let env=Environment{vars,parent:f.environment,captured:false};
+        let locals=if let Some(i)=self.vm.environments.iter().position(Option::is_none){self.vm.environments[i]=Some(env);i}else{
+            if self.vm.environments.len()>=128{return Err("environment limit".into())}
+            let i=self.vm.environments.len();self.vm.environments.push(Some(env));i
+        };
+        let result={
+            let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
+            p.program().map(|_|p.returned.take().unwrap_or(Val::Undefined))
+        };
+        if self.vm.environments[locals].as_ref().is_some_and(|e|!e.captured){self.vm.environments[locals]=None;}
+        result
     }
     fn promise_callback(&mut self)->R<Option<String>>{
         if matches!(self.peek(),Token::Id(s) if s=="null"||s=="undefined"){self.next();return Ok(None)}
@@ -129,12 +185,7 @@ impl<'a> Parser<'a>{
         Ok(Val::Promise(target))
     }
     fn callback(&mut self)->R<String>{
-        let name=self.id()?;
-        if name!="function"{return Ok(name)}
-        if self.vm.functions.len()>=64{return Err("function limit".into())}
-        let mut n=0;let generated=loop{let name=format!("$callback{n}");if !self.vm.functions.contains_key(&name){break name}n+=1;};
-        self.expect('(')?;let mut params=vec![];if !self.eat(')'){loop{if params.len()>=16{return Err("parameter limit".into())}params.push(self.id()?);if self.eat(')'){break}self.expect(',')?;}}
-        let body=self.capture('{','}')?;self.vm.functions.insert(generated.clone(),Function{params,body});Ok(generated)
+        let Val::Function(name)=self.primary(0)? else{return Err("callback must be a function".into())};Ok(name)
     }
     fn args(&mut self,depth:usize)->R<Vec<Val>>{
         self.expect('(')?;let mut out=vec![];if self.eat(')'){return Ok(out)}
@@ -188,6 +239,19 @@ impl<'a> Parser<'a>{
                 "split"=>{let items:Vec<_>=if first.is_empty(){s.chars().take(128).map(|c|Val::Text(c.to_string())).collect()}else{s.split(&first).take(128).map(|t|Val::Text(t.into())).collect()};Val::Array(Arc::new(items))},
                 _=>return Err("unsupported string method".into())
             }),
+            Val::Array(items) if matches!(key,"map"|"filter"|"forEach"|"some"|"every"|"reduce")=>{
+                let Some(Val::Function(name))=a.first()else{return Err("array callback expected".into())};
+                let mut out=vec![];
+                if key=="reduce"{
+                    let (mut acc,start)=if let Some(v)=a.get(1){(v.clone(),0)}else{(items.first().cloned().ok_or("reduce of empty array")?,1)};
+                    for (i,v) in items.iter().enumerate().skip(start){acc=self.call_function(name,vec![acc,v.clone(),Val::Num(i as f64),Val::Array(items.clone())])?;}return Ok(acc)
+                }
+                for (i,v) in items.iter().enumerate(){
+                    let result=self.call_function(name,vec![v.clone(),Val::Num(i as f64),Val::Array(items.clone())])?;
+                    match key{"map"=>out.push(result),"filter"=>if result.truth(){out.push(v.clone())},"some"=>if result.truth(){return Ok(Val::Bool(true))},"every"=>if !result.truth(){return Ok(Val::Bool(false))},_=>{}}
+                }
+                Ok(match key{"some"=>Val::Bool(false),"every"=>Val::Bool(true),"forEach"=>Val::Undefined,_=>Val::Array(Arc::new(out))})
+            },
             Val::Array(items) if key=="slice"=>{
                 let len=items.len() as i64;let index=|v:&Val|->R<usize>{let n=v.number()? as i64;Ok(if n<0{(len+n).max(0)}else{n.min(len)} as usize)};
                 let start=a.first().map(index).transpose()?.unwrap_or(0);let end=a.get(1).map(index).transpose()?.unwrap_or(items.len()).max(start);
@@ -195,7 +259,7 @@ impl<'a> Parser<'a>{
             },
             Val::Array(items) if key=="includes"||key=="indexOf"=>{
                 let sought=a.first().unwrap_or(&Val::Undefined);
-                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
+                let i=items.iter().position(|v|match (v,sought){(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),(Val::Num(a),Val::Num(b))=>a==b||key=="includes"&&a.is_nan()&&b.is_nan(),(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,_=>false});
                 Ok(if key=="includes"{Val::Bool(i.is_some())}else{Val::Num(i.map(|i|i as f64).unwrap_or(-1.))})
             },
             Val::Array(items) if key=="join"=>{let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();for (i,v) in items.iter().enumerate(){let t=v.text();if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))},
@@ -229,17 +293,18 @@ impl<'a> Parser<'a>{
     }
     fn primary(&mut self,depth:usize)->R<Val>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
-        let mut v=match self.next(){
+        let mut v=if let Some((params,end))=self.arrow_header(){self.pos=end;let body=self.arrow_body(depth)?;Val::Function(self.register_function(params,body)?)}else{match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name){"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
             Token::P('[')=>{let mut a=vec![];if !self.eat(']'){loop{if a.len()>=128{return Err("array limit".into())}a.push(self.expr(depth+1,0)?);if self.eat(']'){break}self.expect(',')?;}}Val::Array(Arc::new(a))},
             Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}Val::Object(Arc::new(a))},
             _=>return Err("expression expected".into())
-        };
+        }};
         loop{if self.eat('.') {let key=self.id()?;if let Val::Promise(id)=&v{let id=*id;v=self.promise_method(id,&key)?;}else if key=="getAttribute"&&self.peek()==&Token::P('('){let a=self.args(depth)?;let k=a.first().ok_or("attribute expected")?.text();let Val::Node(i)=v else{return Err("element expected".into())};v=self.dom.nodes[i].attr(&k).map(|s|Val::Text(s.into())).unwrap_or(Val::Null);}else if self.peek()==&Token::P('('){let a=self.args(depth)?;v=self.method(v,&key,a)?;}else{v=self.read_prop(v,&key)?;}}
+            else if self.peek()==&Token::P('('){let Val::Function(name)=v else{return Err("value is not callable".into())};let args=self.args(depth)?;v=self.call_function(&name,args)?;}
             else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=match v{Val::Array(a)=>{let n=idx.number()?;if n>=0.&&n.fract()==0.{a.get(n as usize).cloned().unwrap_or(Val::Undefined)}else{Val::Undefined}},Val::Object(a)=>a.get(&idx.text()).cloned().unwrap_or(Val::Undefined),_=>return Err("indexing unsupported".into())};}
             else{break}}
         Ok(v)
@@ -254,7 +319,9 @@ impl<'a> Parser<'a>{
     // Consume supported expression syntax without evaluating it (no calls, DOM changes or lookups).
     fn skip_expr(&mut self,depth:usize,min:u8)->R<()>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
+        if let Some((_,end))=self.arrow_header(){self.pos=end;self.arrow_body(depth)?;return Ok(())}
         match self.next(){
+            Token::Id(s) if s=="function"=>{self.params()?;self.capture('{','}')?;},
             Token::Id(s) if s=="typeof"=>self.skip_primary(depth+1)?,
             Token::Id(_)|Token::Str(_)|Token::Num(_)=>{},
             Token::P(c @ ('-'|'!'))=>{let _=c;self.skip_primary(depth+1)?;},
@@ -279,7 +346,7 @@ impl<'a> Parser<'a>{
     }
     fn binary(op:&str,lhs:Val,rhs:Val)->R<Val>{
         if matches!(op,"=="|"==="|"!="|"!=="){
-            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};
+            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};
             let eq=strict||matches!(op,"=="|"!=")&&(matches!((&lhs,&rhs),(Val::Null,Val::Undefined)|(Val::Undefined,Val::Null))||matches!((&lhs,&rhs),(Val::Num(_),Val::Text(_))|(Val::Text(_),Val::Num(_))|(Val::Bool(_),Val::Num(_)|Val::Text(_))|(Val::Num(_)|Val::Text(_),Val::Bool(_)))&&lhs.number()?==rhs.number()?);
             return Ok(Val::Bool(if op.starts_with('!'){!eq}else{eq}))
         }
@@ -327,7 +394,9 @@ impl<'a> Parser<'a>{
             let name=self.id()?;self.expect('(')?;let mut params=vec![];
             if !self.eat(')'){loop{if params.len()>=16{return Err("parameter limit".into())}params.push(self.id()?);if self.eat(')'){break}self.expect(',')?;}}
             let body=self.capture('{','}')?;if self.vm.functions.len()>=64&&!self.vm.functions.contains_key(&name){return Err("function limit".into())}
-            self.vm.functions.insert(name,Function{params,body});return Ok(())
+            if name.starts_with("$callback"){return Err("reserved function name".into())}
+            if self.locals.is_some(){let id=self.register_function(params,body)?;self.assign(name,Val::Function(id),true)?;}
+            else{self.vm.functions.insert(name,Function{params,body,environment:None});}return Ok(())
         }else if head=="for"{
             let (init,test,update)=self.for_parts()?;let body=self.capture('{','}')?;
             self.block(init)?;
@@ -368,13 +437,13 @@ impl<'a> Parser<'a>{
             if self.vm.loading&&self.vm.ready_callbacks.len()<16{self.vm.ready_callbacks.push(name);}
             else if self.vm.loading{return Err("ready callback limit".into())}
             // Standalone interpreter calls retain the existing immediate-event behavior.
-            else{self.call(&name,vec![])?;}
+            else{self.call_function(&name,vec![])?;}
         }else if head=="document"&&self.ts.get(self.pos+1)==Some(&Token::Id("title".into())){
             self.property()?;self.expect('=')?;let v=self.expr(0,0)?.text();
             self.dom.set_title(&v)?;
         }else if self.peek()==&Token::P('('){
             let args=self.args(0)?;self.call(&head,args)?;
-        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_))){
+        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Array(_))){
             self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
@@ -450,13 +519,13 @@ impl Runtime{
         while let Some(task)=p.vm.microtasks.pop_front(){
             drained+=1;if drained>32{return Err("microtask checkpoint limit".into())}
             match task{
-                Microtask::Callback(name)=>{p.call(&name,vec![])?;},
+                Microtask::Callback(name)=>{p.call_function(&name,vec![])?;},
                 Microtask::Reaction(reaction,value)=>{
                     let handler=if value.is_ok(){reaction.fulfilled}else{reaction.rejected};
                     if let Some(name)=handler{
                         let input=match value{Ok(v)|Err(v)=>v};
                         // Execution errors retain the interpreter's existing transaction rollback semantics.
-                        let result=p.call(&name,vec![input])?;
+                        let result=p.call_function(&name,vec![input])?;
                         p.vm.resolve_promise(reaction.target,result)?;
                     }else{p.vm.settle_promise(reaction.target,value)?;}
                 }
@@ -580,6 +649,27 @@ mod tests{
         assert_eq!(d.text_content(1),"old");assert!(vm.promises.is_empty());assert!(vm.microtasks.is_empty());
         assert!(vm.run(&mut d,"for(let i=0;i<129;i++){let p=Promise.resolve(i);}").is_err());
         assert!(vm.promises.is_empty());
+    }
+    #[test] fn arrows_and_array_callbacks(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let values=[1,2,3,4];let doubled=values.map(x=>x*2);let selected=doubled.filter(x=>x>4);let sum=selected.reduce((a,b)=>a+b,0);let any=values.some(x=>x===4);let all=values.every(x=>x>0);document.getElementById('out').textContent=sum+' '+any+' '+all;").unwrap();
+        assert_eq!(d.text_content(1),"14 true true");
+        vm.run(&mut d,"let count=0;values.forEach(x=>{count+=x;});let skip=true||values.map(x=>missing(x));").unwrap();
+        assert_eq!(vm.vars.get("count"),Some(&Val::Num(10.)));assert!(vm.environments.iter().all(Option::is_none));
+    }
+    #[test] fn closures_and_transaction_rollback(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"function make(n){return ()=>{n+=1;return n;};}let a=make(10),b=make(20);let first=a();let second=b();").unwrap();
+        assert_eq!(vm.vars.get("first"),Some(&Val::Num(11.)));assert_eq!(vm.vars.get("second"),Some(&Val::Num(21.)));
+        assert!(vm.run(&mut d,"a();missing();").is_err());
+        vm.run(&mut d,"let next=a();let add=x=>y=>x+y;let plus=add(5);let answer=plus(7);").unwrap();
+        assert_eq!(vm.vars.get("next"),Some(&Val::Num(12.)));assert_eq!(vm.vars.get("answer"),Some(&Val::Num(12.)));
+    }
+    #[test] fn arrow_promise_and_named_callbacks(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let out=0;let double=x=>x*2;Promise.resolve(6).then(double).then(x=>{out=x;});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Num(12.)));
+        assert!(vm.run(&mut d,"let bad=(x,)=>x;").is_err());
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

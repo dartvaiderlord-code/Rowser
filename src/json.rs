@@ -63,7 +63,7 @@ fn quote(out:&mut String,s:&str)->R<()>{
 fn write(out:&mut String,v:&Val,depth:usize,count:&mut usize)->R<()>{
     *count+=1;if depth>24||*count>2048{return Err("JSON complexity limit".into())}
     match v{
-        Val::Null|Val::Undefined=>push(out,"null"),
+        Val::Null|Val::Undefined|Val::Function(_)=>push(out,"null"),
         Val::Bool(v)=>push(out,if *v{"true"}else{"false"}),
         Val::Num(v)=>if v.is_finite(){if *v==0.{push(out,"0")}else{push(out,&v.to_string())}}else{push(out,"null")},
         Val::Text(s)=>quote(out,s),
@@ -71,11 +71,11 @@ fn write(out:&mut String,v:&Val,depth:usize,count:&mut usize)->R<()>{
         Val::Promise(_)=>push(out,"{}"),
         Val::Array(a)=>{push(out,"[")?;for (i,v) in a.iter().enumerate(){if i>0{push(out,",")?;}write(out,v,depth+1,count)?;}push(out,"]")},
         Val::Object(a)=>{push(out,"{")?;let mut keys:Vec<_>=a.keys().collect();keys.sort();let mut first=true;
-            for k in keys{let v=&a[k];if matches!(v,Val::Undefined){continue}if !first{push(out,",")?;}first=false;quote(out,k)?;push(out,":")?;write(out,v,depth+1,count)?;}push(out,"}")}
+            for k in keys{let v=&a[k];if matches!(v,Val::Undefined|Val::Function(_)){continue}if !first{push(out,",")?;}first=false;quote(out,k)?;push(out,":")?;write(out,v,depth+1,count)?;}push(out,"}")}
     }
 }
 pub(super) fn stringify(v:&Val)->R<Val>{
-    if matches!(v,Val::Undefined){return Ok(Val::Undefined)}
+    if matches!(v,Val::Undefined|Val::Function(_)){return Ok(Val::Undefined)}
     let mut out=String::new();write(&mut out,v,0,&mut 0)?;Ok(Val::Text(out))
 }
 #[cfg(test)]
