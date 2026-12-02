@@ -1,15 +1,59 @@
 use eframe::egui;
 use crate::engine::{Dom,Block,layout};
+use crate::engine::js::{FetchRequest,FetchResponse};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.16.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.17.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
-struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime}
+struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
-    fn home()->Self{let d=Dom::parse(HOME);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks:layout(&d,&[]),pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default()}}
+    fn home()->Self{let d=Dom::parse(HOME);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks:layout(&d,&[]),pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default(),net_jobs:vec![]}}
 }
 fn resolve(base:&str,raw:&str)->Option<Url>{
     Url::parse(raw).or_else(|_|Url::parse(base).and_then(|u|u.join(raw))).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none())
+}
+// No credentials, cookies, cross-origin access, redirects or arbitrary methods.
+fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
+    let origin=resolve("",document).ok_or("Fetch requires an HTTPS document")?.origin();
+    let mut u=resolve(base,target).ok_or("Only HTTPS Fetch URLs are supported")?;
+    if u.origin()!=origin{return Err("Cross-origin Fetch blocked".into())}
+    u.set_fragment(None);Ok(u)
+}
+fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
+    let url=fetch_url(document,base,&request.target)?;
+    let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.17.0").build().map_err(|_|"Fetch client error")?;
+    let response=client.get(url).timeout(Duration::from_secs(5)).send().map_err(|_|"Fetch network error")?;
+    let status=response.status();
+    if status.is_redirection(){return Err("Fetch redirects are disabled".into())}
+    let final_url=response.url().to_string();
+    let mut bytes=Vec::new();response.take(16385).read_to_end(&mut bytes).map_err(|_|"Fetch body read error")?;
+    if bytes.len()>16384{return Err("Fetch response exceeds 16 KiB".into())}
+    let body=String::from_utf8_lossy(&bytes).into_owned();
+    if body.len()>16384{return Err("Fetch decoded response exceeds 16 KiB".into())}
+    Ok(FetchResponse{status:status.as_u16(),url:final_url,body})
+}
+impl Page{
+    fn poll_fetch(&mut self)->bool{
+        let mut changed=false;let mut i=0;
+        while i<self.net_jobs.len(){
+            let result=match self.net_jobs[i].1.try_recv(){
+                Ok(v)=>v,Err(mpsc::TryRecvError::Disconnected)=>Err("Fetch worker stopped".into()),
+                Err(mpsc::TryRecvError::Empty)=>{i+=1;continue}
+            };
+            let (id,_)=self.net_jobs.swap_remove(i);
+            changed|=self.vm.complete_fetch(&mut self.dom,id,result);
+        }
+        for request in self.vm.take_fetch_requests(){
+            let id=request.id;let document=self.url.clone();let base=self.base.clone();
+            let (tx,rx)=mpsc::channel();
+            match std::thread::Builder::new().name("rowser-fetch".into()).spawn(move||{let _=tx.send(fetch_resource(&document,&base,request));}){
+                Ok(_)=>self.net_jobs.push((id,rx)),
+                Err(_)=>{changed|=self.vm.complete_fetch(&mut self.dom,id,Err("Fetch worker creation failed".into()));}
+            }
+        }
+        changed
+    }
 }
 fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration)->Result<(String,String,Vec<u8>),String>{
     let response=client.get(url).timeout(timeout).send().map_err(|e|e.to_string())?.error_for_status().map_err(|e|e.to_string())?;
@@ -21,7 +65,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.16.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.17.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -39,11 +83,12 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
     let mut vm=crate::engine::js::Runtime::default();
     let deadline=Instant::now()+Duration::from_secs(15);
     if scripts{
+        vm.enable_fetch();
         vm.begin_loading();
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.16.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.17.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -93,7 +138,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
             }
         }
     }
-    Ok(Page{url,base,title:d.title(),blocks,pictures,dom:d,styles,vm})
+    Ok(Page{url,base,title:d.title(),blocks,pictures,dom:d,styles,vm,net_jobs:vec![]})
 }
 fn target(s:&str)->String{
     let s=s.trim();
@@ -145,6 +190,14 @@ impl Tab{
             }
         }
         if self.scripts||self.page.url=="about:js"{
+            if self.page.vm.has_fetch_work(){
+                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
+                if self.page.poll_fetch(){
+                    self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();
+                    for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}
+                }
+                if self.page.vm.has_fetch_work(){ctx.request_repaint_after(Duration::from_millis(100));}
+            }
             if self.page.vm.next_timer().is_some_and(|at|at<=Instant::now()){
                 for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
                 if self.page.vm.poll_timer(&mut self.page.dom){self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
@@ -465,7 +518,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 12</title><body><h1>JavaScript Lab 12</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p id="aggregate">Promise.all: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 13</title><body><h1>JavaScript Lab 13</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальный HTTPS GET на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><p id="aggregate">Promise.all: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -498,11 +551,11 @@ fn js_demo()->Page{
     let model={items:[1,2]};let alias=model;alias.items.push(3);model.items[0]=4;
     document.getElementById('heap').textContent='Objects: '+JSON.stringify(alias.items)+' / '+(alias===model);
     Promise.all([Promise.resolve(4),5,6]).finally(()=>{}).then(v=>{document.getElementById('aggregate').textContent='Promise.all: '+JSON.stringify(v);});
-    console.log('JS Lab 12 ready');
+    console.log('JS Lab 13 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
-    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures,dom,styles:vec![],vm}
+    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures,dom,styles:vec![],vm,net_jobs:vec![]}
 }
 
 fn draw_boxes<F:FnMut(&mut egui::Ui,&[usize])>(ui:&mut egui::Ui,rows:&[Vec<usize>],blocks:&[Block],depth:usize,zoom:f32,draw:&mut F){
@@ -557,4 +610,18 @@ fn nav_icon(ui:&mut egui::Ui,kind:&str,hint:&str,enabled:bool)->egui::Response{
         "reload"=>{let pts=(0..=20).map(|i|{let a=0.7+i as f32*5.2/20.;p+egui::vec2(a.cos()*8.,a.sin()*8.)}).collect::<Vec<_>>();ui.painter().add(egui::Shape::line(pts,egui::Stroke::new(1.8_f32,c)));line((8.,-3.),(8.,-9.));line((8.,-3.),(2.,-3.));},
         _=>{for y in [-6.,0.,6.]{ui.painter().circle_filled(p+egui::vec2(0.,y),1.7,c);}}
     }response.on_hover_text(hint)
+}
+
+#[cfg(test)]
+mod fetch_policy_tests{
+    use super::*;
+    #[test] fn origin_and_scheme(){
+        let origin="https://example.com/index";
+        assert_eq!(fetch_url(origin,origin,"/data#frag").unwrap().as_str(),"https://example.com/data");
+        for target in ["http://example.com/x","https://other.example/x","https://example.com:444/x","https://user@example.com/x","//other.example/x","file:///tmp/a"]{
+            assert!(fetch_url(origin,origin,target).is_err(),"{target}");
+        }
+        assert!(fetch_url(origin,"https://other.example/","data").is_err());
+        assert!(fetch_url("about:js",origin,"/data").is_err());
+    }
 }

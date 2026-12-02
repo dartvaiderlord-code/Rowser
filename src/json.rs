@@ -68,7 +68,7 @@ fn write(out:&mut String,v:&Val,depth:usize,count:&mut usize,vm:&Runtime,active:
         Val::Num(v)=>if v.is_finite(){if *v==0.{push(out,"0")}else{push(out,&v.to_string())}}else{push(out,"null")},
         Val::Text(s)=>quote(out,s),
         Val::Node(_)=>Err("JSON DOM serialization unsupported".into()),
-        Val::Promise(_)=>push(out,"{}"),
+        Val::Promise(_)|Val::Response(_)=>push(out,"{}"),
         Val::Array(id)=>{let tag=(false,*id);if active.contains(&tag){return Err("cyclic JSON".into())}active.push(tag);let a=vm.array(*id)?;push(out,"[")?;for (i,v) in a.iter().enumerate(){if i>0{push(out,",")?;}write(out,v,depth+1,count,vm,active)?;}active.pop();push(out,"]")},
         Val::Object(id)=>{let tag=(true,*id);if active.contains(&tag){return Err("cyclic JSON".into())}active.push(tag);let a=vm.object(*id)?;push(out,"{")?;let mut keys:Vec<_>=a.keys().collect();keys.sort();let mut first=true;
             for k in keys{let v=&a[k];if matches!(v,Val::Undefined|Val::Function(_)){continue}if !first{push(out,",")?;}first=false;quote(out,k)?;push(out,":")?;write(out,v,depth+1,count,vm,active)?;}active.pop();push(out,"}")}
