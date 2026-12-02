@@ -52,7 +52,7 @@ impl Val{
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
 }
 #[derive(Clone)]
-struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>,arrow:bool,prototype:Option<usize>,async_fn:bool}
+struct Function{params:Arc<Vec<String>>,body:Arc<Vec<Token>>,environment:Option<usize>,arrow:bool,prototype:Option<usize>,async_fn:bool}
 #[derive(Clone)]
 struct Environment{vars:HashMap<String,Val>,parent:Option<usize>,captured:bool}
 #[derive(Clone)]
@@ -72,12 +72,12 @@ struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>,aggreg
 #[derive(Clone)]
 enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
 #[derive(Clone)]
-struct ResponseRecord{data:FetchResponse,used:bool}
+struct ResponseRecord{data:Arc<FetchResponse>,used:bool}
 #[derive(Clone,Default)]
 pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>,storage_context:Option<storage::Context>,storage_areas:[storage::Area;2]}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
-struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow,in_function:bool}
+struct Parser<'a>{ts:Arc<Vec<Token>>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow,in_function:bool}
 impl<'a> Parser<'a>{
     fn tick(&mut self)->R<()>{if self.vm.fuel==0{return Err("execution limit exceeded".into())}self.vm.fuel-=1;Ok(())}
     fn binding(&self,name:&str)->Option<usize>{
@@ -101,7 +101,7 @@ impl<'a> Parser<'a>{
         if self.vm.functions.len()>=64{return Err("function limit".into())}
         let n=self.vm.next_callback;self.vm.next_callback=n.checked_add(1).ok_or("callback ID limit")?;let name=format!("$callback{n}");
         if let Some(i)=self.locals{self.vm.environments[i].as_mut().ok_or("invalid environment")?.captured=true;}
-        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals,arrow:false,prototype:None,async_fn:false});Ok(name)
+        self.vm.functions.insert(name.clone(),Function{params:Arc::new(params),body:Arc::new(body),environment:self.locals,arrow:false,prototype:None,async_fn:false});Ok(name)
     }
     fn params(&mut self)->R<Vec<String>>{
         self.expect('(')?;let mut params=vec![];
@@ -131,12 +131,12 @@ impl<'a> Parser<'a>{
             let t=self.next();if t==Token::P(open){level+=1;if level>32{return Err("block nesting limit".into())}}else if t==Token::P(close){level-=1;if level==0{let mut ts=self.ts[start..self.pos-1].to_vec();ts.push(Token::End);return Ok(ts);}}
         }Err("unterminated block".into())
     }
-    fn block(&mut self,ts:Vec<Token>)->R<()>{
+    fn block(&mut self,ts:impl Into<Arc<Vec<Token>>>)->R<()>{
         if self.depth>=20{return Err("execution depth".into())}
-        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:self.in_function};
+        let mut p=Parser{ts:ts.into(),pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:self.in_function};
         p.loop_depth=self.loop_depth;let result=p.program();self.locals=p.locals.take();self.returned=p.returned.take();self.flow=p.flow;result
     }
-    fn loop_body(&mut self,body:Vec<Token>)->R<Flow>{
+    fn loop_body(&mut self,body:Arc<Vec<Token>>)->R<Flow>{
         self.loop_depth+=1;let result=self.block(body);self.loop_depth-=1;result?;
         Ok(std::mem::replace(&mut self.flow,Flow::Normal))
     }
@@ -148,8 +148,8 @@ impl<'a> Parser<'a>{
         for p in &mut parts{p.push(Token::End);}
         let update=parts.pop().unwrap();let test=parts.pop().unwrap();let init=parts.pop().unwrap();Ok((init,test,update))
     }
-    fn condition(&mut self,ts:Vec<Token>)->R<bool>{
-        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:self.in_function};
+    fn condition(&mut self,ts:impl Into<Arc<Vec<Token>>>)->R<bool>{
+        let mut p=Parser{ts:ts.into(),pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:self.in_function};
         let result=p.expr(0,0).and_then(|v|if p.peek()==&Token::End{Ok(v.truth())}else{Err("invalid condition".into())});
         self.locals=p.locals.take();result
     }
@@ -203,7 +203,7 @@ impl<'a> Parser<'a>{
         self.tick()?;if self.depth>=20{return Err("call depth".into())}
         let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
         if f.prototype.is_some()&&!constructing{return Err("class constructor requires new".into())}
-        let mut vars:HashMap<String,Val>=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
+        let mut vars:HashMap<String,Val>=f.params.iter().enumerate().map(|(i,k)|(k.clone(),args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
         if !f.arrow{vars.insert("this".into(),receiver);}
         let env=Environment{vars,parent:f.environment,captured:false};
         let locals=if let Some(i)=self.vm.environments.iter().position(Option::is_none){self.vm.environments[i]=Some(env);i}else{
@@ -212,7 +212,7 @@ impl<'a> Parser<'a>{
         };
         if f.async_fn{
             let target=self.vm.new_promise()?;
-            self.resume_async(AsyncFrame{target,locals,body:Arc::new(f.body),pos:0,destination:AwaitDestination::Discard},None)?;
+            self.resume_async(AsyncFrame{target,locals,body:f.body,pos:0,destination:AwaitDestination::Discard},None)?;
             return Ok(Val::Promise(target))
         }
         let result={
@@ -726,9 +726,9 @@ impl<'a> Parser<'a>{
             let body=self.capture('{','}')?;if self.vm.functions.len()>=64&&!self.vm.functions.contains_key(&name){return Err("function limit".into())}
             if name.starts_with("$callback"){return Err("reserved function name".into())}
             if self.locals.is_some(){let id=self.register_function(params,body)?;self.vm.functions.get_mut(&id).ok_or("unknown function")?.async_fn=async_fn;self.assign(name,Val::Function(id),true)?;}
-            else{self.vm.functions.insert(name,Function{params,body,environment:None,arrow:false,prototype:None,async_fn});}return Ok(())
+            else{self.vm.functions.insert(name,Function{params:Arc::new(params),body:Arc::new(body),environment:None,arrow:false,prototype:None,async_fn});}return Ok(())
         }else if head=="for"{
-            let (init,test,update)=self.for_parts()?;let body=self.capture('{','}')?;
+            let (init,test,update)=self.for_parts()?;let body=Arc::new(self.capture('{','}')?);let test=Arc::new(test);let update=Arc::new(update);
             self.block(init)?;
             while test.len()==1||self.condition(test.clone())?{
                 self.tick()?;let flow=self.loop_body(body.clone())?;if self.returned.is_some()||flow==Flow::Break{break}
@@ -750,7 +750,7 @@ impl<'a> Parser<'a>{
             let test=self.capture('(',')')?;let body=self.capture('{','}')?;
             let alternative=if head=="if"&&self.peek()==&Token::Id("else".into()){self.next();Some(self.capture('{','}')?)}else{None};
             if head=="if"{if self.condition(test)?{self.block(body)?;}else if let Some(b)=alternative{self.block(b)?;}}
-            else{while self.condition(test.clone())?{self.tick()?;let flow=self.loop_body(body.clone())?;if self.returned.is_some()||flow==Flow::Break{break}}}
+            else{let test=Arc::new(test);let body=Arc::new(body);while self.condition(test.clone())?{self.tick()?;let flow=self.loop_body(body.clone())?;if self.returned.is_some()||flow==Flow::Break{break}}}
             return Ok(())
         }else if head=="return"{
             if !self.in_function{return Err("return outside function".into())}let val=if self.peek()==&Token::P(';')||self.peek()==&Token::End{Val::Undefined}else{self.expr(0,0)?};self.eat(';');self.returned=Some(val);return Ok(())
@@ -975,13 +975,13 @@ impl Runtime{
             let value=match result{
                 Ok(mut r) if r.body.len()<=fetch_policy::BODY_LIMIT&&r.url.len()<=8192&&state.responses.len()<4=>{
                     fetch_policy::sanitize_response_headers(&mut r.headers);
-                    let n=state.responses.len();state.responses.push(ResponseRecord{data:r,used:false});Ok(Val::Response(n))
+                    let n=state.responses.len();state.responses.push(ResponseRecord{data:Arc::new(r),used:false});Ok(Val::Response(n))
                 },
                 Ok(_)=>Err(Val::Text("Fetch response limit".into())),
                 Err(e)=>Err(Val::Text(e.chars().take(512).collect()))
             };
             state.settle_promise(id,value)?;
-            let mut p=Parser{ts:vec![Token::End],pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};
+            let mut p=Parser{ts:Arc::new(vec![Token::End]),pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};
             Self::drain_microtasks(&mut p)?;
             if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
             state.storage_areas=Default::default();
@@ -1042,7 +1042,7 @@ impl Runtime{
         let context=state.storage_context.clone();
         let mut storage=context.as_ref().map(storage::Context::lock).transpose()?;
         if let Some(tx)=&storage{state.storage_areas=tx.snapshot();}
-        let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};p.program()?;
+        let mut p=Parser{ts:ts.into(),pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};p.program()?;
         Self::drain_microtasks(&mut p)?;
         state.collect_garbage(&staged);
         if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
@@ -1476,6 +1476,23 @@ mod tests{
         assert_eq!(local.lock().unwrap().get("https://a.test").get("data"),Some("ok"));
         vm.disable_storage();assert!(vm.run(&mut d,"handle.setItem('data','bad');").is_err());
         assert_eq!(local.lock().unwrap().get("https://a.test").get("data"),Some("ok"));
+    }
+    #[test] fn performance_readonly_transactions_share_dom_and_code(){
+        let mut d=Dom::parse(&format!("<div>{}</div>","<p>row</p>".repeat(2000)));
+        let mut vm=Runtime::default();
+        vm.run(&mut d,"function work(n){let a=0;for(let i=0;i<10;i++){a+=i;}return a+n;}let result=0;").unwrap();
+        let snapshot=d.clone();let revision=d.revision();
+        let code=vm.functions.get("work").unwrap().body.clone();
+        for _ in 0..100{
+            vm.run(&mut d,"result=work(1);").unwrap();
+            assert!(d.shares_nodes(&snapshot));assert_eq!(d.revision(),revision);
+            assert!(Arc::ptr_eq(&code,&vm.functions.get("work").unwrap().body));
+        }
+        assert_eq!(vm.vars.get("result"),Some(&Val::Num(46.)));
+        assert!(vm.run(&mut d,"document.querySelector('p').textContent='bad';missing();").is_err());
+        assert!(d.shares_nodes(&snapshot));assert_eq!(d.revision(),revision);
+        vm.run(&mut d,"document.querySelector('p').textContent='good';").unwrap();
+        assert!(!d.shares_nodes(&snapshot));assert_eq!(snapshot.text_content(2),"row");assert_eq!(d.text_content(2),"good");
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

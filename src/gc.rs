@@ -67,7 +67,7 @@ impl Runtime{
                 Mark::Function(name)=>if let Some(f)=self.functions.get(&name){
                     if let Some(id)=f.environment{work.push(Mark::Environment(id));}if let Some(id)=f.prototype{work.push(Mark::Object(id));}
                     // Preserve direct references to generated callback IDs in reachable code.
-                    for token in &f.body{if let Token::Id(name)=token{if name.starts_with("$callback"){work.push(Mark::Function(name.clone()));}}}
+                    for token in f.body.iter(){if let Token::Id(name)=token{if name.starts_with("$callback"){work.push(Mark::Function(name.clone()));}}}
                 },
                 Mark::Environment(id)=>if let Some(Some(env))=self.environments.get(id){
                     if let Some(parent)=env.parent{work.push(Mark::Environment(parent));}

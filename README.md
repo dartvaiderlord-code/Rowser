@@ -1,4 +1,4 @@
-# Rowser 0.28.0
+# Rowser 0.29.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.28-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.29-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -86,3 +86,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.28 preview
 - Native details/summary disclosure (first summary flattened to label, nested state retained), progress/meter indicators (bounded finite values, static indeterminate marker), radio buttons with mutually exclusive named groups scoped to form owner, including explicitly associated controls. Radio metadata built on layout changes, constant-time checked lookup, selected value submitted in GET forms. Radio selection updates checked attributes rather than separate dirty/default state. No change events, label activation, form reset, meter threshold coloring, named details exclusivity, or dynamically fetching images newly exposed by details. Existing GET-only security limits preserved. Regression tests for nested disclosure, indicators and radio submission; visual HTML5 Lab. No new dependencies; device verification required.
+
+## 0.29 preview
+- DOM arena uses Arc copy-on-write; read-only JS transactions share all nodes with the original document, first mutation clones the arena, and rollback preserves original data and revision. No-op attribute changes avoid copying. DOM revision guards redundant layout after JS, fetch and timers; pending user input changes are considered before the next layout. Function bodies/parameters and parser token vectors are shared; loop conditions/updates/bodies and async continuations reuse tokens. Immutable fetch response records share payloads across transactional clones. The credential-free same-origin HTTPS Fetch client is reused per page (same no-redirect client as external scripts); no new network access. Diagnostics show DOM size/revision. Regression tests check shared identity across 100 read-only transactions on a 4,000+ node DOM and rollback after mutation, also run in optimized mode in CI. This demonstrates fewer copies, not measured device latency or RAM savings. First DOM write still clones the full arena; no full viewport virtualization. No new dependencies.

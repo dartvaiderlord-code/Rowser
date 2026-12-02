@@ -47,7 +47,7 @@ impl Parser<'_>{
         if self.vm.environments.get(frame.locals).and_then(Option::as_ref).is_none(){return Err("missing async environment".into())}
         // Every continuation executes at a fresh checkpoint on the current transaction.
         let outcome={
-            let mut p=Parser{ts:frame.body.as_ref().clone(),pos:frame.pos,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(frame.locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:true};
+            let mut p=Parser{ts:frame.body.clone(),pos:frame.pos,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(frame.locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal,in_function:true};
             match input{
                 Some(Err(value))=>{p.vm.thrown=Some(value);Err("async await rejected".into())},
                 Some(Ok(value))=>match &frame.destination{

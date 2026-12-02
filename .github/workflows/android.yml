@@ -34,6 +34,10 @@ jobs:
           /tmp/engine-tests | tee /tmp/rowser-engine-tests.log || status=$?
           { echo '### Rust engine tests'; echo '```'; tail -n 24 /tmp/rowser-engine-tests.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+      - name: Optimized engine regression
+        run: |
+          rustc --edition 2021 -O --test src/engine.rs -o /tmp/engine-tests-opt
+          /tmp/engine-tests-opt --test-threads=1 performance_readonly_transactions_share_dom_and_code
       - name: Install SDK and NDK
         run: |
           SDK_ROOT="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
@@ -57,6 +61,6 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.28-android-arm64
+          name: rowser-0.29-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error

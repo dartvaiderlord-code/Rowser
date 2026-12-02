@@ -3,8 +3,33 @@
 pub enum Kind { Element { tag: String, href: Option<String> }, Text(String) }
 #[derive(Debug, Clone, PartialEq)]
 pub struct Node { pub kind: Kind, pub children: Vec<usize>, pub attrs: Vec<(String,String)>, pub parent: Option<usize> }
+/// Shared DOM arena. Read-only transactions clone only an Arc; the first
+/// mutable access in a transaction copies the arena, preserving rollback.
 #[derive(Debug, Clone)]
-pub struct Dom { pub nodes: Vec<Node> }
+pub struct NodeList {
+    data: std::sync::Arc<Vec<Node>>,
+    revision: u64,
+}
+impl From<Vec<Node>> for NodeList {
+    fn from(data:Vec<Node>)->Self{Self{data:std::sync::Arc::new(data),revision:0}}
+}
+impl std::ops::Deref for NodeList{
+    type Target=Vec<Node>;
+    fn deref(&self)->&Self::Target{&self.data}
+}
+impl std::ops::DerefMut for NodeList{
+    fn deref_mut(&mut self)->&mut Self::Target{
+        self.revision=self.revision.wrapping_add(1);
+        std::sync::Arc::make_mut(&mut self.data)
+    }
+}
+impl<'a> IntoIterator for &'a NodeList{
+    type Item=&'a Node;
+    type IntoIter=std::slice::Iter<'a,Node>;
+    fn into_iter(self)->Self::IntoIter{self.data.iter()}
+}
+#[derive(Debug, Clone)]
+pub struct Dom { pub nodes: NodeList }
 fn element(tag: &str, href: Option<String>) -> Node { Node { kind: Kind::Element { tag: tag.into(), href }, children: vec![], attrs: vec![], parent:None } }
 pub fn decode(mut s: &str) -> String {
     let mut out=String::with_capacity(s.len());
@@ -43,9 +68,11 @@ fn tag_end(s: &str) -> Option<usize> {
     None
 }
 impl Dom {
+    pub fn revision(&self)->u64{self.nodes.revision}
+    pub fn shares_nodes(&self,other:&Self)->bool{std::sync::Arc::ptr_eq(&self.nodes.data,&other.nodes.data)}
     fn add(&mut self, parent: usize, mut node: Node) -> usize { let i = self.nodes.len(); node.parent=Some(parent); self.nodes.push(node); self.nodes[parent].children.push(i); i }
     pub fn parse(html: &str) -> Self {
-        let mut d = Self { nodes: vec![element("#document", None)] }; let mut stack = vec![0]; let mut s = html;
+        let mut d = Self { nodes: vec![element("#document", None)].into() }; let mut stack = vec![0]; let mut s = html;
         while !s.is_empty() && d.nodes.len() < 50_000 {
             let parent = *stack.last().unwrap();
             if s.starts_with("<!--") { s = s.find("-->").map(|i| &s[i+3..]).unwrap_or(""); continue; }
@@ -135,10 +162,12 @@ impl Dom {
         let mut s=String::new();collect(self,i,&mut s);s
     }
     pub fn set_attr(&mut self,i:usize,k:&str,v:&str){
+        if self.nodes[i].attr(k)==Some(v){return}
         if k=="href"{if let Kind::Element{href,..}=&mut self.nodes[i].kind{*href=Some(v.into());}}
         if let Some((_,value))=self.nodes[i].attrs.iter_mut().find(|(key,_)|key==k){*value=v.into()}else{self.nodes[i].attrs.push((k.into(),v.into()));}
     }
     pub fn remove_attr(&mut self,i:usize,k:&str){
+        if self.nodes[i].attr(k).is_none(){return}
         self.nodes[i].attrs.retain(|(key,_)|key!=k);
         if k=="href"{if let Kind::Element{href,..}=&mut self.nodes[i].kind{*href=None;}}
     }
@@ -216,7 +245,8 @@ impl Dom {
     pub fn set_text(&mut self,i:usize,s:&str)->Result<(),String>{
         if s.len()>16384{return Err("DOM limit".into())}
         if i==0||i>=self.nodes.len(){return Err("invalid text target".into())}
-        if let Kind::Text(t)=&mut self.nodes[i].kind{*t=s.into();return Ok(())}
+        if matches!(&self.nodes[i].kind,Kind::Text(t) if t==s){return Ok(())}
+        if matches!(&self.nodes[i].kind,Kind::Text(_)){if let Kind::Text(t)=&mut self.nodes[i].kind{*t=s.into();}return Ok(())}
         if !s.is_empty()&&self.nodes.len()>=50_000{return Err("DOM limit".into())}
         for c in std::mem::take(&mut self.nodes[i].children){self.nodes[c].parent=None;}
         if !s.is_empty(){self.add(i,Node{kind:Kind::Text(s.into()),children:vec![],attrs:vec![],parent:None});}Ok(())
@@ -471,5 +501,18 @@ mod compatibility_regression{
         let q=d.document_order().into_iter().find(|&i|d.nodes[i].attr("id")==Some("q")).unwrap();
         let sub=forms::prepare(&d,q,&std::collections::HashMap::new()).unwrap();
         assert_eq!(sub.fields,vec![("q".into(),"Rust browser".into()),("lang".into(),"ru".into()),("submit".into(),"yes".into())]);
+    }
+}
+
+#[cfg(test)]
+mod arena_tests{
+    use super::*;
+    #[test] fn snapshots_share_until_mutation(){
+        let mut d=Dom::parse("<p id='x'>before</p>");
+        let original=d.clone();let revision=d.revision();
+        assert!(d.shares_nodes(&original));d.set_attr(1,"id","x");d.remove_attr(1,"missing");
+        assert!(d.shares_nodes(&original));assert_eq!(d.revision(),revision);
+        d.set_text(1,"after").unwrap();assert!(!d.shares_nodes(&original));assert_ne!(d.revision(),revision);
+        assert_eq!(original.text_content(1),"before");assert_eq!(d.text_content(1),"after");
     }
 }
