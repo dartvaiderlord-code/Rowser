@@ -2,11 +2,11 @@ use eframe::egui;
 use crate::engine::{Dom,Block,layout};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.4.1</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.5.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
-struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom}
+struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime}
 impl Page{
-    fn home()->Self{let d=Dom::parse(HOME);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks:layout(&d,&[]),pictures:HashMap::new(),dom:d}}
+    fn home()->Self{let d=Dom::parse(HOME);Self{url:"about:home".into(),base:"about:home".into(),title:d.title(),blocks:layout(&d,&[]),pictures:HashMap::new(),dom:d,styles:vec![],vm:Default::default()}}
 }
 fn resolve(base:&str,raw:&str)->Option<Url>{
     Url::parse(raw).or_else(|_|Url::parse(base).and_then(|u|u.join(raw))).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none())
@@ -18,15 +18,16 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
     let mut bytes=Vec::new();response.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     if bytes.len()>max{return Err("Resource exceeds size limit".into())}Ok((final_url,ct,bytes))
 }
-fn fetch(input:String)->Result<Page,String>{
+fn fetch(input:String,scripts:bool)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
     let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.4.1").build().map_err(|e|e.to_string())?;
+        .user_agent("Rowser/0.5.0").build().map_err(|e|e.to_string())?;
     let (url,ct,bytes)=download(&client,u,2_000_000,Duration::from_secs(15))?;
     if !ct.is_empty()&&!ct.starts_with("text/html")&&!ct.starts_with("text/plain")&&!ct.starts_with("application/xhtml+xml"){return Err(format!("Unsupported content type: {ct}"))}
     let encoding=ct.split(';').find_map(|s|s.trim().strip_prefix("charset=")).map(|s|s.trim_matches('"').as_bytes()).and_then(encoding_rs::Encoding::for_label).unwrap_or(encoding_rs::UTF_8);
-    let (html,_,_)=encoding.decode(&bytes);let d=Dom::parse(&html);
+    let (html,_,_)=encoding.decode(&bytes);let mut d=Dom::parse(&html);
+    let mut vm=crate::engine::js::Runtime::default();if scripts{vm.inline_scripts(&mut d);}
     let base=d.base_href().and_then(|h|resolve(&url,h)).map(|u|u.to_string()).unwrap_or_else(||url.clone());
     let deadline=Instant::now()+Duration::from_secs(15);
     let mut styles=vec![];
@@ -54,11 +55,11 @@ fn fetch(input:String)->Result<Page,String>{
             }
         }
     }
-    Ok(Page{url,base,title:d.title(),blocks,pictures,dom:d})
+    Ok(Page{url,base,title:d.title(),blocks,pictures,dom:d,styles,vm})
 }
 fn target(s:&str)->String{
     let s=s.trim();
-    if s=="about:home"||s.contains("://"){return s.into()}
+    if s=="about:home"||s=="about:js"||s.contains("://"){return s.into()}
     if !s.contains(char::is_whitespace)&&s.contains('.') {return format!("https://{s}")}
     search_url(s).to_string()
 }
@@ -70,10 +71,10 @@ fn search_url(query:&str)->Url{
 enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![]}}
+    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false}}
     fn commit(&mut self,p:Page,history:Option<usize>){
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
@@ -82,8 +83,9 @@ impl Tab{
         if self.pending.is_some()||s.trim().is_empty(){return}
         let t=target(&s);self.error.clear();self.keyboard=None;
         if t=="about:home"{self.commit(Page::home(),history);return}
+        if t=="about:js"{self.commit(js_demo(),history);return}
         self.pending_history=Some((t.clone(),history));let(tx,rx)=mpsc::channel();self.pending=Some(rx);
-        std::thread::spawn(move||{let _=tx.send(fetch(t));});
+        let scripts=self.scripts;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts));});
     }
 }
 fn rgb(c:[u8;3])->egui::Color32{egui::Color32::from_rgb(c[0],c[1],c[2])}
@@ -97,9 +99,10 @@ impl Tab{
             }
         }
         let mobile=cfg!(target_os="android")||ctx.screen_rect().width()<600.;
-        let mut submit=None;
+        let mut submit=None;let mut run_event=None;
         egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(egui::Color32::from_rgb(25,34,48)).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
             *ui.visuals_mut()=egui::Visuals::dark();
+            chrome_style(ui);
             ui.spacing_mut().interact_size.y=if mobile{32.}else{27.};
             let idle=self.pending.is_none();
             ui.horizontal(|ui|{
@@ -121,12 +124,15 @@ impl Tab{
                     let display=if self.address.is_empty(){"Адрес или поиск".into()}else{self.address.chars().take(55).collect::<String>()};
                     if ui.add_sized([w,35.],egui::Button::new(display).fill(egui::Color32::from_rgb(47,62,81)).truncate()).clicked(){self.keyboard=Some(EditTarget::Address);}
                 }
-                if (ui.add_enabled(idle,egui::Button::new("Go")) .clicked()||enter)&&idle{self.open(self.address.clone(),None);}
+                if (ui.add_enabled(idle,egui::Button::new("Go").fill(egui::Color32::from_rgb(44,100,180))) .clicked()||enter)&&idle{self.open(self.address.clone(),None);}
             });
             if self.pending.is_some(){ui.add(egui::ProgressBar::new(0.5).animate(true).desired_width(ui.available_width()));}
             if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
             if self.menu{
                 ui.separator();
+                ui.checkbox(&mut self.scripts,"Экспериментальный JS (после обновления страницы)");
+                if ui.button("Тест JavaScript").clicked(){self.menu=false;self.open("about:js".into(),None);}
+                ui.small(format!("JS: выполнено {}, пропущено {}",self.page.vm.executed,self.page.vm.skipped));
                 ui.horizontal_wrapped(|ui|{
                     if ui.button("A-").clicked(){self.zoom=(self.zoom-0.1).max(0.7);}
                     if ui.button(format!("{:.0}%",self.zoom*100.)).clicked(){self.zoom=1.;}
@@ -181,21 +187,21 @@ impl Tab{
         let mut rows:Vec<Vec<usize>>=vec![];
         for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.is_empty(){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
         let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;
-        egui::CentralPanel::default().show(ctx,|ui|{
+        egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
             
             if page.url=="about:home"{
-                ui.add_space(16.);
+                ui.add_space(36.);
                 ui.vertical_centered(|ui|{
                     ui.heading(egui::RichText::new("Rowser").size(34.).strong().color(egui::Color32::from_rgb(36,102,205)));
-                    ui.label("Независимый браузер на Rust");ui.add_space(12.);
-                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Поиск HTML","https://html.duckduckgo.com/html/"),("Google","https://google.com/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/")] {
-                        if ui.add_sized([100.,42.],egui::Button::new(name)).clicked(){clicked=Some(url.into());}
+                    ui.label("Независимый браузер на Rust");ui.add_space(24.);
+                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Поиск HTML","https://html.duckduckgo.com/html/"),("Google","https://google.com/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/"),("JS Lab","about:js")] {
+                        if ui.add_sized([100.,42.],egui::Button::new(name).corner_radius(10).fill(egui::Color32::from_rgb(229,236,247))).clicked(){clicked=Some(url.into());}
                     }});ui.add_space(12.);
                 });
                 return;
             }
             if page.blocks.is_empty() || !page.blocks.iter().any(|b|!b.text.trim().is_empty()||b.control.is_some()||b.image.is_some()){
-                ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser пока не выполняет скрипты.");
+                ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser поддерживает лишь небольшой поднабор JavaScript.");
                 if let Ok(u)=Url::parse(&page.url){if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){if ui.button("Повторить запрос через HTML-поиск").clicked(){clicked=Some(search_url(&q).to_string());}}}
                 if ui.button("На главную").clicked(){clicked=Some("about:home".into());}
             }
@@ -227,6 +233,8 @@ impl Tab{
                                         let label=if val.is_empty(){hint.to_string()}else{val.chars().take(100).collect()};
                                         if ui.add_sized([w,36.],egui::Button::new(label).fill(egui::Color32::WHITE).stroke(egui::Stroke::new(1.,egui::Color32::from_gray(175))).truncate()).clicked(){edit_field=Some(id);}
                                     }
+                                }else if b.event.is_some()&&(tag=="button"||tag=="input")&&matches!(typ.as_str(),"button"|"submit"){
+                                    let name=if b.text.trim().is_empty(){"OK"}else{&b.text};if ui.button(name).clicked(){run_event=b.event;}
                                 }else if (tag=="button"||tag=="input")&&typ=="submit"{
                                     let name=if b.text.trim().is_empty(){"Submit"}else{&b.text};
                                     if ui.button(name).clicked(){submit=Some(id);}
@@ -245,9 +253,9 @@ impl Tab{
                             }
                             let mut t=egui::RichText::new(&b.text).size(b.style.size*zoom);
                             if b.style.bold{t=t.strong()}if b.style.italic{t=t.italics()}
-                            if let Some(c)=b.style.color{let bg=b.style.background.unwrap_or([245,245,245]);let lum=|v:[u8;3]| 0.299*v[0] as f32+0.587*v[1] as f32+0.114*v[2] as f32;let c=if (lum(c)-lum(bg)).abs()<55.{if lum(bg)>128.{[30,30,30]}else{[245,245,245]}}else{c};t=t.color(rgb(c));}
+                            if let Some(c)=b.style.color{let bg=b.style.background.unwrap_or([255,255,255]);let lum=|v:[u8;3]| 0.299*v[0] as f32+0.587*v[1] as f32+0.114*v[2] as f32;let c=if (lum(c)-lum(bg)).abs()<55.{if lum(bg)>128.{[30,30,30]}else{[245,245,245]}}else{c};t=t.color(rgb(c));}
                             if let Some(c)=b.style.background{t=t.background_color(rgb(c))}
-                            if let Some(l)=&b.link{if ui.link(t).clicked(){clicked=Some(l.clone())}}else{ui.label(t);}
+                            if let Some(l)=&b.link{if ui.link(t).clicked(){clicked=Some(l.clone())}}else if let Some(id)=b.event{if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked(){run_event=Some(id);}}else{ui.label(t);}
                         }
                     });
                     if bottom>0.{ui.add_space(bottom);}
@@ -255,7 +263,17 @@ impl Tab{
             });
         });
         if let Some(id)=edit_field{self.keyboard=Some(EditTarget::Field(id));}
-        if let Some(l)=clicked{if l=="about:home"{self.open(l,None);}else if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
+        if let Some(l)=clicked{if l=="about:home"||l=="about:js"{self.open(l,None);}else if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
+        if let Some(id)=run_event{
+            if self.scripts||self.page.url=="about:js"{
+                if let Some(code)=self.page.dom.nodes.get(id).and_then(|n|n.attr("onclick")).map(str::to_owned){
+                    match self.page.vm.run(&mut self.page.dom,&code){
+                        Ok(())=>{self.page.blocks=layout(&self.page.dom,&self.page.styles);self.page.title=self.page.dom.title();self.error.clear();},
+                        Err(e)=>self.error=format!("JS: {e}")
+                    }
+                }
+            }else{self.error="Включите экспериментальный JS в меню".into();}
+        }
         if let Some(id)=submit{
             match form_url(&self.page,id,&self.values){Ok(u)=>self.open(u.to_string(),None),Err(e)=>self.error=e}
         }
@@ -316,6 +334,7 @@ impl eframe::App for Browser{
         let mut add=false;let mut close=false;
         egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(chrome).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
             *ui.visuals_mut()=egui::Visuals::dark();
+            chrome_style(ui);
             ui.horizontal(|ui|{
                 ui.label(egui::RichText::new("Rowser").strong().color(egui::Color32::from_rgb(141,185,255)));
                 ui.menu_button(format!("Вкладки {}",self.tabs.len()),|ui|{
@@ -333,4 +352,22 @@ impl eframe::App for Browser{
         // Tab-specific scroll IDs prevent reuse across pages.
         let id=self.ids[self.active];self.tabs[self.active].draw(ctx,id);
     }
+}
+
+fn chrome_style(ui:&mut egui::Ui){
+    let v=ui.visuals_mut();
+    v.widgets.inactive.bg_fill=egui::Color32::from_rgb(39,53,72);
+    v.widgets.inactive.weak_bg_fill=egui::Color32::from_rgb(39,53,72);
+    v.widgets.hovered.bg_fill=egui::Color32::from_rgb(55,75,102);
+    v.widgets.hovered.weak_bg_fill=egui::Color32::from_rgb(55,75,102);
+    v.widgets.active.bg_fill=egui::Color32::from_rgb(44,100,180);
+    v.widgets.inactive.corner_radius=egui::CornerRadius::same(7);
+    v.widgets.hovered.corner_radius=egui::CornerRadius::same(7);
+    v.widgets.active.corner_radius=egui::CornerRadius::same(7);
+    v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
+}
+fn js_demo()->Page{
+    let html=r#"<title>Rowser JS Lab</title><h1>JavaScript Lab</h1><p>Собственный интерпретатор Rowser. Нажмите кнопку:</p><h2 id="counter">0</h2><button type="button" onclick="n=n+1;document.getElementById('counter').textContent=n;">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><script>let n=0;let x=2+3*4;document.getElementById('result').textContent='2 + 3 × 4 = '+x;document.getElementById('result').style.color='green';</script>"#;
+    let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
+    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures:HashMap::new(),dom,styles:vec![],vm}
 }

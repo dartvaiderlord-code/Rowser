@@ -3,9 +3,9 @@ use super::{Node,Dom};
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
-    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool
 }
-impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.}}}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false}}}
 pub struct Rule{selector:String,body:String,specificity:u32}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
@@ -37,6 +37,10 @@ pub fn declarations(body:&str,st:&mut Style){
             "visibility"=>st.hidden=val=="hidden"||val=="collapse",
             "width"=>st.width=px(&val),"height"=>st.height=px(&val),
             "text-align"=>if matches!(val.as_str(),"left"|"center"|"right"|"start"|"end"){st.align=Some(val)},
+            "padding"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.padding=n.min(40.)},
+            "list-style"|"list-style-type"=>st.no_marker=val=="none",
+            "flex-direction"=>st.flex_row=matches!(val.as_str(),"row"|"row-reverse"),
+            "grid-template-columns"=>{st.grid_cols=if let Some(s)=val.strip_prefix("repeat("){s.split(',').next().and_then(|v|v.trim().parse::<usize>().ok()).unwrap_or(0).min(6)}else{val.split_whitespace().count().min(6)}},
             "margin-top"=>if let Some(n)=px(&val){st.margin_top=n.min(60.)},
             "margin-bottom"=>if let Some(n)=px(&val){st.margin_bottom=n.min(60.)},
             "margin"=>{let v:Vec<_>=val.split_whitespace().collect();if let Some(n)=v.first().and_then(|s|px(s)){st.margin_top=n.min(60.);st.margin_bottom=v.get(2).and_then(|s|px(s)).unwrap_or(n).min(60.);}},
