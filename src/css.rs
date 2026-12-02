@@ -3,9 +3,9 @@ use super::{Node,Dom};
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
-    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32,pub padding:f32,pub flex_row:bool,pub grid_cols:usize,pub no_marker:bool,pub border_width:f32,pub border_color:Option<[u8;3]>,pub radius:f32,pub max_width:Option<f32>,pub width_percent:Option<f32>,pub margin_left:f32,pub margin_right:f32,pub gap:f32
 }
-impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false}}}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.,padding:0.,flex_row:false,grid_cols:0,no_marker:false,border_width:0.,border_color:None,radius:0.,max_width:None,width_percent:None,margin_left:0.,margin_right:0.,gap:0.}}}
 pub struct Rule{selector:String,body:String,specificity:u32}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
@@ -35,7 +35,17 @@ pub fn declarations(body:&str,st:&mut Style){
             "font-style"=>st.italic=val=="italic"||val=="oblique",
             "display"=>st.display=Some(val),
             "visibility"=>st.hidden=val=="hidden"||val=="collapse",
-            "width"=>st.width=px(&val),"height"=>st.height=px(&val),
+            "width"=>{st.width=px(&val);st.width_percent=val.strip_suffix('%').and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()).map(|v|v.clamp(1.,100.));},
+            "height"=>st.height=px(&val),
+            "max-width"=>st.max_width=px(&val),
+            "border-radius"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.radius=n.min(40.)},
+            "border-width"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.border_width=n.min(8.)},
+            "border-color"=>st.border_color=color(&val),
+            "border-style"=>if val=="none"||val=="hidden"{st.border_width=0.}else if st.border_width==0.{st.border_width=1.},
+            "border"=>{if val=="none"||val=="0"{st.border_width=0.}else{for v in val.split_whitespace(){if let Some(n)=px(v){st.border_width=n.min(8.)}else if let Some(c)=color(v){st.border_color=Some(c)}else if v=="solid"&&st.border_width==0.{st.border_width=1.}}}},
+            "gap"|"column-gap"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.gap=n.min(32.)},
+            "margin-left"=>if let Some(n)=px(&val){st.margin_left=n.min(60.)},
+            "margin-right"=>if let Some(n)=px(&val){st.margin_right=n.min(60.)},
             "text-align"=>if matches!(val.as_str(),"left"|"center"|"right"|"start"|"end"){st.align=Some(val)},
             "padding"=>if let Some(n)=val.split_whitespace().next().and_then(px){st.padding=n.min(40.)},
             "list-style"|"list-style-type"=>st.no_marker=val=="none",

@@ -58,7 +58,7 @@ impl Dom {
                 let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len()); let tag = raw[..n].to_ascii_lowercase();
                 if closing { if let Some(i) = stack.iter().rposition(|id| matches!(&d.nodes[*id].kind, Kind::Element { tag: t, .. } if t == &tag)) { if i > 0 { stack.truncate(i); } } continue; }
                 let mut node = element(&tag, attr(&raw[n..], "href"));
-                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected","onclick","list-style","http-equiv","content","viewbox","x","y","cx","cy","r","rx","ry","x1","y1","x2","y2","fill","stroke","stroke-width","points","opacity"] {
+                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected","onclick","list-style","http-equiv","content","viewbox","x","y","cx","cy","r","rx","ry","x1","y1","x2","y2","fill","stroke","stroke-width","points","opacity","d","transform"] {
                     if let Some(value) = attr(&raw[n..], key) { node.attrs.push((key.into(),value)); }
                 }
                 let id = d.add(parent,node);
@@ -158,8 +158,10 @@ impl Dom {
     }
 }
 #[derive(Debug, Clone, PartialEq)]
+pub struct BoxSpec{pub id:usize,pub style:Style}
+#[derive(Debug,Clone,PartialEq)]
 pub struct Block {
-    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>, pub event:Option<usize>
+    pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>, pub event:Option<usize>,pub boxes:Vec<BoxSpec>,pub cell_width:Option<f32>,pub cell_gap:f32
 }
 pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
     let mut rules=Vec::new();
@@ -175,7 +177,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
         match &n.kind {
             Kind::Text(t)=>{
                 let text=t.split_whitespace().collect::<Vec<_>>().join(" ");
-                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None});*nl=false;}
+                if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
             }
             Kind::Element{tag,href}=>{
                 if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
@@ -190,7 +192,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                     "a"=>{st.color=Some([40,112,210]);link=href.clone();},
                     "br"|"hr"=>{*nl=true;return;}, _=>{}
                 }
-                st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;st.padding=0.;st.flex_row=true;st.grid_cols=0;
+                st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;st.padding=0.;st.flex_row=true;st.grid_cols=0;st.border_width=0.;st.border_color=None;st.radius=0.;st.max_width=None;st.width_percent=None;st.margin_left=0.;st.margin_right=0.;st.gap=0.;st.background=None;
                 css::apply(d,i,rules,&mut st);
                 if let Some(a)=n.attr("align"){if matches!(a,"left"|"center"|"right"){st.align=Some(a.into());}}
                 if tag=="center"{st.align=Some("center".into());block=true;}
@@ -205,30 +207,43 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                     let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
                     if typ=="hidden"{return}
                     let label=if tag=="button" { n.children.iter().filter_map(|j|if let Kind::Text(t)=&d.nodes[*j].kind{Some(t.as_str())}else{None}).collect::<Vec<_>>().join(" ") } else { n.attr("placeholder").or_else(||n.attr("value")).unwrap_or("").into() };
-                    out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i),event:n.attr("onclick").map(|_|i)});*nl=false;return;
+                    out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i),event:n.attr("onclick").map(|_|i),boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;return;
                 }
                 if tag=="svg"{
-                    out.push(Block{text:"SVG".into(),style:st,link,image:Some(format!("rowser-inline-svg:{i}")),new_line:*nl,control:None,event:None});*nl=false;return;
+                    out.push(Block{text:"SVG".into(),style:st,link,image:Some(format!("rowser-inline-svg:{i}")),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;return;
                 }
                 if tag=="img" {
                     if st.width.is_none(){st.width=n.attr("width").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
                     if st.height.is_none(){st.height=n.attr("height").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
-                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl,control:None,event:None});*nl=false;}
+                    if let Some(src)=n.attr("src"){out.push(Block{text:n.attr("alt").unwrap_or("[Image]").into(),style:st,link,image:Some(src.into()),new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
                     return;
                 }
-                if tag=="li"&&!st.no_marker{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None,event:None});*nl=false;}
+                if tag=="li"&&!st.no_marker{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None,event:None,boxes:vec![],cell_width:None,cell_gap:0.});*nl=false;}
                 let mut cell=0usize;
+                let mut children:Vec<(usize,usize)>=vec![];
                 for child in &n.children{
                     let before=out.len();
                     walk(d,*child,st.clone(),link.clone(),rules,out,nl);
+                    if out.len()>before{children.push((before,out.len()));}
                     if out.len()==before+1{
                         if (st.display.as_deref()==Some("flex")&&st.flex_row&&cell>0)||(st.display.as_deref()==Some("grid")&&st.grid_cols>1&&cell%st.grid_cols!=0){out[before].new_line=false;}
                         cell+=1;
                     }else if out.len()>before{cell=0;}
                 }
+                // Equal-width simple cells; complex children retain their ordinary block flow.
+                if (st.display.as_deref()==Some("grid")&&st.grid_cols>1||st.display.as_deref()==Some("flex")&&st.flex_row)&&!children.is_empty()&&children.iter().all(|(a,b)|b-a==1&&out[*a].boxes.is_empty()){
+                    let cols=if st.display.as_deref()==Some("grid"){st.grid_cols}else{children.len().min(6)};
+                    if cols>1{for (j,(a,_)) in children.iter().enumerate(){out[*a].new_line=j%cols==0;out[*a].cell_width=Some(1./cols as f32);out[*a].cell_gap=st.gap;}}
+                }
+                let decorated=block&&!matches!(tag.as_str(),"body"|"html"|"#document")&&(st.background.is_some()||st.border_width>0.||st.padding>0.||st.width.is_some()||st.width_percent.is_some()||st.max_width.is_some()||st.margin_left>0.||st.margin_right>0.||st.height.is_some());
+                if decorated&&out.len()>start{
+                    let spec=BoxSpec{id:i,style:st.clone()};
+                    for item in &mut out[start..]{if item.boxes.len()<12{item.boxes.insert(0,spec.clone());}}
+                    out[start].new_line=true;
+                }
                 if n.attr("onclick").is_some(){for b in &mut out[start..]{if b.event.is_none(){b.event=Some(i);}}}
-                if out.len()>start&&st.padding>0.{out[start].style.margin_top=out[start].style.margin_top.max(st.padding);let j=out.len()-1;out[j].style.margin_bottom=out[j].style.margin_bottom.max(st.padding);}
-                if block&&out.len()>start{out[start].style.margin_top=out[start].style.margin_top.max(top);let end=out.len()-1;out[end].style.margin_bottom=out[end].style.margin_bottom.max(bottom);}
+                if !decorated&&out.len()>start&&st.padding>0.{out[start].style.margin_top=out[start].style.margin_top.max(st.padding);let j=out.len()-1;out[j].style.margin_bottom=out[j].style.margin_bottom.max(st.padding);}
+                if block&&!decorated&&out.len()>start{out[start].style.margin_top=out[start].style.margin_top.max(top);let end=out.len()-1;out[end].style.margin_bottom=out[end].style.margin_bottom.max(bottom);}
                 if block{*nl=true;}
             }
         }
@@ -266,6 +281,12 @@ mod tests{
         let d=Dom::parse("<meta http-equiv='Refresh' content='0; URL=/next?a=1&amp;b=2'>");
         assert_eq!(d.refresh(),Some((0.,"/next?a=1&b=2".into())));
         assert!(Dom::parse("<meta http-equiv='refresh' content='30;url=/next'>").refresh().is_none());
+    }
+    #[test] fn container_and_grid(){
+        let d=Dom::parse("<div style='background:#eee;border:2px solid red;padding:8px;width:80%'><p>A</p><p>B</p></div><div style='display:grid;grid-template-columns:repeat(2,1fr);gap:8px'><span>C</span><span>D</span></div>");
+        let b=layout(&d,&[]);assert_eq!(b[0].boxes[0].id,b[1].boxes[0].id);
+        assert_eq!(b[0].boxes[0].style.border_width,2.);assert_eq!(b[0].boxes[0].style.width_percent,Some(80.));
+        assert_eq!(b[2].cell_width,Some(0.5));assert!(!b[3].new_line);
     }
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");

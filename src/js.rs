@@ -73,7 +73,9 @@ impl<'a> Parser<'a>{
         self.locals=p.locals.take();result
     }
     fn call(&mut self,name:&str,args:Vec<Val>)->R<Val>{
-        self.tick()?;if self.depth>=20{return Err("call depth".into())}
+        self.tick()?;
+        let first=args.first().cloned().unwrap_or(Val::Null);
+        match name{"String"=>return Ok(Val::Text(first.text())),"Number"=>return Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>return Ok(Val::Bool(first.truth())),_=>{}}if self.depth>=20{return Err("call depth".into())}
         let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
         let locals=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Null))).collect();
         let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1};
@@ -113,7 +115,7 @@ impl<'a> Parser<'a>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
@@ -121,7 +123,7 @@ impl<'a> Parser<'a>{
             Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}Val::Object(Arc::new(a))},
             _=>return Err("expression expected".into())
         };
-        loop{if self.eat('.') {let key=self.id()?;v=self.read_prop(v,&key)?;}
+        loop{if self.eat('.') {let key=self.id()?;if key=="getAttribute"&&self.peek()==&Token::P('('){let a=self.args(depth)?;let k=a.first().ok_or("attribute expected")?.text();let Val::Node(i)=v else{return Err("element expected".into())};v=self.dom.nodes[i].attr(&k).map(|s|Val::Text(s.into())).unwrap_or(Val::Null);}else{v=self.read_prop(v,&key)?;}}
             else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=match v{Val::Array(a)=>{let n=idx.number()?;if n>=0.&&n.fract()==0.{a.get(n as usize).cloned().unwrap_or(Val::Null)}else{Val::Null}},Val::Object(a)=>a.get(&idx.text()).cloned().unwrap_or(Val::Null),_=>return Err("indexing unsupported".into())};}
             else{break}}
         Ok(v)
@@ -266,5 +268,6 @@ mod tests{
         vm.run(&mut d,"function done(){document.getElementById('x').textContent='done';}setTimeout(done,100);").unwrap();
         vm.timers[0].0=Instant::now();assert!(vm.poll_timer(&mut d));assert_eq!(super::super::layout(&d,&[])[0].text,"done");assert!(!vm.poll_timer(&mut d));
     }
+    #[test] fn math_and_cast(){let mut d=Dom::parse("<p id='x'>old</p>");let mut vm=Runtime::default();vm.run(&mut d,"let x=Math.sqrt(81);let p=document.getElementById('x');p.textContent=p.getAttribute('id')+String(x);").unwrap();assert_eq!(super::super::layout(&d,&[])[0].text,"x9");}
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

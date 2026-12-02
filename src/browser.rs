@@ -2,7 +2,7 @@ use eframe::egui;
 use crate::engine::{Dom,Block,layout};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.7.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.8.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime}
 impl Page{
@@ -21,7 +21,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.7.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.8.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -42,7 +42,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Pag
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.7.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.8.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -107,10 +107,10 @@ fn search_url(query:&str)->Url{
 enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool,light_chrome:bool
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false}}
+    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false}}
     fn commit(&mut self,p:Page,history:Option<usize>){
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
@@ -147,19 +147,19 @@ impl Tab{
             }
             if let Some(at)=self.page.vm.next_timer(){ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
         }
+        let chrome=chrome_color(self.light_chrome);
         let mobile=cfg!(target_os="android")||ctx.screen_rect().width()<600.;
         let mut submit=None;let mut run_event=None;
-        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(egui::Color32::from_rgb(25,34,48)).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
-            *ui.visuals_mut()=egui::Visuals::dark();
-            chrome_style(ui);
+        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(chrome).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
+            set_chrome(ui,self.light_chrome);
             ui.spacing_mut().interact_size.y=if mobile{32.}else{27.};
             let idle=self.pending.is_none();
             ui.horizontal(|ui|{
-                if ui.add_enabled(idle&&self.index>0,egui::Button::new("<").min_size(egui::vec2(30.,32.))).clicked(){let i=self.index-1;self.open(self.history[i].clone(),Some(i))}
-                if ui.add_enabled(idle&&self.index+1<self.history.len(),egui::Button::new(">").min_size(egui::vec2(30.,32.))).clicked(){let i=self.index+1;self.open(self.history[i].clone(),Some(i))}
-                if ui.add_enabled(idle,egui::Button::new("Обн.")).clicked(){self.open(self.page.url.clone(),Some(self.index))}
-                if ui.add_enabled(idle,egui::Button::new("Дом")).clicked(){self.open("about:home".into(),None)}
-                if ui.button("Меню").clicked(){self.menu=!self.menu;}
+                if nav_icon(ui,"back","Назад",idle&&self.index>0).clicked(){let i=self.index-1;self.open(self.history[i].clone(),Some(i))}
+                if nav_icon(ui,"forward","Вперёд",idle&&self.index+1<self.history.len()).clicked(){let i=self.index+1;self.open(self.history[i].clone(),Some(i))}
+                if nav_icon(ui,"reload","Обновить",idle).clicked(){self.open(self.page.url.clone(),Some(self.index))}
+                if nav_icon(ui,"home","Главная",idle).clicked(){self.open("about:home".into(),None)}
+                if nav_icon(ui,"menu","Меню",true).clicked(){self.menu=!self.menu;}
                 if self.pending.is_some(){ui.spinner();}
             });
             ui.horizontal(|ui|{
@@ -179,6 +179,7 @@ impl Tab{
             if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
             if self.menu{
                 ui.separator();
+                ui.checkbox(&mut self.light_chrome,"Светлая панель браузера");
                 ui.checkbox(&mut self.scripts,"Экспериментальный JS (после обновления страницы)");
                 if ui.checkbox(&mut self.cookies,"Cookies в этой вкладке").changed(){self.client=None;}
                 if ui.button("Очистить cookies").clicked(){self.client=None;}
@@ -192,11 +193,13 @@ impl Tab{
                     if ui.button(format!("{:.0}%",self.zoom*100.)).clicked(){self.zoom=1.;}
                     if ui.button("A+").clicked(){self.zoom=(self.zoom+0.1).min(1.7);}
                     if ui.button(if self.native_keyboard{"Клавиатура Rowser"}else{"Клавиатура Android"}).clicked(){self.native_keyboard=!self.native_keyboard;self.keyboard=None;}
-                    if self.page.url.starts_with("https://")&&ui.button("В закладки").clicked()&&!self.bookmarks.iter().any(|(u,_)|u==&self.page.url){self.bookmarks.push((self.page.url.clone(),self.page.title.clone()));}
+                    if self.page.url.starts_with("https://")&&ui.button("В закладки").clicked()&&!self.bookmarks.iter().any(|(u,_)|u==&self.page.url){if self.bookmarks.len()<200{self.bookmarks.push((self.page.url.clone(),self.page.title.clone()));}}
                 });
                 let mut dest=None;
                 if self.show_history{egui::ScrollArea::vertical().max_height(130.).id_salt(("history",tab_id)).show(ui,|ui|{for u in self.history.iter().rev().take(30){if ui.link(u).clicked(){dest=Some(u.clone());}}});}
-                for (u,t) in &self.bookmarks{if ui.link(if t.is_empty(){u}else{t}).clicked(){dest=Some(u.clone());}}
+                let mut remove=None;
+                egui::ScrollArea::vertical().max_height(130.).id_salt(("bookmarks",tab_id)).show(ui,|ui|{for (i,(u,t)) in self.bookmarks.iter().enumerate(){ui.horizontal(|ui|{if ui.small_button("x").clicked(){remove=Some(i);}if ui.link(if t.is_empty(){u}else{t}).clicked(){dest=Some(u.clone());}});}});
+                if let Some(i)=remove{self.bookmarks.remove(i);}
                 if let Some(u)=dest{self.menu=false;self.open(u,None);}
             }
         });
@@ -240,7 +243,7 @@ impl Tab{
         }
         let mut clicked=None;
         let mut rows:Vec<Vec<usize>>=vec![];
-        for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.is_empty(){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
+        for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.last().and_then(|r|r.first()).is_none_or(|&j|self.page.blocks[j].boxes.iter().map(|x|x.id).ne(b.boxes.iter().map(|x|x.id))){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
         let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;let last_query=self.last_query.as_deref();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
             ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1.,egui::Color32::from_gray(180));
@@ -267,28 +270,30 @@ impl Tab{
                 if ui.button("На главную").clicked(){clicked=Some("about:home".into());}
             }
             egui::ScrollArea::vertical().id_salt(page_id).show(ui,|ui|{
-                for row in rows{
+                draw_boxes(ui,&rows,&page.blocks,0,zoom,&mut |ui,row|{
                     let first=&page.blocks[row[0]];
                     let top=first.style.margin_top*zoom;let bottom=page.blocks[*row.last().unwrap()].style.margin_bottom*zoom;
                     if top>0.{ui.add_space(top);}
                     let center=first.style.align.as_deref()==Some("center");let right=matches!(first.style.align.as_deref(),Some("right"|"end"));
                     ui.horizontal_wrapped(|ui|{
-                        if center||right{
+                        if (center||right)&&first.cell_width.is_none(){
                             let estimated: f32=row.iter().map(|&i|{let b=&page.blocks[i];if b.control.is_some(){220.}else if let Some(k)=&b.image{b.style.width.or_else(||page.pictures.get(k).map(|p|p.size[0] as f32)).unwrap_or(80.)*zoom}else{(b.text.chars().count() as f32*b.style.size*zoom*0.52).min(ui.available_width())}}).sum();
                             let free=(ui.available_width()-estimated-8.).max(0.);ui.add_space(if center{free/2.}else{free});
                         }
-                        for i in row{
+                        let available=ui.available_width();
+                        for &i in row{
                             let b=&page.blocks[i];
+                            let draw=|ui:&mut egui::Ui|{
                             if let Some(id)=b.control {
                                 let node=&page.dom.nodes[id];let tag=page.dom.tag(id);
                                 let typ=node.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
                                 if tag=="textarea"||tag=="input"&&matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"){
                                     let val=values.entry(id).or_insert_with(||node.attr("value").unwrap_or("").to_string());
                                     let hint=node.attr("placeholder").or(node.attr("name")).unwrap_or("Текст");
-                                    let w=ui.available_width().min(360.).max(60.);
+                                    let w=b.style.width.map(|v|v*zoom).or_else(||b.style.width_percent.map(|v|ui.available_width()*v/100.)).unwrap_or(360.).min(ui.available_width()).max(24.);
                                     if native{
                                         let edit=egui::TextEdit::singleline(val).id_salt((page_id,id)).hint_text(hint).char_limit(4096).margin(egui::Margin::symmetric(8,5));
-                                        let r=ui.add_sized([w,36.],edit);
+                                        let r=ui.add_sized([w,b.style.height.map(|v|v*zoom).unwrap_or(36.).clamp(24.,120.)],edit);
                                         if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
                                     }else{
                                         let label=if val.is_empty(){hint.to_string()}else{val.chars().take(100).collect()};
@@ -300,7 +305,7 @@ impl Tab{
                                     let name=if b.text.trim().is_empty(){"Submit"}else{&b.text};
                                     if ui.button(name).clicked(){submit=Some(id);}
                                 }else if typ=="password"{ui.weak("Password field unavailable");}
-                                continue
+                                return
                             }
                             if let Some(raw)=&b.image{
                                 if let Some(pic)=page.pictures.get(raw){
@@ -309,18 +314,24 @@ impl Tab{
                                     let h=b.style.height.map(|h|h*zoom).unwrap_or(w*pic.size[1] as f32/pic.size[0] as f32).clamp(1.,1000.);
                                     let r=ui.add(egui::Image::new((tex.id(),egui::vec2(w,h))).sense(egui::Sense::click()));
                                     if r.clicked(){clicked=b.link.clone();}
-                                }else if !b.text.is_empty(){ui.weak(&b.text);}
-                                continue
+                                }else if !b.text.is_empty()&&b.text!="SVG"{ui.weak(&b.text);}
+                                return
                             }
                             let mut t=egui::RichText::new(&b.text).size(b.style.size*zoom);
                             if b.style.bold{t=t.strong()}if b.style.italic{t=t.italics()}
-                            if let Some(c)=b.style.color{let bg=b.style.background.unwrap_or([255,255,255]);let lum=|v:[u8;3]| 0.299*v[0] as f32+0.587*v[1] as f32+0.114*v[2] as f32;let c=if (lum(c)-lum(bg)).abs()<55.{if lum(bg)>128.{[30,30,30]}else{[245,245,245]}}else{c};t=t.color(rgb(c));}
+                            if let Some(c)=b.style.color{let bg=b.style.background.or_else(||b.boxes.iter().rev().find_map(|x|x.style.background)).unwrap_or([255,255,255]);let lum=|v:[u8;3]| 0.299*v[0] as f32+0.587*v[1] as f32+0.114*v[2] as f32;let c=if (lum(c)-lum(bg)).abs()<55.{if lum(bg)>128.{[30,30,30]}else{[245,245,245]}}else{c};t=t.color(rgb(c));}
                             if let Some(c)=b.style.background{t=t.background_color(rgb(c))}
                             if let Some(l)=&b.link{if ui.link(t).clicked(){clicked=Some(l.clone())}}else if let Some(id)=b.event{if ui.add(egui::Label::new(t).sense(egui::Sense::click())).clicked(){run_event=Some(id);}}else{ui.label(t);}
+                            };
+                            if let Some(f)=b.cell_width{
+                                let gap=b.cell_gap.max(ui.spacing().item_spacing.x);
+                                let w=((available+gap)*f-gap-2.).max(20.);
+                                ui.allocate_ui_with_layout(egui::vec2(w,0.),egui::Layout::top_down(egui::Align::Min),|ui|{ui.set_width(w);draw(ui);});
+                            }else{let mut draw=draw;draw(ui);}
                         }
                     });
                     if bottom>0.{ui.add_space(bottom);}
-                }
+                });
             });
         });
         if let Some(id)=edit_field{self.keyboard=Some(EditTarget::Field(id));}
@@ -367,9 +378,17 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
 }
-pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool}
+pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool,prefs:Preferences,path:Option<std::path::PathBuf>,save_error:bool}
 impl Browser{
-    pub fn new()->Self{Self{tabs:vec![Tab::new()],active:0,next_id:1,ids:vec![0],fonts:false}}
+    pub fn new()->Self{
+        let data=std::env::var_os("APPDATA").or_else(||std::env::var_os("XDG_CONFIG_HOME")).map(std::path::PathBuf::from).or_else(||std::env::var_os("HOME").map(|p|std::path::PathBuf::from(p).join(".config"))).map(|p|p.join("rowser"));
+        Self::with_data(data)
+    }
+    pub fn with_data(data:Option<std::path::PathBuf>)->Self{
+        let path=data.map(|p|p.join("rowser-settings.json"));
+        let prefs=path.as_ref().and_then(|p|std::fs::metadata(p).ok().filter(|m|m.len()<=1_000_000).and_then(|_|std::fs::read(p).ok())).and_then(|v|serde_json::from_slice::<Preferences>(&v).ok()).unwrap_or_default();
+        Self{tabs:vec![Tab::new()],active:0,next_id:1,ids:vec![0],fonts:false,prefs,path,save_error:false}
+    }
 }
 impl eframe::App for Browser{
     fn update(&mut self,ctx:&egui::Context,_:&mut eframe::Frame){
@@ -388,17 +407,17 @@ impl eframe::App for Browser{
             }
             ctx.set_visuals(egui::Visuals::light());
         }
-        let chrome=egui::Color32::from_rgb(25,34,48);
+        let chrome=chrome_color(self.prefs.light_chrome);
         if cfg!(target_os="android"){
             egui::TopBottomPanel::top("status_inset").exact_height(32.).frame(egui::Frame::new().fill(chrome)).show(ctx,|_|{});
             egui::TopBottomPanel::bottom("navigation_inset").exact_height(34.).frame(egui::Frame::new().fill(egui::Color32::from_gray(245))).show(ctx,|_|{});
         }
         let mut add=false;let mut close=false;
         egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(chrome).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
-            *ui.visuals_mut()=egui::Visuals::dark();
-            chrome_style(ui);
+            set_chrome(ui,self.prefs.light_chrome);
             ui.horizontal(|ui|{
-                ui.label(egui::RichText::new("Rowser").strong().color(egui::Color32::from_rgb(141,185,255)));
+                ui.label(egui::RichText::new("Rowser").strong().color(if self.prefs.light_chrome{egui::Color32::from_rgb(36,102,205)}else{egui::Color32::from_rgb(141,185,255)}));
+                if self.save_error{ui.small("!");}
                 ui.menu_button(format!("Вкладки {}",self.tabs.len()),|ui|{
                     for (i,t) in self.tabs.iter().enumerate(){
                         let name:String=if t.page.url=="about:home"{"Новая вкладка".into()}else{t.page.title.chars().take(40).collect()};
@@ -412,7 +431,12 @@ impl eframe::App for Browser{
         if close{self.tabs.remove(self.active);self.ids.remove(self.active);self.active=self.active.min(self.tabs.len()-1);}
         if add{self.tabs.push(Tab::new());self.ids.push(self.next_id);self.next_id=self.next_id.wrapping_add(1);self.active=self.tabs.len()-1;}
         // Tab-specific scroll IDs prevent reuse across pages.
-        let id=self.ids[self.active];self.tabs[self.active].draw(ctx,id);
+        let id=self.ids[self.active];let tab=&mut self.tabs[self.active];
+        let before=self.prefs.clone();
+        tab.bookmarks=std::mem::take(&mut self.prefs.bookmarks);tab.light_chrome=self.prefs.light_chrome;
+        tab.draw(ctx,id);
+        self.prefs.bookmarks=std::mem::take(&mut tab.bookmarks);self.prefs.light_chrome=tab.light_chrome;
+        if before!=self.prefs{self.save_error=self.path.as_ref().is_none_or(|p|save_preferences(p,&self.prefs).is_err());}
     }
 }
 
@@ -429,7 +453,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 3</title><body><h1>JavaScript Lab 3</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 4</title><body><h1>JavaScript Lab 4</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -443,9 +467,63 @@ fn js_demo()->Page{
     document.getElementById('for').textContent='Цикл for = '+total;
     function timerDone(){document.getElementById('timer').textContent='Таймер: готово';document.getElementById('timer').style.color='green';}
     setTimeout(timerDone,1200);
-    console.log('JS Lab 3 ready');
+    console.log('JS Lab 4 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
     Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures,dom,styles:vec![],vm}
+}
+
+fn draw_boxes<F:FnMut(&mut egui::Ui,&[usize])>(ui:&mut egui::Ui,rows:&[Vec<usize>],blocks:&[Block],depth:usize,zoom:f32,draw:&mut F){
+    let mut at=0;
+    while at<rows.len(){
+        let first=&blocks[rows[at][0]];
+        let Some(spec)=first.boxes.get(depth)else{draw(ui,&rows[at]);at+=1;continue};
+        let mut end=at+1;
+        while end<rows.len()&&blocks[rows[end][0]].boxes.get(depth).is_some_and(|s|s.id==spec.id){end+=1;}
+        let s=&spec.style;
+        ui.add_space(s.margin_top*zoom);
+        let full=ui.available_width().max(1.);
+        let outer=(full-(s.margin_left+s.margin_right)*zoom).max(1.);
+        let width=s.width.map(|v|v*zoom).or_else(||s.width_percent.map(|v|outer*v/100.)).unwrap_or(outer).min(s.max_width.map(|v|v*zoom).unwrap_or(outer)).clamp(1.,outer);
+        let pad=(s.padding*zoom).round().clamp(0.,40.) as i8;
+        let border=(s.border_width*zoom).clamp(0.,8.);
+        let offset=if s.align.as_deref()==Some("center"){(outer-width)/2.}else{0.};
+        ui.horizontal(|ui|{
+            ui.add_space(s.margin_left*zoom+offset);
+            let fill=s.background.map(rgb).unwrap_or(egui::Color32::TRANSPARENT);
+            egui::Frame::new().fill(fill).stroke(egui::Stroke::new(border,s.border_color.map(rgb).unwrap_or(egui::Color32::GRAY))).corner_radius((s.radius*zoom).round().clamp(0.,40.) as u8).inner_margin(egui::Margin::same(pad)).show(ui,|ui|{
+                let inner=(width-2.*(pad as f32+border)).max(1.);
+                ui.set_width(inner);
+                if let Some(h)=s.height{ui.set_min_height((h*zoom-2.*(pad as f32+border)).clamp(0.,1200.));}
+                draw_boxes(ui,&rows[at..end],blocks,depth+1,zoom,draw);
+            });
+        });
+        ui.add_space(s.margin_bottom*zoom);at=end;
+    }
+}
+
+#[derive(Default,Clone,PartialEq,serde::Serialize,serde::Deserialize)]
+#[serde(default)]
+struct Preferences{light_chrome:bool,bookmarks:Vec<(String,String)>}
+fn save_preferences(path:&std::path::Path,prefs:&Preferences)->Result<(),Box<dyn std::error::Error>>{
+    if let Some(parent)=path.parent(){std::fs::create_dir_all(parent)?;}
+    let tmp=path.with_extension("tmp");std::fs::write(&tmp,serde_json::to_vec(prefs)?)?;std::fs::rename(tmp,path)?;Ok(())
+}
+fn chrome_color(light:bool)->egui::Color32{if light{egui::Color32::from_rgb(235,240,247)}else{egui::Color32::from_rgb(25,34,48)}}
+fn set_chrome(ui:&mut egui::Ui,light:bool){
+    if light{*ui.visuals_mut()=egui::Visuals::light();ui.visuals_mut().widgets.inactive.corner_radius=egui::CornerRadius::same(10);}
+    else{*ui.visuals_mut()=egui::Visuals::dark();chrome_style(ui);}
+}
+fn nav_icon(ui:&mut egui::Ui,kind:&str,hint:&str,enabled:bool)->egui::Response{
+    let (r,response)=ui.allocate_exact_size(egui::vec2(38.,32.),if enabled{egui::Sense::click()}else{egui::Sense::hover()});
+    let v=ui.visuals();let c=if !enabled{v.weak_text_color()}else{v.text_color()};
+    if response.hovered()&&enabled{ui.painter().rect_filled(r,8,v.widgets.hovered.bg_fill);}
+    let p=r.center();let line=|a:(f32,f32),b:(f32,f32)|{ui.painter().line_segment([p+egui::vec2(a.0,a.1),p+egui::vec2(b.0,b.1)],egui::Stroke::new(1.8,c));};
+    match kind{
+        "back"|"forward"=>{let k=if kind=="back"{1.}else{-1.};line((-8.*k,0.),(8.*k,0.));line((-8.*k,0.),(-1.*k,-7.));line((-8.*k,0.),(-1.*k,7.));},
+        "home"=>{line((-9.,-1.),(0.,-9.));line((0.,-9.),(9.,-1.));line((-6.,-2.),(-6.,8.));line((-6.,8.),(6.,8.));line((6.,8.),(6.,-2.));},
+        "reload"=>{let pts=(0..=20).map(|i|{let a=0.7+i as f32*5.2/20.;p+egui::vec2(a.cos()*8.,a.sin()*8.)}).collect::<Vec<_>>();ui.painter().add(egui::Shape::line(pts,egui::Stroke::new(1.8,c)));line((8.,-3.),(8.,-9.));line((8.,-3.),(2.,-3.));},
+        _=>{for y in [-6.,0.,6.]{ui.painter().circle_filled(p+egui::vec2(0.,y),1.7,c);}}
+    }response.on_hover_text(hint)
 }
