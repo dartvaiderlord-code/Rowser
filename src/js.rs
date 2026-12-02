@@ -1,12 +1,13 @@
 //! Rowser's bounded, experimental JavaScript subset. No OS, network or storage APIs.
 // Unsupported syntax rejects the entire script before committing DOM changes.
-use super::{Dom,Kind};
+use super::Dom;
+use std::sync::Arc;
 use std::collections::HashMap;
 #[derive(Clone,Debug,PartialEq)]
-enum Token{Id(String),Str(String),Num(f64),P(char),End}
+enum Token{Id(String),Str(String),Num(f64),P(char),Op(String),End}
 type R<T>=Result<T,String>;
 fn lex(s:&str)->R<Vec<Token>>{
-    if s.len()>8192{return Err("script too large".into())}
+    if s.len()>32768{return Err("script too large".into())}
     let mut it=s.chars().peekable();let mut out=Vec::new();
     while let Some(c)=it.next(){
         if c.is_whitespace(){continue}
@@ -18,21 +19,62 @@ fn lex(s:&str)->R<Vec<Token>>{
             if !closed{return Err("unterminated string".into())}Token::Str(v)
         }else if c.is_ascii_digit(){let mut n=c.to_string();while it.peek().is_some_and(|x|x.is_ascii_digit()||*x=='.'){n.push(it.next().unwrap());}Token::Num(n.parse().map_err(|_|"invalid number")?)
         }else if c.is_alphabetic()||c=='_'||c=='$'{let mut id=c.to_string();while it.peek().is_some_and(|x|x.is_alphanumeric()||*x=='_'||*x=='$'){id.push(it.next().unwrap());}Token::Id(id)
-        }else if ";=.+-*/(),".contains(c){Token::P(c)}else{return Err("unsupported token".into())};
-        out.push(t);if out.len()>1024{return Err("token limit".into())}
+        }else if matches!(c,'='|'!'|'<'|'>'){
+            if it.peek()==Some(&'='){it.next();let mut op=format!("{c}=");if matches!(c,'='|'!')&&it.peek()==Some(&'='){it.next();op.push('=');}Token::Op(op)}
+            else if c=='='||c=='!'{Token::P(c)}else{Token::Op(c.to_string())}
+        }else if ";.+-*/(),{}[]:%".contains(c){Token::P(c)}else{return Err("unsupported token".into())};
+        out.push(t);if out.len()>4096{return Err("token limit".into())}
     }
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Null}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(Arc<Vec<Val>>),Object(Arc<HashMap<String,Val>>),Null}
 impl Val{
-    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Null=>"null".into()}}
+    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Null=>"null".into()}}
+    fn truth(&self)->bool{match self{Self::Null=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Text(v)=>v.trim().parse().map_err(|_|"not a number".into()),_=>Err("not a number".into())}}
 }
+#[derive(Clone)]
+struct Function{params:Vec<String>,body:Vec<Token>}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,pub executed:usize,pub skipped:usize,pub log:Vec<String>}
-struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>}
+struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize}
 impl<'a> Parser<'a>{
+    fn tick(&mut self)->R<()>{if self.vm.fuel==0{return Err("execution limit exceeded".into())}self.vm.fuel-=1;Ok(())}
+    fn lookup(&self,name:&str)->R<Val>{self.locals.as_ref().and_then(|l|l.get(name)).or_else(||self.vm.vars.get(name)).cloned().ok_or_else(||format!("unknown variable: {name}"))}
+    fn assign(&mut self,name:String,v:Val,declare:bool)->R<()>{
+        if let Some(l)=self.locals.as_mut(){if declare||l.contains_key(&name){if l.len()>=128&&!l.contains_key(&name){return Err("local variable limit".into())}l.insert(name,v);return Ok(())}}
+        if !declare&&!self.vm.vars.contains_key(&name){return Err("unknown variable".into())}
+        if self.vm.vars.len()>=128&&!self.vm.vars.contains_key(&name){return Err("global variable limit".into())}self.vm.vars.insert(name,v);Ok(())
+    }
+    fn capture(&mut self,open:char,close:char)->R<Vec<Token>>{
+        self.expect(open)?;let mut level=1usize;let start=self.pos;
+        while self.peek()!=&Token::End{
+            let t=self.next();if t==Token::P(open){level+=1;if level>32{return Err("block nesting limit".into())}}else if t==Token::P(close){level-=1;if level==0{let mut ts=self.ts[start..self.pos-1].to_vec();ts.push(Token::End);return Ok(ts);}}
+        }Err("unterminated block".into())
+    }
+    fn block(&mut self,ts:Vec<Token>)->R<()>{
+        if self.depth>=20{return Err("execution depth".into())}
+        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1};
+        let result=p.program();self.locals=p.locals.take();self.returned=p.returned.take();result
+    }
+    fn condition(&mut self,ts:Vec<Token>)->R<bool>{
+        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1};
+        let result=p.expr(0,0).and_then(|v|if p.peek()==&Token::End{Ok(v.truth())}else{Err("invalid condition".into())});
+        self.locals=p.locals.take();result
+    }
+    fn call(&mut self,name:&str,args:Vec<Val>)->R<Val>{
+        self.tick()?;if self.depth>=20{return Err("call depth".into())}
+        let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
+        let locals=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Null))).collect();
+        let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1};
+        p.program()?;Ok(p.returned.unwrap_or(Val::Null))
+    }
+    fn args(&mut self,depth:usize)->R<Vec<Val>>{
+        self.expect('(')?;let mut out=vec![];if self.eat(')'){return Ok(out)}
+        loop{if out.len()>=32{return Err("argument limit".into())}out.push(self.expr(depth+1,0)?);if self.eat(')'){return Ok(out)}self.expect(',')?;}
+    }
+    fn program(&mut self)->R<()>{while self.peek()!=&Token::End&&self.returned.is_none(){self.tick()?;self.statement()?;}Ok(())}
     fn peek(&self)->&Token{self.ts.get(self.pos).unwrap_or(&Token::End)}
     fn next(&mut self)->Token{let t=self.peek().clone();self.pos+=1;t}
     fn eat(&mut self,c:char)->bool{if self.peek()==&Token::P(c){self.pos+=1;true}else{false}}
@@ -47,6 +89,7 @@ impl<'a> Parser<'a>{
         match name.as_str(){
             "title"=>Ok(Val::Text(self.dom.title())),
             "body"=>Ok(self.find("body").map(Val::Node).unwrap_or(Val::Null)),
+            "createElement"=>{let a=self.args(depth)?;let tag=a.first().ok_or("tag expected")?.text();Ok(Val::Node(self.dom.create_element(&tag)?))},
             "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok(self.find(&s).map(Val::Node).unwrap_or(Val::Null))},
             _=>Err("unsupported document API".into())
         }
@@ -54,29 +97,36 @@ impl<'a> Parser<'a>{
     fn read_prop(&self,v:Val,key:&str)->R<Val>{
         match (v,key){(Val::Node(i),"textContent"|"innerText")=>Ok(Val::Text(self.dom.text_content(i))),
             (Val::Node(i),"value")=>Ok(Val::Text(self.dom.nodes[i].attr("value").unwrap_or("").into())),
-            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),_=>Err("unsupported property".into())}
+            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(Val::Array(a),"length")=>Ok(Val::Num(a.len() as f64)),(Val::Object(a),k)=>Ok(a.get(k).cloned().unwrap_or(Val::Null)),_=>Err("unsupported property".into())}
     }
     fn primary(&mut self,depth:usize)->R<Val>{
-        if depth>32{return Err("expression depth".into())}
+        if depth>32{return Err("expression depth".into())}self.tick()?;
         let mut v=match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"document"=>self.document(depth)?,_=>self.vm.vars.get(&s).cloned().ok_or("unknown variable")?},
+            Token::Id(s)=>match s.as_str(){"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
+            Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
+            Token::P('[')=>{let mut a=vec![];if !self.eat(']'){loop{if a.len()>=128{return Err("array limit".into())}a.push(self.expr(depth+1,0)?);if self.eat(']'){break}self.expect(',')?;}}Val::Array(Arc::new(a))},
+            Token::P('{')=>{let mut a=HashMap::new();if !self.eat('}'){loop{if a.len()>=128{return Err("object limit".into())}let k=match self.next(){Token::Id(k)|Token::Str(k)=>k,_=>return Err("property expected".into())};self.expect(':')?;a.insert(k,self.expr(depth+1,0)?);if self.eat('}'){break}self.expect(',')?;}}Val::Object(Arc::new(a))},
             _=>return Err("expression expected".into())
         };
-        while self.eat('.') {let key=self.id()?;v=self.read_prop(v,&key)?;}
+        loop{if self.eat('.') {let key=self.id()?;v=self.read_prop(v,&key)?;}
+            else if self.eat('['){let idx=self.expr(depth+1,0)?;self.expect(']')?;v=match v{Val::Array(a)=>{let n=idx.number()?;if n>=0.&&n.fract()==0.{a.get(n as usize).cloned().unwrap_or(Val::Null)}else{Val::Null}},Val::Object(a)=>a.get(&idx.text()).cloned().unwrap_or(Val::Null),_=>return Err("indexing unsupported".into())};}
+            else{break}}
         Ok(v)
     }
     fn expr(&mut self,depth:usize,min:u8)->R<Val>{
         if depth>32{return Err("expression depth".into())}
         let mut lhs=self.primary(depth+1)?;
         loop{
-            let (op,prec)=match self.peek(){Token::P(c @ ('+'|'-'))=>(*c,1),Token::P(c @ ('*'|'/'))=>(*c,2),_=>break};
+            let (op,prec)=match self.peek(){Token::Op(s)=>(s.clone(),1),Token::P(c @ ('+'|'-'))=>(c.to_string(),2),Token::P(c @ ('*'|'/'|'%'))=>(c.to_string(),3),_=>break};
             if prec<min{break}self.next();let rhs=self.expr(depth+1,prec+1)?;
-            lhs=if op=='+'&&(matches!(&lhs,Val::Text(_))||matches!(&rhs,Val::Text(_))){
+            lhs=if matches!(op.as_str(),"=="|"==="|"!="|"!=="){let eq=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)=>true,(Val::Node(a),Val::Node(b))=>a==b,(Val::Array(a),Val::Array(b))=>Arc::ptr_eq(a,b),(Val::Object(a),Val::Object(b))=>Arc::ptr_eq(a,b),_=>false};Val::Bool(if op.starts_with('!'){!eq}else{eq})}
+            else if matches!(op.as_str(),"<"|">"|"<="|">="){let a=lhs.number()?;let b=rhs.number()?;Val::Bool(match op.as_str(){"<"=>a<b,">"=>a>b,"<="=>a<=b,_=>a>=b})}
+            else if op=="+"&&(matches!(&lhs,Val::Text(_))||matches!(&rhs,Val::Text(_))){
                 let a=lhs.text();let b=rhs.text();if a.len()+b.len()>16384{return Err("string limit".into())}Val::Text(a+&b)
-            }else{let a=lhs.number()?;let b=rhs.number()?;Val::Num(match op{'+' =>a+b,'-'=>a-b,'*'=>a*b,_=>a/b})};
+            }else{let a=lhs.number()?;let b=rhs.number()?;Val::Num(match op.as_str(){"+"=>a+b,"-"=>a-b,"*"=>a*b,"%"=>a%b,_=>a/b})};
         }Ok(lhs)
     }
     fn set_node(&mut self,i:usize,key:String,v:Val)->R<()>{
@@ -84,6 +134,8 @@ impl<'a> Parser<'a>{
         match key.as_str(){
             "textContent"|"innerText"=>self.dom.set_text(i,&text)?,
             "value"=>self.dom.set_attr(i,"value",&text),
+            "className"=>self.dom.set_attr(i,"class",&text),
+            "id"=>self.dom.set_attr(i,"id",&text),
             "style"=>return Err("use style.property".into()),
             _=>return Err("unsupported assignment".into())
         }Ok(())
@@ -91,9 +143,22 @@ impl<'a> Parser<'a>{
     fn statement(&mut self)->R<()>{
         if self.eat(';'){return Ok(())}
         let head=self.id()?;
-        if matches!(head.as_str(),"let"|"const"|"var"){
+        if head=="function"{
+            let name=self.id()?;self.expect('(')?;let mut params=vec![];
+            if !self.eat(')'){loop{if params.len()>=16{return Err("parameter limit".into())}params.push(self.id()?);if self.eat(')'){break}self.expect(',')?;}}
+            let body=self.capture('{','}')?;if self.vm.functions.len()>=64&&!self.vm.functions.contains_key(&name){return Err("function limit".into())}
+            self.vm.functions.insert(name,Function{params,body});return Ok(())
+        }else if head=="if"||head=="while"{
+            let test=self.capture('(',')')?;let body=self.capture('{','}')?;
+            let alternative=if head=="if"&&self.peek()==&Token::Id("else".into()){self.next();Some(self.capture('{','}')?)}else{None};
+            if head=="if"{if self.condition(test)?{self.block(body)?;}else if let Some(b)=alternative{self.block(b)?;}}
+            else{while self.condition(test.clone())?{self.tick()?;self.block(body.clone())?;if self.returned.is_some(){break}}}
+            return Ok(())
+        }else if head=="return"{
+            if self.locals.is_none(){return Err("return outside function".into())}let val=if self.peek()==&Token::P(';')||self.peek()==&Token::End{Val::Null}else{self.expr(0,0)?};self.eat(';');self.returned=Some(val);return Ok(())
+        }else if matches!(head.as_str(),"let"|"const"|"var"){
             let name=self.id()?;self.expect('=')?;let v=self.expr(0,0)?;
-            if self.vm.vars.len()>=128&&!self.vm.vars.contains_key(&name){return Err("variable limit".into())}self.vm.vars.insert(name,v);
+            self.assign(name,v,true)?;
         }else if head=="console"{
             if self.property()? != "log"{return Err("unsupported console API".into())}
             self.expect('(')?;let text=self.expr(0,0)?.text();self.expect(')')?;
@@ -101,18 +166,31 @@ impl<'a> Parser<'a>{
         }else if head=="document"&&self.ts.get(self.pos+1)==Some(&Token::Id("title".into())){
             self.property()?;self.expect('=')?;let v=self.expr(0,0)?.text();
             self.dom.set_title(&v)?;
+        }else if self.peek()==&Token::P('('){
+            let args=self.args(0)?;self.call(&head,args)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
-            let v=if head=="document"{self.document(0)?}else{self.vm.vars.get(&head).cloned().ok_or("unknown variable")?};
+            let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
             let Val::Node(i)=v else{return Err("element not found".into())};
             let key=self.property()?;
-            if key=="style"{
+            if key=="appendChild"{
+                let args=self.args(0)?;let Some(Val::Node(child))=args.first()else{return Err("element expected".into())};self.dom.append_child(i,*child)?;
+            }else if key=="addEventListener"{
+                self.expect('(')?;let event=self.expr(0,0)?.text();self.expect(',')?;let name=self.id()?;self.expect(')')?;
+                if event!="click"||!self.vm.functions.contains_key(&name){return Err("only named click listeners supported".into())}
+                self.dom.set_attr(i,"onclick",&format!("{name}();"));
+            }else if key=="classList"{
+                let method=self.property()?;let args=self.args(0)?;let class=args.first().ok_or("class expected")?.text();if class.is_empty()||class.len()>128||class.contains(char::is_whitespace){return Err("invalid class".into())}
+                let mut classes:Vec<String>=self.dom.nodes[i].attr("class").unwrap_or("").split_whitespace().map(str::to_owned).collect();
+                match method.as_str(){"add"=>if !classes.contains(&class){classes.push(class)},"remove"=>classes.retain(|c|c!=&class),"toggle"=>if classes.contains(&class){classes.retain(|c|c!=&class)}else{classes.push(class)},_=>return Err("unsupported classList method".into())}
+                let joined=classes.join(" ");if joined.len()>4096{return Err("class limit".into())}self.dom.set_attr(i,"class",&joined);
+            }else if key=="style"{
                 let name=self.property()?;self.expect('=')?;let value=self.expr(0,0)?.text();
                 let prop=match name.as_str(){"color"=>"color","backgroundColor"=>"background-color","fontSize"=>"font-size","display"=>"display","textAlign"=>"text-align","fontWeight"=>"font-weight",_=>return Err("unsupported style property".into())};
                 if value.len()>128||value.contains(';')||value.contains('{')||value.contains('}'){return Err("invalid style value".into())}
                 let old=self.dom.nodes[i].attr("style").unwrap_or("");let s=format!("{old};{prop}:{value};");if s.len()>4096{return Err("style limit".into())}self.dom.set_attr(i,"style",&s);
             }else{self.expect('=')?;let v=self.expr(0,0)?;self.set_node(i,key,v)?;}
         }else{
-            if !self.vm.vars.contains_key(&head){return Err("unknown statement".into())}self.expect('=')?;let v=self.expr(0,0)?;self.vm.vars.insert(head,v);
+            self.expect('=')?;let v=self.expr(0,0)?;self.assign(head,v,false)?;
         }
         if self.peek()!=&Token::End{self.expect(';')?;}Ok(())
     }
@@ -120,14 +198,15 @@ impl<'a> Parser<'a>{
 impl Runtime{
     pub fn run(&mut self,dom:&mut Dom,source:&str)->R<()>{
         let ts=lex(source)?;
-        let mut staged=dom.clone();let mut state=self.clone();
-        let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state};let mut count=0;
-        while p.peek()!=&Token::End{count+=1;if count>128{return Err("statement limit".into())}p.statement()?;}
+        let mut staged=dom.clone();let mut state=self.clone();state.fuel=4096;
+        let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0};p.program()?;
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
     pub fn inline_scripts(&mut self,dom:&mut Dom){
         let scripts:Vec<String>=dom.nodes.iter().enumerate().filter(|(i,n)|dom.tag(*i)=="script"&&n.attr("src").is_none()&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(8).map(|(i,_)|dom.text_content(i)).collect();
-        for code in scripts{if self.run(dom,&code).is_err(){self.skipped+=1;}}
+        for code in scripts{self.execute(dom,&code);}
+    }
+    pub fn execute(&mut self,dom:&mut Dom,code:&str){if let Err(e)=self.run(dom,code){self.skipped+=1;self.last_error=Some(e);}else{self.last_error=None;}
     }
 }
 #[cfg(test)]
@@ -135,5 +214,19 @@ mod tests{
     use super::*;
     #[test] fn math_dom_and_style(){let mut d=Dom::parse("<title>Old</title><p id='out'>old</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n = 2 + 3 * 4; const el = document.getElementById('out'); el.textContent = 'Answer: ' + n; el.style.color = 'red'; document.title = 'New';").unwrap();assert_eq!(d.title(),"New");let blocks=super::super::layout(&d,&[]);assert_eq!(blocks[0].text,"Answer: 14");assert_eq!(blocks[0].style.color,Some([255,0,0]));}
     #[test] fn rejects_without_mutation(){let mut d=Dom::parse("<p id='x'>old</p>");let mut vm=Runtime::default();assert!(vm.run(&mut d,"document.getElementById('x').textContent = 'new'; fetch('https://example.com');").is_err());assert_eq!(super::super::layout(&d,&[])[0].text,"old");}
+    #[test] fn functions_loops_objects(){
+        let mut d=Dom::parse("<body><p id='x'>old</p></body>");let mut vm=Runtime::default();
+        vm.run(&mut d,"function twice(x){return x*2;} let a=[2,4,6];let o={name:'ok'};let i=0;let sum=0;while(i<a.length){sum=sum+twice(a[i]);i=i+1;}if(sum===24){document.getElementById('x').textContent=o.name+': '+sum;}else{document.getElementById('x').textContent='fail';}").unwrap();
+        assert_eq!(super::super::layout(&d,&[])[0].text,"ok: 24");
+    }
+    #[test] fn dom_create_and_event(){
+        let mut d=Dom::parse("<body><button id='b'>Go</button></body>");let mut vm=Runtime::default();
+        vm.run(&mut d,"function click(){let p=document.createElement('p');p.textContent='new';document.body.appendChild(p);}let b=document.getElementById('b');b.addEventListener('click',click);").unwrap();
+        assert_eq!(d.nodes.iter().find(|n|n.attr("id")==Some("b")).unwrap().attr("onclick"),Some("click();"));
+        vm.run(&mut d,"click();").unwrap();assert_eq!(super::super::layout(&d,&[]).last().unwrap().text,"new");
+    }
+    #[test] fn fuel_rolls_back(){
+        let mut d=Dom::parse("<p id='x'>old</p>");let mut vm=Runtime::default();assert!(vm.run(&mut d,"let i=0;while(true){i=i+1;}").is_err());assert!(vm.vars.is_empty());
+    }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

@@ -104,9 +104,25 @@ impl Dom {
     pub fn set_attr(&mut self,i:usize,k:&str,v:&str){
         if let Some((_,value))=self.nodes[i].attrs.iter_mut().find(|(key,_)|key==k){*value=v.into()}else{self.nodes[i].attrs.push((k.into(),v.into()));}
     }
+    pub fn create_element(&mut self,tag:&str)->Result<usize,String>{
+        let tag=tag.to_ascii_lowercase();
+        if self.nodes.len()>=50_000||!matches!(tag.as_str(),"div"|"span"|"p"|"h1"|"h2"|"h3"|"ul"|"ol"|"li"|"button"|"strong"|"em"|"section"|"article"){return Err("unsupported tag or DOM limit".into())}
+        let i=self.nodes.len();self.nodes.push(element(&tag,None));Ok(i)
+    }
+    pub fn append_child(&mut self,parent:usize,child:usize)->Result<(),String>{
+        if parent>=self.nodes.len()||child>=self.nodes.len()||child==0{return Err("invalid node".into())}
+        let mut p=Some(parent);let mut depth=0;
+        while let Some(i)=p{if i==child||depth>=64{return Err("DOM cycle or depth limit".into())}p=self.nodes[i].parent;depth+=1;}
+        // Keep dynamic insertion shallow; detached nodes created by this subset have only text children.
+        if self.nodes[child].parent.is_some(){return Err("moving attached elements unsupported".into())}
+        if self.nodes[child].children.iter().any(|&i|!matches!(&self.nodes[i].kind,Kind::Text(_))){return Err("nested subtree insertion unsupported".into())}
+        self.nodes[child].parent=Some(parent);self.nodes[parent].children.push(child);Ok(())
+    }
     pub fn set_text(&mut self,i:usize,s:&str)->Result<(),String>{
-        if self.nodes.len()>=50_000||s.len()>16384{return Err("DOM limit".into())}
-        self.nodes[i].children.clear();
+        if s.len()>16384{return Err("DOM limit".into())}
+        if self.nodes[i].children.len()==1{let c=self.nodes[i].children[0];if let Kind::Text(t)=&mut self.nodes[c].kind{*t=s.into();return Ok(())}}
+        if self.nodes.len()>=50_000{return Err("DOM limit".into())}
+        for c in std::mem::take(&mut self.nodes[i].children){self.nodes[c].parent=None;}
         self.add(i,Node{kind:Kind::Text(s.into()),children:vec![],attrs:vec![],parent:None});Ok(())
     }
     pub fn set_title(&mut self,s:&str)->Result<(),String>{
