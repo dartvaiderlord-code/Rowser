@@ -147,14 +147,36 @@ impl Dom {
         if self.nodes.len()>=50_000||!matches!(tag.as_str(),"div"|"span"|"p"|"h1"|"h2"|"h3"|"ul"|"ol"|"li"|"button"|"strong"|"em"|"section"|"article"){return Err("unsupported tag or DOM limit".into())}
         let i=self.nodes.len();self.nodes.push(element(&tag,None));Ok(i)
     }
+    // Walk the connected tree in document order, including newly moved nodes.
+    pub fn document_order(&self)->Vec<usize>{
+        let mut out=vec![];let mut stack=vec![0];
+        while let Some(i)=stack.pop(){if out.len()>=50_000{break}out.push(i);stack.extend(self.nodes[i].children.iter().rev().copied());}
+        out
+    }
+    pub fn remove_node(&mut self,i:usize)->Result<(),String>{
+        if i==0||i>=self.nodes.len(){return Err("invalid node".into())}
+        if let Some(parent)=self.nodes[i].parent{
+            self.nodes[parent].children.retain(|&child|child!=i);
+            self.nodes[i].parent=None;
+        }Ok(())
+    }
     pub fn append_child(&mut self,parent:usize,child:usize)->Result<(),String>{
-        if parent>=self.nodes.len()||child>=self.nodes.len()||child==0{return Err("invalid node".into())}
+        if parent>=self.nodes.len()||child>=self.nodes.len()||child==0||parent==0{return Err("invalid node".into())}
+        if self.tag(parent).is_empty()||matches!(self.tag(parent),"area"|"base"|"br"|"col"|"embed"|"hr"|"img"|"input"|"link"|"meta"|"param"|"source"|"track"|"wbr"|"script"|"style"|"title"|"textarea"|"xmp"){return Err("unsupported parent".into())}
         let mut p=Some(parent);let mut depth=0;
         while let Some(i)=p{if i==child||depth>=64{return Err("DOM cycle or depth limit".into())}p=self.nodes[i].parent;depth+=1;}
-        // Keep dynamic insertion shallow; detached nodes created by this subset have only text children.
-        if self.nodes[child].parent.is_some(){return Err("moving attached elements unsupported".into())}
-        if self.nodes[child].children.iter().any(|&i|!matches!(&self.nodes[i].kind,Kind::Text(_))){return Err("nested subtree insertion unsupported".into())}
+        let mut stack=vec![(child,depth+1)];let mut count=0;
+        while let Some((i,level))=stack.pop(){
+            count+=1;if count>4096||level>64{return Err("DOM subtree limit".into())}
+            stack.extend(self.nodes[i].children.iter().map(|&c|(c,level+1)));
+        }
+        // Validate the entire move before detaching anything.
+        self.remove_node(child)?;
         self.nodes[child].parent=Some(parent);self.nodes[parent].children.push(child);Ok(())
+    }
+    pub fn remove_child(&mut self,parent:usize,child:usize)->Result<(),String>{
+        if self.nodes.get(child).and_then(|n|n.parent)!=Some(parent){return Err("not a child of this element".into())}
+        self.remove_node(child)
     }
     pub fn set_text(&mut self,i:usize,s:&str)->Result<(),String>{
         if s.len()>16384{return Err("DOM limit".into())}
@@ -344,6 +366,7 @@ mod lab_regression{
         assert_eq!(vm.skipped,0,"{:?}",vm.last_error);
         let id=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("json")).unwrap();
         assert_eq!(d.text_content(id),"JSON: [4,6] / true");
+        for (name,expected) in [("async","Microtask: ABC"),("loop-control","Циклы: 5"),("move-result","DOM: true / false")]{let i=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some(name)).unwrap();assert_eq!(d.text_content(i),expected);}
         let counter=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("counter")).unwrap();
         vm.run(&mut d,"inc();").unwrap();assert_eq!(d.text_content(counter),"1");
     }

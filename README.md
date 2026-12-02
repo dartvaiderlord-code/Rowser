@@ -1,4 +1,4 @@
-# Rowser 0.11.0
+# Rowser 0.12.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.11-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.12-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -24,3 +24,8 @@ APK: Actions → Build Android APK → Artifacts → rowser-0.11-android-arm64.
 
 ## 0.11 preview
 Native bounded JSON parser/serializer (no new dependency), Array.isArray, slice/includes/indexOf (single argument for lookup), Object.keys/values/entries (sorted object keys; not ECMAScript insertion ordering), deferred DOMContentLoaded after initial scripts. JSON supports Unicode scalar values and paired surrogate escapes; lone surrogate escapes rejected. JSON revivers/replacers and mutable object aliasing not implemented. The actual embedded lab is tested in CI. Still no Promise/Fetch and no guaranteed Google compatibility. Preview branch is separate from stable main.
+
+## 0.12 preview
+- Bounded nested DOM subtree insertion and moves, remove/removeChild, children/childElementCount/firstElementChild/lastElementChild/isConnected, matches/contains. Queries traverse current document order. Cycles and excessive subtree depth/size rejected before detaching nodes.
+- JS break/continue in braced while/for loops; no labels. queueMicrotask with named or anonymous callbacks, FIFO at script checkpoint, shared execution budget and transactional rollback; max 32 callbacks per checkpoint. This is a simplified event loop, not full Promise or async/await semantics. No new dependencies or network APIs.
+- Regression tests for loop flow, microtask order/rollback, DOM moves/cycle rejection and actual Lab 8. Existing Android UI and keyboard retained. Google compatibility remains unverified.

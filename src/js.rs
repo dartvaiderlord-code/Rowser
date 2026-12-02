@@ -5,7 +5,7 @@ use super::Dom;
 mod json;
 use std::sync::Arc;
 use std::time::{Instant,Duration};
-use std::collections::HashMap;
+use std::collections::{HashMap,VecDeque};
 #[derive(Clone,Debug,PartialEq)]
 enum Token{Id(String),Str(String),Num(f64),P(char),Op(String),End}
 type R<T>=Result<T,String>;
@@ -43,8 +43,10 @@ impl Val{
 #[derive(Clone)]
 struct Function{params:Vec<String>,body:Vec<Token>}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>}
-struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<String>}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum Flow{Normal,Break,Continue}
+struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<HashMap<String,Val>>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
 impl<'a> Parser<'a>{
     fn tick(&mut self)->R<()>{if self.vm.fuel==0{return Err("execution limit exceeded".into())}self.vm.fuel-=1;Ok(())}
     fn lookup(&self,name:&str)->R<Val>{self.locals.as_ref().and_then(|l|l.get(name)).or_else(||self.vm.vars.get(name)).cloned().ok_or_else(||format!("unknown variable: {name}"))}
@@ -61,8 +63,12 @@ impl<'a> Parser<'a>{
     }
     fn block(&mut self,ts:Vec<Token>)->R<()>{
         if self.depth>=20{return Err("execution depth".into())}
-        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1};
-        let result=p.program();self.locals=p.locals.take();self.returned=p.returned.take();result
+        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
+        p.loop_depth=self.loop_depth;let result=p.program();self.locals=p.locals.take();self.returned=p.returned.take();self.flow=p.flow;result
+    }
+    fn loop_body(&mut self,body:Vec<Token>)->R<Flow>{
+        self.loop_depth+=1;let result=self.block(body);self.loop_depth-=1;result?;
+        Ok(std::mem::replace(&mut self.flow,Flow::Normal))
     }
     fn for_parts(&mut self)->R<(Vec<Token>,Vec<Token>,Vec<Token>)>{
         let ts=self.capture('(',')')?;let mut parts=vec![vec![]];let mut nesting=0i32;
@@ -73,7 +79,7 @@ impl<'a> Parser<'a>{
         let update=parts.pop().unwrap();let test=parts.pop().unwrap();let init=parts.pop().unwrap();Ok((init,test,update))
     }
     fn condition(&mut self,ts:Vec<Token>)->R<bool>{
-        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1};
+        let mut p=Parser{ts,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:self.locals.take(),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
         let result=p.expr(0,0).and_then(|v|if p.peek()==&Token::End{Ok(v.truth())}else{Err("invalid condition".into())});
         self.locals=p.locals.take();result
     }
@@ -83,7 +89,7 @@ impl<'a> Parser<'a>{
         match name{"String"=>return Ok(Val::Text(first.text())),"Number"=>return Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>return Ok(Val::Bool(first.truth())),_=>{}}if self.depth>=20{return Err("call depth".into())}
         let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
         let locals=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
-        let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1};
+        let mut p=Parser{ts:f.body,pos:0,dom:&mut *self.dom,vm:&mut *self.vm,locals:Some(locals),returned:None,depth:self.depth+1,loop_depth:0,flow:Flow::Normal};
         p.program()?;Ok(p.returned.unwrap_or(Val::Undefined))
     }
     fn callback(&mut self)->R<String>{
@@ -98,7 +104,7 @@ impl<'a> Parser<'a>{
         self.expect('(')?;let mut out=vec![];if self.eat(')'){return Ok(out)}
         loop{if out.len()>=32{return Err("argument limit".into())}out.push(self.expr(depth+1,0)?);if self.eat(')'){return Ok(out)}self.expect(',')?;}
     }
-    fn program(&mut self)->R<()>{while self.peek()!=&Token::End&&self.returned.is_none(){self.tick()?;self.statement()?;}Ok(())}
+    fn program(&mut self)->R<()>{while self.peek()!=&Token::End&&self.returned.is_none()&&self.flow==Flow::Normal{self.tick()?;self.statement()?;}Ok(())}
     fn peek(&self)->&Token{self.ts.get(self.pos).unwrap_or(&Token::End)}
     fn next(&mut self)->Token{let t=self.peek().clone();self.pos+=1;t}
     fn eat(&mut self,c:char)->bool{if self.peek()==&Token::P(c){self.pos+=1;true}else{false}}
@@ -106,7 +112,7 @@ impl<'a> Parser<'a>{
     fn id(&mut self)->R<String>{match self.next(){Token::Id(v)=>Ok(v),_=>Err("identifier expected".into())}}
     fn property(&mut self)->R<String>{self.expect('.')?;self.id()}
     fn find(&self,sel:&str)->Option<usize>{
-        (0..self.dom.nodes.len()).find(|&i|self.dom.connected(i)&&self.dom.selector_matches(i,sel))
+        self.dom.document_order().into_iter().find(|&i|self.dom.selector_matches(i,sel))
     }
     fn document(&mut self,depth:usize)->R<Val>{
         let name=self.property()?;
@@ -116,14 +122,22 @@ impl<'a> Parser<'a>{
             "documentElement"=>Ok(self.find("html").map(Val::Node).unwrap_or(Val::Null)),
             "readyState"=>Ok(Val::Text(if self.vm.loading{"loading"}else{"complete"}.into())),
             "createElement"=>{let a=self.args(depth)?;let tag=a.first().ok_or("tag expected")?.text();Ok(Val::Node(self.dom.create_element(&tag)?))},
-            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=(0..self.dom.nodes.len()).filter(|&i|self.dom.connected(i)&&self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();Ok(Val::Array(Arc::new(nodes)))},
-            "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok((if name=="getElementById"{self.dom.nodes.iter().enumerate().find(|(i,n)|self.dom.connected(*i)&&n.attr("id")==s.strip_prefix('#')).map(|(i,_)|i)}else{self.find(&s)}).map(Val::Node).unwrap_or(Val::Null))},
+            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=self.dom.document_order().into_iter().filter(|&i|self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();Ok(Val::Array(Arc::new(nodes)))},
+            "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok((if name=="getElementById"{self.dom.document_order().into_iter().find(|&i|self.dom.nodes[i].attr("id")==s.strip_prefix('#'))}else{self.find(&s)}).map(Val::Node).unwrap_or(Val::Null))},
             _=>Err("unsupported document API".into())
         }
     }
     fn read_prop(&self,v:Val,key:&str)->R<Val>{
         match (v,key){(Val::Node(i),"textContent"|"innerText")=>Ok(Val::Text(self.dom.text_content(i))),
             (Val::Node(i),"tagName")=>Ok(Val::Text(self.dom.tag(i).to_ascii_uppercase())),(Val::Node(i),"id"|"className")=>Ok(Val::Text(self.dom.nodes[i].attr(if key=="id"{"id"}else{"class"}).unwrap_or("").into())),(Val::Node(i),"parentElement")=>Ok(self.dom.nodes[i].parent.filter(|&p|p!=0).map(Val::Node).unwrap_or(Val::Null)),
+            (Val::Node(i),"children")=>Ok(Val::Array(Arc::new(self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty()).take(128).map(Val::Node).collect()))),
+            (Val::Node(i),"childElementCount")=>Ok(Val::Num(self.dom.nodes[i].children.iter().filter(|&&n|!self.dom.tag(n).is_empty()).count() as f64)),
+            (Val::Node(i),"firstElementChild"|"lastElementChild")=>{
+                let mut children=self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty());
+                let child=if key=="firstElementChild"{children.next()}else{children.next_back()};
+                Ok(child.map(Val::Node).unwrap_or(Val::Null))
+            },
+            (Val::Node(i),"isConnected")=>Ok(Val::Bool(self.dom.connected(i))),
             (Val::Node(i),"value")=>Ok(Val::Text(self.dom.nodes[i].attr("value").unwrap_or("").into())),
             (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(Val::Array(a),"length")=>Ok(Val::Num(a.len() as f64)),(Val::Object(a),k)=>Ok(a.get(k).cloned().unwrap_or(Val::Undefined)),_=>Err("unsupported property".into())}
     }
@@ -149,6 +163,11 @@ impl<'a> Parser<'a>{
                 Ok(if key=="includes"{Val::Bool(i.is_some())}else{Val::Num(i.map(|i|i as f64).unwrap_or(-1.))})
             },
             Val::Array(items) if key=="join"=>{let sep=a.first().map(Val::text).unwrap_or(",".into());let mut out=String::new();for (i,v) in items.iter().enumerate(){let t=v.text();if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))},
+            Val::Node(i) if key=="matches"=>Ok(Val::Bool(self.dom.selector_matches(i,&first))),
+            Val::Node(i) if key=="contains"=>{
+                let Some(Val::Node(child))=a.first()else{return Ok(Val::Bool(false))};
+                let mut p=Some(*child);for _ in 0..130{let Some(n)=p else{break};if n==i{return Ok(Val::Bool(true))}p=self.dom.nodes[n].parent;}Ok(Val::Bool(false))
+            },
             Val::Node(i) if key=="hasAttribute"=>Ok(Val::Bool(self.dom.nodes[i].attr(&first).is_some())),
             _=>Err("unsupported method".into())
         }
@@ -277,9 +296,17 @@ impl<'a> Parser<'a>{
             let (init,test,update)=self.for_parts()?;let body=self.capture('{','}')?;
             self.block(init)?;
             while test.len()==1||self.condition(test.clone())?{
-                self.tick()?;self.block(body.clone())?;if self.returned.is_some(){break}
+                self.tick()?;let flow=self.loop_body(body.clone())?;if self.returned.is_some()||flow==Flow::Break{break}
                 self.block(update.clone())?;
             }return Ok(())
+        }else if head=="break"||head=="continue"{
+            if self.loop_depth==0{return Err("loop control outside loop".into())}
+            if self.peek()!=&Token::End{self.expect(';')?;}
+            self.flow=if head=="break"{Flow::Break}else{Flow::Continue};return Ok(())
+        }else if head=="queueMicrotask"{
+            self.expect('(')?;let name=self.callback()?;self.expect(')')?;
+            if !self.vm.functions.contains_key(&name)||self.vm.microtasks.len()>=32{return Err("microtask limit or unsupported callback".into())}
+            self.vm.microtasks.push_back(name);
         }else if head=="setTimeout"{
             self.expect('(')?;let name=self.callback()?;self.expect(',')?;let delay=self.expr(0,0)?.number()?;self.expect(')')?;
             if !self.vm.functions.contains_key(&name)||!delay.is_finite()||self.vm.timers.len()>=8||self.vm.timer_count>=32{return Err("timer limit or unsupported callback".into())}
@@ -288,7 +315,7 @@ impl<'a> Parser<'a>{
             let test=self.capture('(',')')?;let body=self.capture('{','}')?;
             let alternative=if head=="if"&&self.peek()==&Token::Id("else".into()){self.next();Some(self.capture('{','}')?)}else{None};
             if head=="if"{if self.condition(test)?{self.block(body)?;}else if let Some(b)=alternative{self.block(b)?;}}
-            else{while self.condition(test.clone())?{self.tick()?;self.block(body.clone())?;if self.returned.is_some(){break}}}
+            else{while self.condition(test.clone())?{self.tick()?;let flow=self.loop_body(body.clone())?;if self.returned.is_some()||flow==Flow::Break{break}}}
             return Ok(())
         }else if head=="return"{
             if self.locals.is_none(){return Err("return outside function".into())}let val=if self.peek()==&Token::P(';')||self.peek()==&Token::End{Val::Undefined}else{self.expr(0,0)?};self.eat(';');self.returned=Some(val);return Ok(())
@@ -319,6 +346,10 @@ impl<'a> Parser<'a>{
                 let a=self.args(0)?;let k=a.first().ok_or("attribute expected")?.text().to_ascii_lowercase();
                 if !matches!(k.as_str(),"id"|"class"|"title"|"value"|"hidden"|"disabled"|"aria-label"|"style"){return Err("attribute not supported".into())}
                 if key=="removeAttribute"{self.dom.remove_attr(i,&k)}else{let v=a.get(1).ok_or("value expected")?.text();if v.len()>4096{return Err("attribute limit".into())}self.dom.set_attr(i,&k,&v);}
+            }else if key=="remove"{
+                let args=self.args(0)?;if !args.is_empty(){return Err("remove expects no arguments".into())}self.dom.remove_node(i)?;
+            }else if key=="removeChild"{
+                let args=self.args(0)?;let Some(Val::Node(child))=args.first()else{return Err("element expected".into())};self.dom.remove_child(i,*child)?;
             }else if key=="appendChild"{
                 let args=self.args(0)?;let Some(Val::Node(child))=args.first()else{return Err("element expected".into())};self.dom.append_child(i,*child)?;
             }else if key=="addEventListener"{
@@ -349,7 +380,13 @@ impl Runtime{
     pub fn run(&mut self,dom:&mut Dom,source:&str)->R<()>{
         let ts=lex(source)?;
         let mut staged=dom.clone();let mut state=self.clone();state.fuel=4096;
-        let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0};p.program()?;
+        let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal};p.program()?;
+        // Drain at the end of a successful script, with the same fuel and rollback.
+        let mut drained=0;
+        while let Some(name)=p.vm.microtasks.pop_front(){
+            drained+=1;if drained>32{return Err("microtask checkpoint limit".into())}
+            p.call(&name,vec![])?;
+        }
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
     pub fn next_timer(&self)->Option<Instant>{self.timers.iter().map(|(at,_)|*at).min()}
@@ -423,6 +460,29 @@ mod tests{
     #[test] fn ready_after_all_scripts(){
         let mut d=Dom::parse("<p id='out'>old</p><script>document.addEventListener('DOMContentLoaded',function(){document.getElementById('out').textContent=late;});</script><script>let late='ready';</script>");
         let mut vm=Runtime::default();vm.inline_scripts(&mut d);assert_eq!(super::super::layout(&d,&[])[0].text,"ready");assert_eq!(vm.skipped,0);
+    }
+    #[test] fn nested_loop_control(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let n=0;for(let i=0;i<6;i++){if(i===1){continue;}if(i===4){break;}let k=0;while(k<3){k++;if(k===2){break;}n+=i;}}document.getElementById('out').textContent=n;").unwrap();
+        assert_eq!(d.text_content(1),"5");
+        assert!(vm.run(&mut d,"break;").is_err());
+        assert!(vm.run(&mut d,"function invalid(){continue;}while(true){invalid();}").is_err());
+    }
+    #[test] fn microtask_order_and_rollback(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let order='A';function second(){order=order+'C';}queueMicrotask(function(){order=order+'B';queueMicrotask(second);});order=order+'0';").unwrap();
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("A0BC".into())));
+        assert!(vm.run(&mut d,"function repeat(){queueMicrotask(repeat);}queueMicrotask(repeat);order='changed';").is_err());
+        assert_eq!(vm.vars.get("order"),Some(&Val::Text("A0BC".into())));
+        assert!(vm.microtasks.is_empty());
+    }
+    #[test] fn dom_move_remove_and_order(){
+        let mut d=Dom::parse("<body><section id='a'><p id='x'>X</p></section><section id='b'><p id='y'>Y</p></section></body>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let a=document.getElementById('a'),b=document.getElementById('b'),x=document.getElementById('x');b.appendChild(x);let list=document.querySelectorAll('p');let first=list[0].id;let count=b.childElementCount;let has=b.contains(x);").unwrap();
+        assert_eq!(vm.vars.get("first"),Some(&Val::Text("y".into())));assert_eq!(vm.vars.get("count"),Some(&Val::Num(2.)));assert_eq!(vm.vars.get("has"),Some(&Val::Bool(true)));
+        assert!(vm.run(&mut d,"x.appendChild(b);").is_err());
+        vm.run(&mut d,"b.removeChild(x);let detached=x.isConnected;let missing=document.getElementById('x');let outer=document.createElement('div');let inner=document.createElement('span');inner.textContent='new';outer.appendChild(inner);a.appendChild(outer);").unwrap();
+        assert_eq!(vm.vars.get("detached"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("missing"),Some(&Val::Null));assert!(super::super::layout(&d,&[]).iter().any(|b|b.text=="new"));
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
