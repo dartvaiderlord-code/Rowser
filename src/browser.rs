@@ -464,7 +464,7 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
 }
-pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool,prefs:Preferences,path:Option<std::path::PathBuf>,save_error:bool,local_bank:storage::SharedBank,storage_path:Option<std::path::PathBuf>,saved_revision:u64}
+pub struct Browser{tabs:Vec<Tab>,active:usize,next_id:u64,ids:Vec<u64>,fonts:bool,prefs:Preferences,path:Option<std::path::PathBuf>,save_error:bool,local_bank:storage::SharedBank,storage_path:Option<std::path::PathBuf>,saved_revision:u64,storage_retry_at:Option<Instant>,storage_save_error:bool}
 impl Browser{
     pub fn new()->Self{
         let data=std::env::var_os("APPDATA").or_else(||std::env::var_os("XDG_CONFIG_HOME")).map(std::path::PathBuf::from).or_else(||std::env::var_os("HOME").map(|p|std::path::PathBuf::from(p).join(".config"))).map(|p|p.join("rowser"));
@@ -475,7 +475,7 @@ impl Browser{
         let local_bank=load_storage(storage_path.as_deref());let saved_revision=local_bank.lock().map(|b|b.revision()).unwrap_or(0);
         let path=data.map(|p|p.join("rowser-settings.json"));
         let prefs=path.as_ref().and_then(|p|std::fs::metadata(p).ok().filter(|m|m.len()<=1_000_000).and_then(|_|std::fs::read(p).ok())).and_then(|v|serde_json::from_slice::<Preferences>(&v).ok()).unwrap_or_default();
-        Self{tabs:vec![Tab::new(local_bank.clone())],active:0,next_id:1,ids:vec![0],fonts:false,prefs,path,save_error:false,local_bank,storage_path,saved_revision}
+        Self{tabs:vec![Tab::new(local_bank.clone())],active:0,next_id:1,ids:vec![0],fonts:false,prefs,path,save_error:false,local_bank,storage_path,saved_revision,storage_retry_at:None,storage_save_error:false}
     }
 }
 impl eframe::App for Browser{
@@ -505,7 +505,7 @@ impl eframe::App for Browser{
             set_chrome(ui,self.prefs.light_chrome);
             ui.horizontal(|ui|{
                 ui.label(egui::RichText::new("Rowser").strong().color(if self.prefs.light_chrome{egui::Color32::from_rgb(36,102,205)}else{egui::Color32::from_rgb(141,185,255)}));
-                if self.save_error{ui.small("!");}
+                if self.save_error||self.storage_save_error{ui.small("!").on_hover_text("Ошибка сохранения данных браузера");}
                 ui.menu_button(format!("Вкладки {}",self.tabs.len()),|ui|{
                     for (i,t) in self.tabs.iter().enumerate(){
                         let name:String=if t.page.url=="about:home"{"Новая вкладка".into()}else{t.page.title.chars().take(40).collect()};
@@ -526,11 +526,23 @@ impl eframe::App for Browser{
         self.prefs.bookmarks=std::mem::take(&mut tab.bookmarks);self.prefs.light_chrome=tab.light_chrome;
         if before!=self.prefs{self.save_error=self.path.as_ref().is_none_or(|p|save_preferences(p,&self.prefs).is_err());}
         if let Some(path)=&self.storage_path{
-            // No deep clone on idle frames, no disk write for reads or sessionStorage.
-            let changed=self.local_bank.try_lock().ok().and_then(|bank|(bank.revision()!=self.saved_revision).then(||(bank.revision(),bank.snapshot())));
-            if let Some((revision,snapshot))=changed{
-                match save_storage(path,snapshot){Ok(())=>self.saved_revision=revision,Err(_)=>{self.save_error=true;self.saved_revision=revision;}}
+            if let Some(delay)=self.storage_retry_at.and_then(|at|at.checked_duration_since(Instant::now())){
+                ctx.request_repaint_after(delay);
+            }else{
+                // No deep clone on idle frames, no disk write for reads or sessionStorage.
+                let changed=match self.local_bank.try_lock(){
+                    Ok(bank)=>(bank.revision()!=self.saved_revision).then(||(bank.revision(),bank.snapshot())),
+                    Err(std::sync::TryLockError::WouldBlock)=>{ctx.request_repaint_after(Duration::from_millis(100));None},
+                    Err(std::sync::TryLockError::Poisoned(_))=>{self.storage_save_error=true;None}
+                };
+                if let Some((revision,snapshot))=changed{
+                    match save_storage(path,snapshot){
+                        Ok(())=>{self.saved_revision=revision;self.storage_save_error=false;self.storage_retry_at=None;},
+                        Err(_)=>{self.storage_save_error=true;self.storage_retry_at=Some(Instant::now()+Duration::from_secs(5));ctx.request_repaint_after(Duration::from_secs(5));}
+                    }
+                }
             }
+            if self.tabs.iter().any(|tab|tab.pending.is_some()){ctx.request_repaint_after(Duration::from_millis(250));}
         }
     }
 }

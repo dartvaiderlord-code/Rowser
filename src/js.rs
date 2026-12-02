@@ -984,6 +984,7 @@ impl Runtime{
             let mut p=Parser{ts:vec![Token::End],pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal,in_function:false};
             Self::drain_microtasks(&mut p)?;
             if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
+            state.storage_areas=Default::default();
             Ok(())
         })();
         match completed{
@@ -1045,6 +1046,7 @@ impl Runtime{
         Self::drain_microtasks(&mut p)?;
         state.collect_garbage(&staged);
         if let Some(tx)=&mut storage{tx.commit(&state.storage_areas)?;}
+        state.storage_areas=Default::default();
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
     pub fn next_timer(&self)->Option<Instant>{self.timers.iter().map(|(at,_)|*at).min()}
