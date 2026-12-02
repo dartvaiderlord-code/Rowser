@@ -58,58 +58,117 @@ pub fn declarations(body:&str,st:&mut Style){
         }
     }
 }
-fn valid(s:&str)->bool{
-    !s.is_empty() && s.len()<=256 && s.bytes().all(|b|b.is_ascii_alphanumeric()||b.is_ascii_whitespace()||matches!(b,b'-'|b'_'|b'.'|b'#'|b'*'|b'>'))
+fn valid(s:&str)->bool{!s.is_empty()&&s.len()<=256}
+fn media_ok(s:&str,width:f32)->bool{
+    s.split(',').any(|query|{
+        let query=query.trim().to_ascii_lowercase();
+        if query.starts_with("not ")||query.contains("print"){return false}
+        let mut rest=query.as_str();let mut count=0;
+        while let Some((_,tail))=rest.split_once('('){
+            let Some((cond,next))=tail.split_once(')')else{return false};rest=next;count+=1;
+            let Some((k,v))=cond.split_once(':')else{return false};
+            let Some(n)=px(v.trim())else{return false};
+            match k.trim(){"min-width"=>if width<n{return false},"max-width"=>if width>n{return false},"width"=>if (width-n).abs()>0.5{return false},_=>return false}
+        }
+        count>0||matches!(query.as_str(),"all"|"screen"|"only screen")
+    })
 }
-pub fn parse(input:&str,rules:&mut Vec<Rule>){
+pub fn parse_for(input:&str,rules:&mut Vec<Rule>,width:f32){
     let mut clean=String::new();let mut rest=input;
     while let Some(i)=rest.find("/*"){clean.push_str(&rest[..i]);rest=&rest[i+2..];if let Some(j)=rest.find("*/"){rest=&rest[j+2..]}else{rest="";break}}
-    clean.push_str(rest);let mut s=clean.as_str();
-    while let Some(i)=s.find('{'){
-        if rules.len()>=1500{break}
-        let selector=s[..i].trim();let mut depth=1;let mut end=None;
-        for (j,b) in s.as_bytes().iter().enumerate().skip(i+1){match b{b'{'=>depth+=1,b'}'=>{depth-=1;if depth==0{end=Some(j);break}},_=>{}}}
-        let Some(j)=end else{break};let body=&s[i+1..j];s=&s[j+1..];
-        if selector.starts_with('@')||body.contains('{'){continue}
-        for sel in selector.split(',').map(str::trim).filter(|s|valid(s)).take(20){
-            let specificity=sel.matches('#').count() as u32*10000+sel.matches('.').count() as u32*100+sel.split_whitespace().filter(|s|s.starts_with(|c:char|c.is_ascii_alphabetic())).count() as u32;
-            rules.push(Rule{selector:sel.into(),body:body.into(),specificity});
+    clean.push_str(rest);
+    fn walk(mut s:&str,rules:&mut Vec<Rule>,width:f32,level:usize){
+        if level>4{return}
+        while let Some(i)=s.find('{'){
             if rules.len()>=1500{break}
+            let selector=s[..i].trim();let selector=selector.rsplit(';').next().unwrap_or(selector).trim();
+            let mut depth=1;let mut end=None;let mut quote=None;let mut escaped=false;
+            for (j,ch) in s.char_indices().filter(|(j,_)|*j>i){
+                if escaped{escaped=false;continue}if ch=='\\'{escaped=true;continue}
+                if let Some(q)=quote{if q==ch{quote=None}continue}if ch=='"'||ch=='\''{quote=Some(ch);continue}
+                match ch{'{'=>depth+=1,'}'=>{depth-=1;if depth==0{end=Some(j);break}},_=>{}}
+            }
+            let Some(j)=end else{break};let body=&s[i+1..j];s=&s[j+1..];
+            if let Some(media)=selector.strip_prefix("@media"){if media_ok(media,width){walk(body,rules,width,level+1)}continue}
+            if selector.starts_with('@')||body.contains('{'){continue}
+            for sel in selector.split(',').map(str::trim).filter(|s|valid(s)).take(20){
+                let specificity=sel.matches('#').count() as u32*10000+(sel.matches('.').count()+sel.matches('[').count()+sel.matches(':').count()) as u32*100+sel.split_whitespace().filter(|s|s.starts_with(|c:char|c.is_ascii_alphabetic())).count() as u32;
+                rules.push(Rule{selector:sel.into(),body:body.into(),specificity});if rules.len()>=1500{break}
+            }
+        }
+    }walk(&clean,rules,width,0)
+}
+fn attr_match(n:&Node,s:&str)->bool{
+    for op in ["~=","|=","^=","$=","*=","="]{
+        if let Some((k,v))=s.split_once(op){
+            let Some(actual)=n.attr(k.trim())else{return false};let v=v.trim().trim_matches(['\'','"']);
+            return match op{"="=>actual==v,"~="=>actual.split_whitespace().any(|x|x==v),"|="=>actual==v||actual.strip_prefix(v).is_some_and(|x|x.starts_with('-')),"^="=>!v.is_empty()&&actual.starts_with(v),"$="=>!v.is_empty()&&actual.ends_with(v),"*="=>!v.is_empty()&&actual.contains(v),_=>false}
+        }
+    }n.attr(s.trim()).is_some()
+}
+fn siblings(d:&Dom,i:usize)->Vec<usize>{
+    d.nodes[i].parent.map(|p|d.nodes[p].children.iter().copied().filter(|&j|!d.tag(j).is_empty()).collect()).unwrap_or_default()
+}
+fn compound(d:&Dom,i:usize,mut s:&str,depth:usize)->bool{
+    if depth>4||d.tag(i).is_empty()||s.is_empty(){return false}
+    let n=&d.nodes[i];let k=s.find(['.','#','[',':']).unwrap_or(s.len());let tag=&s[..k];
+    if !tag.is_empty()&&tag!="*"&&!d.tag(i).eq_ignore_ascii_case(tag){return false}s=&s[k..];
+    while !s.is_empty(){
+        let marker=s.as_bytes()[0];s=&s[1..];
+        if marker==b'['{let Some(k)=s.find(']')else{return false};if !attr_match(n,&s[..k]){return false}s=&s[k+1..];continue}
+        let k=s.find(['.','#','[',':','(']).unwrap_or(s.len());let key=&s[..k];s=&s[k..];if key.is_empty(){return false}
+        match marker{
+            b'#'=>if n.attr("id")!=Some(key){return false},
+            b'.'=>if !n.attr("class").is_some_and(|c|c.split_whitespace().any(|x|x==key)){return false},
+            b':'=>{
+                let arg=if s.starts_with('('){let Some(k)=s.find(')')else{return false};let a=&s[1..k];s=&s[k+1..];Some(a.trim())}else{None};
+                let yes=match key{
+                    "root"=>n.parent==Some(0)&&d.tag(i)=="html",
+                    "first-child"=>siblings(d,i).first()==Some(&i),
+                    "last-child"=>siblings(d,i).last()==Some(&i),
+                    "only-child"=>siblings(d,i).len()==1,
+                    "nth-child"=>{let sib=siblings(d,i);let pos=sib.iter().position(|&j|j==i).map(|j|j+1);match arg{Some("odd")=>pos.is_some_and(|n|n%2==1),Some("even")=>pos.is_some_and(|n|n%2==0),Some(a)=>a.parse::<usize>().ok().is_some_and(|n|Some(n)==pos),_=>false}},
+                    "not"=>arg.is_some_and(|a|!a.is_empty()&&!a.contains(char::is_whitespace)&&!compound(d,i,a,depth+1)),
+                    "checked"=>n.attr("checked").is_some()||n.attr("selected").is_some(),
+                    "disabled"=>n.attr("disabled").is_some(),
+                    "enabled"=>matches!(d.tag(i),"input"|"button"|"select"|"textarea")&&n.attr("disabled").is_none(),
+                    "link"|"any-link"=>d.tag(i)=="a"&&n.attr("href").is_some(),
+                    _=>false
+                };if !yes{return false}
+            },_=>return false
+        }
+    }true
+}
+pub fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
+    if !valid(s){return false}
+    // Tokenize combinators only outside quoted attribute and pseudo arguments.
+    let mut parts=Vec::<&str>::new();let mut comb=Vec::<char>::new();let mut start=0;let mut nesting=0i32;let mut quote=None;let mut pending=' ';
+    for (k,ch) in s.char_indices(){
+        if let Some(q)=quote{if ch==q{quote=None}continue}
+        if ch=='\''||ch=='"'{quote=Some(ch);continue}
+        if ch=='['||ch=='(' {nesting+=1}if ch==']'||ch==')'{nesting-=1}
+        if nesting==0&&(ch.is_whitespace()||matches!(ch,'>'|'+'|'~')){
+            let t=s[start..k].trim();if !t.is_empty(){if !parts.is_empty(){comb.push(pending);}parts.push(t);pending=' ';}
+            if !ch.is_whitespace(){pending=ch;}start=k+ch.len_utf8();
         }
     }
-}
-fn matches(n:&Node,tag:&str,s:&str)->bool{
-    let i=s.find(['.','#']).unwrap_or(s.len());let t=&s[..i];
-    if !t.is_empty()&&t!="*"&&!tag.eq_ignore_ascii_case(t){return false}
-    let mut tail=&s[i..];
-    while !tail.is_empty(){
-        let marker=tail.as_bytes()[0];tail=&tail[1..];let j=tail.find(['.','#']).unwrap_or(tail.len());let v=&tail[..j];tail=&tail[j..];
-        if v.is_empty(){return false}
-        if marker==b'#'&&n.attr("id")!=Some(v){return false}
-        if marker==b'.'&&!n.attr("class").is_some_and(|c|c.split_whitespace().any(|x|x==v)){return false}
-    }true
-}
-fn selector_matches(d:&Dom,i:usize,s:&str)->bool{
-    let normalized=s.replace('>'," > ");
-    let mut parts=normalized.split_whitespace().rev();
-    let Some(last)=parts.next() else{return false};
-    if !matches(&d.nodes[i],d.tag(i),last){return false}
-    let mut current=i;
-    while let Some(part)=parts.next(){
-        if part==">"{
-            let Some(sel)=parts.next() else{return false};
-            let Some(p)=d.nodes[current].parent else{return false};
-            if !matches(&d.nodes[p],d.tag(p),sel){return false}
-            current=p;
-        }else{
-            let mut p=d.nodes[current].parent;let mut found=None;
-            while let Some(j)=p{if matches(&d.nodes[j],d.tag(j),part){found=Some(j);break}p=d.nodes[j].parent;}
-            let Some(j)=found else{return false};current=j;
+    let t=s[start..].trim();if !t.is_empty(){if !parts.is_empty(){comb.push(pending)}parts.push(t)}
+    if parts.is_empty()||parts.len()>12||nesting!=0||quote.is_some(){return false}
+    fn match_at(d:&Dom,i:usize,parts:&[&str],comb:&[char],k:usize,budget:&mut usize)->bool{
+        if *budget==0{return false}*budget-=1;
+        if !compound(d,i,parts[k],0){return false}if k==0{return true}
+        match comb[k-1]{
+            '>'=>d.nodes[i].parent.is_some_and(|p|match_at(d,p,parts,comb,k-1,budget)),
+            '+'|'~'=>{let sib=siblings(d,i);let Some(pos)=sib.iter().position(|&j|j==i)else{return false};if comb[k-1]=='+'{pos>0&&match_at(d,sib[pos-1],parts,comb,k-1,budget)}else{sib[..pos].iter().rev().any(|&j|match_at(d,j,parts,comb,k-1,budget))}},
+            _=>{let mut p=d.nodes[i].parent;while let Some(j)=p{if match_at(d,j,parts,comb,k-1,budget){return true}if *budget==0{break}p=d.nodes[j].parent}false}
         }
-    }true
+    }match_at(d,i,&parts,&comb,parts.len()-1,&mut 128)
 }
 pub fn apply(d:&Dom,i:usize,rules:&[Rule],st:&mut Style){
     let mut applicable:Vec<_>=rules.iter().enumerate().filter(|(_,r)|selector_matches(d,i,&r.selector)).collect();
     applicable.sort_by_key(|(i,r)|(r.specificity,*i));
-    for (_,r) in applicable{declarations(&r.body,st)}
+    for (_,r) in &applicable{for part in r.body.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
+    if let Some(inline)=d.nodes[i].attr("style"){for part in inline.split(';').filter(|p|!p.trim_end().ends_with("!important")){declarations(part,st);}}
+    for (_,r) in &applicable{for part in r.body.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}
+    if let Some(inline)=d.nodes[i].attr("style"){for part in inline.split(';').filter(|p|p.trim_end().ends_with("!important")){declarations(part,st);}}
 }

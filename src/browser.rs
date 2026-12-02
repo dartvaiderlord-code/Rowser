@@ -2,7 +2,7 @@ use eframe::egui;
 use crate::engine::{Dom,Block,layout};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.8.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.9.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime}
 impl Page{
@@ -21,9 +21,9 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.8.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.9.0").build().map_err(|e|e.to_string())
 }
-fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Page,String>{
+fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
     let mut current=u;let mut visited=std::collections::HashSet::new();
     let (url,mut d,base)=loop{
@@ -42,7 +42,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Pag
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.8.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.9.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -65,7 +65,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Pag
             if let Ok((_,ct,b))=download(&resource_client,u,250_000,Duration::from_secs(3)){if ct.starts_with("text/css"){styles.push(String::from_utf8_lossy(&b).into_owned())}}
         }
     }
-    let blocks=layout(&d,&styles);let mut pictures=HashMap::new();
+    let blocks=crate::engine::layout_for(&d,&styles,viewport);let mut pictures=HashMap::new();
     let mut attempted=std::collections::HashSet::new();
     for block in &blocks{
         if attempted.len()>=8||Instant::now()>=deadline{break}
@@ -107,10 +107,10 @@ fn search_url(query:&str)->Url{
 enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool,light_chrome:bool
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool,light_chrome:bool,viewport:f32
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false}}
+    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false,light_chrome:false,viewport:400.}}
     fn commit(&mut self,p:Page,history:Option<usize>){
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
@@ -127,12 +127,14 @@ impl Tab{
         }
         if self.client.is_none(){match make_client(self.cookies){Ok(c)=>self.client=Some(c),Err(e)=>{self.pending=None;self.pending_history=None;self.error=e;return}}}
         let client=self.client.as_ref().unwrap().clone();
-        let scripts=self.scripts;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts,client));});
+        let scripts=self.scripts;let viewport=self.viewport;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts,client,viewport));});
     }
 }
 fn rgb(c:[u8;3])->egui::Color32{egui::Color32::from_rgb(c[0],c[1],c[2])}
 impl Tab{
     fn draw(&mut self,ctx:&egui::Context,tab_id:u64){
+        let width=ctx.screen_rect().width().max(100.);
+        if (self.viewport-width).abs()>2.{self.viewport=width;self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,width);}
         if let Some(rx)=&self.pending{
             match rx.try_recv(){
                 Ok(result)=>{self.pending=None;let h=self.pending_history.take().and_then(|(_,h)|h);match result{Ok(p)=>self.commit(p,h),Err(e)=>{self.error=e;self.address=if self.page.url=="about:home"{String::new()}else{self.page.url.clone()};}}},
@@ -142,8 +144,8 @@ impl Tab{
         }
         if self.scripts||self.page.url=="about:js"{
             if self.page.vm.next_timer().is_some_and(|at|at<=Instant::now()){
-                for (&i,v) in &self.values{if i<self.page.dom.nodes.len(){self.page.dom.set_attr(i,"value",v);}}
-                if self.page.vm.poll_timer(&mut self.page.dom){self.page.blocks=layout(&self.page.dom,&self.page.styles);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if let Some(n)=self.page.dom.nodes.get(i){if let Some(value)=n.attr("value"){*v=value.into();}}}}
+                for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
+                if self.page.vm.poll_timer(&mut self.page.dom){self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}}
             }
             if let Some(at)=self.page.vm.next_timer(){ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
         }
@@ -287,14 +289,19 @@ impl Tab{
                             if let Some(id)=b.control {
                                 let node=&page.dom.nodes[id];let tag=page.dom.tag(id);
                                 let typ=node.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
-                                if tag=="textarea"||tag=="input"&&matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"){
-                                    let val=values.entry(id).or_insert_with(||node.attr("value").unwrap_or("").to_string());
+                                if tag=="select"{
+                                    let opts=page.dom.select_options(id);
+                                    if !opts.is_empty(){let val=values.entry(id).or_insert_with(||opts.iter().find(|x|x.2).unwrap_or(&opts[0]).0.clone());let label=opts.iter().find(|x|&x.0==val).map(|x|x.1.as_str()).unwrap_or("Выбрать");egui::ComboBox::from_id_salt((page_id,id)).selected_text(label).show_ui(ui,|ui|{for (v,t,_) in &opts{ui.selectable_value(val,v.clone(),t);}});}
+                                }else if tag=="input"&&typ=="checkbox"{
+                                    let val=values.entry(id).or_insert_with(||if node.attr("checked").is_some(){"1".into()}else{"0".into()});let mut checked=val=="1";if ui.checkbox(&mut checked,node.attr("aria-label").unwrap_or("")).changed(){*val=if checked{"1".into()}else{"0".into()};}
+                                }else if tag=="textarea"||tag=="input"&&matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"){
+                                    let val=values.entry(id).or_insert_with(||if tag=="textarea"{page.dom.text_content(id)}else{node.attr("value").unwrap_or("").to_string()});
                                     let hint=node.attr("placeholder").or(node.attr("name")).unwrap_or("Текст");
                                     let w=b.style.width.map(|v|v*zoom).or_else(||b.style.width_percent.map(|v|ui.available_width()*v/100.)).unwrap_or(360.).min(ui.available_width()).max(24.);
                                     if native{
-                                        let edit=egui::TextEdit::singleline(val).id_salt((page_id,id)).hint_text(hint).char_limit(4096).margin(egui::Margin::symmetric(8,5));
-                                        let r=ui.add_sized([w,b.style.height.map(|v|v*zoom).unwrap_or(36.).clamp(24.,120.)],edit);
-                                        if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
+                                        let edit=if tag=="textarea"{egui::TextEdit::multiline(val).desired_rows(3)}else{egui::TextEdit::singleline(val)};let edit=edit.id_salt((page_id,id)).hint_text(hint).char_limit(4096).margin(egui::Margin::symmetric(8,5));
+                                        let r=ui.add_sized([w,b.style.height.map(|v|v*zoom).unwrap_or(if tag=="textarea"{90.}else{36.}).clamp(24.,120.)],edit);
+                                        if tag!="textarea"&&r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
                                     }else{
                                         let label=if val.is_empty(){hint.to_string()}else{val.chars().take(100).collect()};
                                         if ui.add_sized([w,36.],egui::Button::new(label).fill(egui::Color32::WHITE).stroke(egui::Stroke::new(1_f32,egui::Color32::from_gray(175))).truncate()).clicked(){edit_field=Some(id);}
@@ -339,9 +346,9 @@ impl Tab{
         if let Some(id)=run_event{
             if self.scripts||self.page.url=="about:js"{
                 if let Some(code)=self.page.dom.nodes.get(id).and_then(|n|n.attr("onclick")).map(str::to_owned){
-                    for (&i,v) in &self.values{if i<self.page.dom.nodes.len(){self.page.dom.set_attr(i,"value",v);}}
+                    for (&i,v) in &self.values{if i<self.page.dom.nodes.len()&&self.page.dom.tag(i)!="select"&&self.page.dom.nodes[i].attr("type")!=Some("checkbox"){self.page.dom.set_attr(i,"value",v);}}
                     match self.page.vm.run(&mut self.page.dom,&code){
-                        Ok(())=>{self.page.blocks=layout(&self.page.dom,&self.page.styles);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if let Some(n)=self.page.dom.nodes.get(i){if let Some(value)=n.attr("value"){*v=value.into();}}}self.error.clear();},
+                        Ok(())=>{self.page.blocks=crate::engine::layout_for(&self.page.dom,&self.page.styles,self.viewport);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if self.page.dom.tag(i)!="select"{if let Some(n)=self.page.dom.nodes.get(i){if n.attr("type")!=Some("checkbox"){if let Some(value)=n.attr("value"){*v=value.into();}}}}}self.error.clear();},
                         Err(e)=>self.error=format!("JS: {e}")
                     }
                 }
@@ -368,12 +375,15 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
         if typ=="password"||typ=="file"{return Err("Sensitive and file forms are not supported".into())}
         let Some(name)=n.attr("name").filter(|s|!s.is_empty()) else{continue};
         if typ=="submit"&&i!=clicked{continue}
-        if tag=="select"||!matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"|"hidden"|"submit"){continue}
+        if !matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"|"hidden"|"submit"|"checkbox"){continue}
         if pairs.len()>=128{return Err("Too many form fields".into())}
-        let value=values.get(&i).map(String::as_str).or(n.attr("value")).unwrap_or("");
+        let value=if tag=="select"{let opts=d.select_options(i);if opts.is_empty(){continue}values.get(&i).cloned().unwrap_or_else(||opts.iter().find(|x|x.2).unwrap_or(&opts[0]).0.clone())}
+        else if typ=="checkbox"{if !values.get(&i).map(|v|v=="1").unwrap_or(n.attr("checked").is_some()){continue}n.attr("value").unwrap_or("on").into()}
+        else if tag=="textarea"{values.get(&i).cloned().unwrap_or_else(||d.text_content(i))}
+        else{values.get(&i).cloned().or_else(||n.attr("value").map(str::to_owned)).unwrap_or_default()};
         pairs.push((name,value));
     }
-    if url.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com")&&url.path()=="/search"{pairs.retain(|(k,_)|*k!="ie"&&*k!="oe");pairs.push(("ie","UTF-8"));pairs.push(("oe","UTF-8"));}
+    if url.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com")&&url.path()=="/search"{pairs.retain(|(k,_)|*k!="ie"&&*k!="oe");pairs.push(("ie","UTF-8".into()));pairs.push(("oe","UTF-8".into()));}
     url.query_pairs_mut().extend_pairs(pairs);
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
@@ -453,7 +463,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 4</title><body><h1>JavaScript Lab 4</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 5</title><body><h1>JavaScript Lab 5</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -467,7 +477,8 @@ fn js_demo()->Page{
     document.getElementById('for').textContent='Цикл for = '+total;
     function timerDone(){document.getElementById('timer').textContent='Таймер: готово';document.getElementById('timer').style.color='green';}
     setTimeout(timerDone,1200);
-    console.log('JS Lab 4 ready');
+    document.addEventListener('DOMContentLoaded',function(){let a=' HTML,CSS,JS ',b=a.trim().split(',');document.querySelector('p[data-test=yes]').textContent=b.join(' / ');});
+    console.log('JS Lab 5 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}

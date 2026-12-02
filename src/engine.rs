@@ -20,23 +20,22 @@ pub fn decode(mut s: &str) -> String {
         if let (Some(c),Some(j))=(decoded,end){out.push(c);s=&s[j+1..];}else{out.push('&');}
     }out.push_str(s);out
 }
-fn attr(mut s: &str, name: &str) -> Option<String> {
-    while !s.trim_start().is_empty() {
-        s = s.trim_start();
-        let n = s.find(|c: char| c.is_whitespace() || c == '=' || c == '/').unwrap_or(s.len());
-        if n == 0 { s = &s[1..]; continue; }
-        let key = &s[..n]; s = s[n..].trim_start();
-        if !s.starts_with('=') { if key.eq_ignore_ascii_case(name) { return Some(String::new()); } continue; }
-        s = s[1..].trim_start();
-        let value;
-        if s.starts_with('"') || s.starts_with('\'') {
-            let q = s.as_bytes()[0] as char; s = &s[1..];
-            let end = s.find(q).unwrap_or(s.len()); value = &s[..end];
-            s = if end < s.len() { &s[end+1..] } else { "" };
-        } else { let end = s.find(char::is_whitespace).unwrap_or(s.len()); value = &s[..end]; s = &s[end..]; }
-        if key.eq_ignore_ascii_case(name) { return Some(decode(value)); }
-    }
-    None
+fn attributes(mut s:&str)->Vec<(String,String)>{
+    let mut out=Vec::new();
+    while !s.trim_start().is_empty()&&out.len()<128{
+        s=s.trim_start();
+        let n=s.find(|c:char|c.is_whitespace()||c=='='||c=='/').unwrap_or(s.len());
+        if n==0{s=&s[s.chars().next().unwrap().len_utf8()..];continue}
+        let key=s[..n].to_ascii_lowercase();s=s[n..].trim_start();
+        let mut value="";
+        if s.starts_with('='){
+            s=s[1..].trim_start();
+            if s.starts_with('"')||s.starts_with('\''){
+                let quote=s.as_bytes()[0] as char;s=&s[1..];let end=s.find(quote).unwrap_or(s.len());value=&s[..end];s=if end<s.len(){&s[end+1..]}else{""};
+            }else{let end=s.find(char::is_whitespace).unwrap_or(s.len());value=&s[..end];s=&s[end..];}
+        }
+        if key.len()<=128&&!out.iter().any(|(k,_)|k==&key){out.push((key,decode(value)));}
+    }out
 }
 fn tag_end(s: &str) -> Option<usize> {
     let mut quote = None;
@@ -57,14 +56,22 @@ impl Dom {
                 let closing = raw.starts_with('/'); let raw = raw.trim_start_matches('/').trim_start();
                 let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len()); let tag = raw[..n].to_ascii_lowercase();
                 if closing { if let Some(i) = stack.iter().rposition(|id| matches!(&d.nodes[*id].kind, Kind::Element { tag: t, .. } if t == &tag)) { if i > 0 { stack.truncate(i); } } continue; }
-                let mut node = element(&tag, attr(&raw[n..], "href"));
-                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected","onclick","list-style","http-equiv","content","viewbox","x","y","cx","cy","r","rx","ry","x1","y1","x2","y2","fill","stroke","stroke-width","points","opacity","d","transform"] {
-                    if let Some(value) = attr(&raw[n..], key) { node.attrs.push((key.into(),value)); }
+                // Close common optional end tags within the relevant HTML scope.
+                let close_tags:&[&str]=match tag.as_str(){"li"=>&["li"],"dt"|"dd"=>&["dt","dd"],"option"=>&["option"],"optgroup"=>&["option","optgroup"],"td"|"th"=>&["td","th"],"tr"=>&["td","th","tr"],"p"|"div"|"section"|"article"|"h1"|"h2"|"h3"|"ul"|"ol"|"table"|"form"=>&["p"],_=>&[]};
+                if !close_tags.is_empty(){
+                    let boundary:&[&str]=match tag.as_str(){"li"=>&["ul","ol"],"dt"|"dd"=>&["dl"],"option"|"optgroup"=>&["select"],"td"|"th"=>&["tr","table"],"tr"=>&["table"],_=>&["table","button","html"]};
+                    let mut hit=None;
+                    for pos in (1..stack.len()).rev(){let t=d.tag(stack[pos]);if boundary.contains(&t){break}if close_tags.contains(&t){hit=Some(pos);if !matches!(tag.as_str(),"tr"|"optgroup"){break}}}
+                    if let Some(pos)=hit{stack.truncate(pos);}
                 }
-                let id = d.add(parent,node);
+                let parent=*stack.last().unwrap();
+                let attrs=attributes(&raw[n..]);
+                let href=attrs.iter().find(|(k,_)|k=="href").map(|(_,v)|v.clone());
+                let mut node=element(&tag,href);node.attrs=attrs;
+                let id=d.add(parent,node);
                 if matches!(tag.as_str(), "script" | "style" | "title" | "textarea" | "xmp") {
                     let close = format!("</{}", tag);
-                    if let Some(pos) = s.as_bytes().windows(close.len()).position(|w| w.eq_ignore_ascii_case(close.as_bytes())) { d.add(id, Node { kind: Kind::Text(if tag=="style"||tag=="script"{s[..pos].into()}else{decode(&s[..pos])}), children: vec![], attrs: vec![], parent:None }); s = s[pos..].find('>').map(|j|&s[pos+j+1..]).unwrap_or(""); }
+                    if let Some(pos) = s.as_bytes().windows(close.len()).enumerate().find(|(i,w)|w.eq_ignore_ascii_case(close.as_bytes())&&s.as_bytes().get(i+close.len()).is_some_and(|c|c.is_ascii_whitespace()||*c==b'>'||*c==b'/')).map(|(i,_)|i) { d.add(id, Node { kind: Kind::Text(if tag=="style"||tag=="script"{s[..pos].into()}else{decode(&s[..pos])}), children: vec![], attrs: vec![], parent:None }); s = s[pos..].find('>').map(|j|&s[pos+j+1..]).unwrap_or(""); }
                     else { s = ""; } continue;
                 }
                 if !matches!(tag.as_str(), "area"|"base"|"br"|"col"|"embed"|"hr"|"img"|"input"|"link"|"meta"|"param"|"source"|"track"|"wbr") && !raw.ends_with('/') && stack.len() < 128 { stack.push(id); }
@@ -120,8 +127,21 @@ impl Dom {
         let mut s=String::new();collect(self,i,&mut s);s
     }
     pub fn set_attr(&mut self,i:usize,k:&str,v:&str){
+        if k=="href"{if let Kind::Element{href,..}=&mut self.nodes[i].kind{*href=Some(v.into());}}
         if let Some((_,value))=self.nodes[i].attrs.iter_mut().find(|(key,_)|key==k){*value=v.into()}else{self.nodes[i].attrs.push((k.into(),v.into()));}
     }
+    pub fn remove_attr(&mut self,i:usize,k:&str){
+        self.nodes[i].attrs.retain(|(key,_)|key!=k);
+        if k=="href"{if let Kind::Element{href,..}=&mut self.nodes[i].kind{*href=None;}}
+    }
+    pub fn select_options(&self,i:usize)->Vec<(String,String,bool)>{
+        let mut out=vec![];let mut stack=self.nodes[i].children.iter().rev().copied().collect::<Vec<_>>();
+        while let Some(k)=stack.pop(){if out.len()>=128{break}let n=&self.nodes[k];if n.attr("disabled").is_some(){continue}
+            if self.tag(k)=="option"{let label=self.text_content(k).trim().to_owned();let value=n.attr("value").unwrap_or(&label).to_owned();out.push((value,label,n.attr("selected").is_some()));}
+            else if self.tag(k)=="optgroup"{stack.extend(n.children.iter().rev().copied());}
+        }out
+    }
+    pub fn selector_matches(&self,i:usize,s:&str)->bool{css::selector_matches(self,i,s)}
     pub fn create_element(&mut self,tag:&str)->Result<usize,String>{
         let tag=tag.to_ascii_lowercase();
         if self.nodes.len()>=50_000||!matches!(tag.as_str(),"div"|"span"|"p"|"h1"|"h2"|"h3"|"ul"|"ol"|"li"|"button"|"strong"|"em"|"section"|"article"){return Err("unsupported tag or DOM limit".into())}
@@ -163,12 +183,13 @@ pub struct BoxSpec{pub id:usize,pub style:Style}
 pub struct Block {
     pub text:String, pub style:Style, pub link:Option<String>, pub image:Option<String>, pub new_line:bool, pub control:Option<usize>, pub event:Option<usize>,pub boxes:Vec<BoxSpec>,pub cell_width:Option<f32>,pub cell_gap:f32
 }
-pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
+pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{layout_for(dom,external,400.)}
+pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
     let mut rules=Vec::new();
-    for sheet in external { css::parse(sheet,&mut rules); }
+    for sheet in external { css::parse_for(sheet,&mut rules,viewport); }
     for n in &dom.nodes {
         if matches!(&n.kind, Kind::Element{tag,..} if tag=="style"){
-            for c in &n.children { if let Kind::Text(t)=&dom.nodes[*c].kind {css::parse(t,&mut rules);} }
+            for c in &n.children { if let Kind::Text(t)=&dom.nodes[*c].kind {css::parse_for(t,&mut rules,viewport);} }
         }
     }
     fn walk(d:&Dom,i:usize,mut st:Style,link:Option<String>,rules:&[css::Rule],out:&mut Vec<Block>,nl:&mut bool) {
@@ -196,7 +217,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                 css::apply(d,i,rules,&mut st);
                 if let Some(a)=n.attr("align"){if matches!(a,"left"|"center"|"right"){st.align=Some(a.into());}}
                 if tag=="center"{st.align=Some("center".into());block=true;}
-                if n.attr("style").is_some(){css::declarations(n.attr("style").unwrap_or(""),&mut st);}
+
                 match st.display.as_deref(){Some("none")=>return,Some("block"|"flex"|"grid")=>block=true,Some("inline"|"inline-block")=>block=false,_=>{}}
                 if st.hidden{return}
                 if block{*nl=true;}
@@ -288,6 +309,16 @@ mod tests{
         assert_eq!(b[0].boxes[0].style.border_width,2.);assert_eq!(b[0].boxes[0].style.width_percent,Some(80.));
         assert_eq!(b[2].cell_width,Some(0.5));assert!(!b[3].new_line);
     }
+    #[test] fn optional_tags_and_attributes(){
+        let d=Dom::parse("<ul><li data-x='a'>A<li>B</ul><select><option value=a>A<option value=b selected>B</select><p>one<div>two</div>");
+        let items:Vec<_>=d.nodes.iter().enumerate().filter(|(i,_)|d.tag(*i)=="li").collect();assert_eq!(items[0].1.parent,items[1].1.parent);assert_eq!(items[0].1.attr("data-x"),Some("a"));
+        let select=(0..d.nodes.len()).find(|&i|d.tag(i)=="select").unwrap();assert_eq!(d.select_options(select)[1],("b".into(),"B".into(),true));
+    }
+    #[test] fn responsive_and_selectors(){
+        let d=Dom::parse("<style>p[data-x='a']:first-child{color:red} p + p{color:blue}@media (max-width: 500px){p[data-x]{font-size:24px}}</style><div><p data-x='a'>A</p><p>B</p></div>");
+        let m=layout_for(&d,&[],400.);let w=layout_for(&d,&[],800.);assert_eq!(m[0].style.color,Some([255,0,0]));assert_eq!(m[1].style.color,Some([0,0,255]));assert_eq!(m[0].style.size,24.);assert_eq!(w[0].style.size,16.);
+    }
+    #[test] fn important(){let d=Dom::parse("<style>p{color:red!important}</style><p style='color:blue'>X</p>");assert_eq!(layout(&d,&[])[0].style.color,Some([255,0,0]));}
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");
         assert_eq!(layout(&d,&[])[0].style.color,Some([0,128,0]));

@@ -1,4 +1,4 @@
-# Rowser 0.8.0
+# Rowser 0.9.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,4 +8,11 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.8-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.9-android-arm64.
+
+## 0.9 — compatibility
+- HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
+- CSS: attribute selectors, adjacent/general siblings, selected structural pseudo-classes, simple width media queries and !important cascade. Viewport-aware reflow; images hidden at initial load may need reload after resize. CSS remains a subset.
+- JS: shared selector matcher, document readyState/documentElement, named or anonymous function callbacks (no closures), simplified DOMContentLoaded called immediately after parsing, basic string methods and array join, attribute changes, multiple declarations. Existing limits remain. No full ECMAScript, Promise or Fetch API.
+- GET forms: single select, checkbox, multiline textarea; no password/file submission. Standard Android keyboard remains.
+- JS Lab 5 tests CSS media and new syntax. Google compatibility is not guaranteed. No embedded ready-made browser/JS engine. All newly written application modules are Rust.
