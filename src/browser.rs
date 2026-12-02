@@ -182,13 +182,22 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
     }
     let resource_client=make_client(false)?;
     let mut styles=vec![];
-    let mut seen_styles=std::collections::HashSet::new();
+    let mut style_cache:HashMap<Url,Option<String>>=HashMap::new();
     for h in d.stylesheets(){
-        if Instant::now()>=deadline{break}
         if let Some(mut u)=resolve(&base,&h){
-            u.set_fragment(None);if !seen_styles.insert(u.clone()){continue}
+            u.set_fragment(None);
+            if let Some(cached)=style_cache.get(&u){
+                // Repeated links still participate in the cascade at their own source position.
+                if let Some(text)=cached{styles.push(text.clone());}
+                continue
+            }
             let Some(timeout)=remaining_timeout(deadline,Duration::from_secs(3))else{break};
-            if let Ok((_,ct,b))=download(&resource_client,u,250_000,timeout){if mime_type(&ct)=="text/css"{let (text,_,_)=document_encoding(&b,&ct,false).decode(&b);styles.push(text.into_owned())}}
+            let text=download(&resource_client,u.clone(),250_000,timeout).ok().and_then(|(_,ct,b)|{
+                if mime_type(&ct)!="text/css"{return None}
+                let (text,_,_)=document_encoding(&b,&ct,false).decode(&b);Some(text.into_owned())
+            });
+            if let Some(css)=&text{styles.push(css.clone());}
+            style_cache.insert(u,text);
         }
     }
     let blocks=crate::engine::layout_for(&d,&styles,viewport);let mut pictures=HashMap::new();

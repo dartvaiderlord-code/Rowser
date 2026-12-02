@@ -82,7 +82,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --lib real_site_smoke -- --ignored --nocapture --test-threads=1 | tee /tmp/rowser-live-smoke.log
-          { echo '### Real site smoke (not a full compatibility certification)'; echo '~~~'; grep '^ROWSER_SMOKE ' /tmp/rowser-live-smoke.log || true; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '### Real site smoke (not a full compatibility certification)'; echo '~~~'; grep -o 'ROWSER_SMOKE .*' /tmp/rowser-live-smoke.log || true; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
