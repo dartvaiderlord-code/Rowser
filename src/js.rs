@@ -44,7 +44,7 @@ impl Val{
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
 }
 #[derive(Clone)]
-struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>}
+struct Function{params:Vec<String>,body:Vec<Token>,environment:Option<usize>,arrow:bool,prototype:Option<usize>}
 #[derive(Clone)]
 struct Environment{vars:HashMap<String,Val>,parent:Option<usize>,captured:bool}
 #[derive(Clone)]
@@ -69,7 +69,7 @@ pub struct FetchResponse{pub status:u16,pub url:String,pub body:String}
 #[derive(Clone)]
 struct ResponseRecord{data:FetchResponse,used:bool}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>,thrown:Option<Val>,prototypes:HashMap<usize,usize>,nonenumerable:HashMap<usize,std::collections::HashSet<String>>}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow,in_function:bool}
@@ -82,6 +82,7 @@ impl<'a> Parser<'a>{
     }
     fn lookup(&self,name:&str)->R<Val>{
         if let Some(i)=self.binding(name){return self.vm.environments[i].as_ref().and_then(|e|e.vars.get(name)).cloned().ok_or("invalid binding".into())}
+        if name=="this"{return Ok(Val::Undefined)}
         self.vm.vars.get(name).cloned().or_else(||self.vm.functions.contains_key(name).then(||Val::Function(name.into()))).ok_or_else(||format!("unknown variable: {name}"))
     }
     fn assign(&mut self,name:String,v:Val,declare:bool)->R<()>{
@@ -94,7 +95,7 @@ impl<'a> Parser<'a>{
         if self.vm.functions.len()>=64{return Err("function limit".into())}
         let n=self.vm.next_callback;self.vm.next_callback=n.checked_add(1).ok_or("callback ID limit")?;let name=format!("$callback{n}");
         if let Some(i)=self.locals{self.vm.environments[i].as_mut().ok_or("invalid environment")?.captured=true;}
-        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals});Ok(name)
+        self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals,arrow:false,prototype:None});Ok(name)
     }
     fn params(&mut self)->R<Vec<String>>{
         self.expect('(')?;let mut params=vec![];
@@ -165,9 +166,14 @@ impl<'a> Parser<'a>{
         match name{"Error"|"TypeError"|"RangeError"=>self.error_value(name,args),"String"=>Ok(Val::Text(first.text())),"Number"=>Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>Ok(Val::Bool(first.truth())),_=>Err("unknown function".into())}
     }
     fn call_function(&mut self,name:&str,args:Vec<Val>)->R<Val>{
+        self.invoke(name,args,Val::Undefined,false)
+    }
+    fn invoke(&mut self,name:&str,args:Vec<Val>,receiver:Val,constructing:bool)->R<Val>{
         self.tick()?;if self.depth>=20{return Err("call depth".into())}
         let f=self.vm.functions.get(name).cloned().ok_or("unknown function")?;
-        let vars=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
+        if f.prototype.is_some()&&!constructing{return Err("class constructor requires new".into())}
+        let mut vars:HashMap<String,Val>=f.params.into_iter().enumerate().map(|(i,k)|(k,args.get(i).cloned().unwrap_or(Val::Undefined))).collect();
+        if !f.arrow{vars.insert("this".into(),receiver);}
         let env=Environment{vars,parent:f.environment,captured:false};
         let locals=if let Some(i)=self.vm.environments.iter().position(Option::is_none){self.vm.environments[i]=Some(env);i}else{
             if self.vm.environments.len()>=128{return Err("environment limit".into())}
@@ -291,7 +297,7 @@ impl<'a> Parser<'a>{
             },
             (Val::Node(i),"isConnected")=>Ok(Val::Bool(self.dom.connected(i))),
             (Val::Node(i),"value")=>Ok(Val::Text(self.dom.nodes[i].attr("value").unwrap_or("").into())),
-            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(v @ (Val::Array(_)|Val::Object(_)),k)=>self.vm.collection_get(&v,k),_=>Err("unsupported property".into())}
+            (Val::Text(s),"length")=>Ok(Val::Num(s.encode_utf16().count() as f64)),(v @ (Val::Array(_)|Val::Object(_)|Val::Function(_)),k)=>self.vm.collection_get(&v,k),_=>Err("unsupported property".into())}
     }
     fn method(&mut self,v:Val,key:&str,a:Vec<Val>)->R<Val>{
         let first=a.first().map(Val::text).unwrap_or_default();
@@ -365,7 +371,11 @@ impl<'a> Parser<'a>{
                 for (i,v) in items.iter().enumerate(){let t=if matches!(v,Val::Null|Val::Undefined){String::new()}else{v.text()};if out.len()+t.len()+sep.len()>16384{return Err("string limit".into())}if i>0{out.push_str(&sep)}out.push_str(&t)}Ok(Val::Text(out))
             },
             Val::Object(id)=>{
-                let Some(Val::Function(name))=self.vm.object(id)?.get(key).cloned()else{return Err("unsupported object method".into())};self.call_function(&name,a)
+                if key=="hasOwnProperty"{
+                    return Ok(Val::Bool(self.vm.object(id)?.contains_key(&first)))
+                }
+                let Some(Val::Function(name))=self.vm.property_value(id,key)?else{return Err("unsupported object method".into())};
+                self.invoke(&name,a,Val::Object(id),false)
             },
             Val::Node(i) if matches!(key,"querySelector"|"querySelectorAll"|"getElementsByTagName"|"getElementsByClassName")=>self.element_query(i,key,&first),
             Val::Node(i) if key=="closest"=>{
@@ -395,6 +405,21 @@ impl<'a> Parser<'a>{
     }
     fn builtin(&mut self,namespace:&str,depth:usize)->R<Val>{
         let method=self.property()?;let args=self.args(depth)?;
+        if namespace=="Object"{
+            match (method.as_str(),args.as_slice()){
+                ("create",[proto])=>{
+                    let p=self.vm.prototype_argument(proto)?;
+                    let v=self.vm.new_object(HashMap::new())?;
+                    if let Val::Object(id)=v{self.vm.set_prototype(id,p)?;return Ok(Val::Object(id))}
+                    return Err("invalid object allocation".into())
+                },
+                ("getPrototypeOf",[Val::Object(id)])=>{self.vm.object(*id)?;return Ok(self.vm.prototypes.get(id).copied().map(Val::Object).unwrap_or(Val::Null))},
+                ("setPrototypeOf",[Val::Object(id),proto])=>{let p=self.vm.prototype_argument(proto)?;self.vm.set_prototype(*id,p)?;return Ok(Val::Object(*id))},
+                ("hasOwn",[Val::Object(id),key])=>return Ok(Val::Bool(self.vm.object(*id)?.contains_key(&key.text()))),
+                ("hasOwn",[Val::Array(id),key])=>{let a=self.vm.array(*id)?;let k=key.text();return Ok(Val::Bool(k=="length"||Runtime::array_index(&k).is_some_and(|i|i<a.len())))},
+                _=>{}
+            }
+        }
         if args.len()!=1{return Err("builtin requires exactly one argument".into())}
         let v=&args[0];
         match (namespace,method.as_str()){
@@ -403,7 +428,7 @@ impl<'a> Parser<'a>{
             ("Array","isArray")=>Ok(Val::Bool(matches!(v,Val::Array(_)))),
             ("Object","keys"|"values"|"entries")=>{
                 let pairs:Vec<(String,Val)>=match v{
-                    Val::Object(id)=>{let o=self.vm.object(*id)?;let mut keys:Vec<_>=o.keys().collect();keys.sort();keys.into_iter().map(|k|(k.clone(),o[k].clone())).collect()},
+                    Val::Object(id)=>{let o=self.vm.object(*id)?;let mut keys:Vec<_>=o.keys().filter(|k|self.vm.enumerable(*id,k)).collect();keys.sort();keys.into_iter().map(|k|(k.clone(),o[k].clone())).collect()},
                     Val::Array(id)=>self.vm.array(*id)?.iter().enumerate().map(|(i,v)|(i.to_string(),v.clone())).collect(),
                     _=>return Err("unsupported Object input".into())
                 };
@@ -414,9 +439,9 @@ impl<'a> Parser<'a>{
     }
     fn primary(&mut self,depth:usize)->R<Val>{
         if depth>32{return Err("expression depth".into())}self.tick()?;
-        let mut v=if let Some((params,end))=self.arrow_header(){self.pos=end;let body=self.arrow_body(depth)?;Val::Function(self.register_function(params,body)?)}else{match self.next(){
+        let mut v=if let Some((params,end))=self.arrow_header(){self.pos=end;let body=self.arrow_body(depth)?;let name=self.register_function(params,body)?;self.vm.functions.get_mut(&name).ok_or("unknown function")?.arrow=true;Val::Function(name)}else{match self.next(){
             Token::Str(v)=>Val::Text(v),Token::Num(v)=>Val::Num(v),
-            Token::Id(s)=>match s.as_str(){"new"=>{let name=self.id()?;if !matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){return Err("unsupported constructor".into())}let args=self.args(depth)?;self.error_value(&name,args)?},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
+            Token::Id(s)=>match s.as_str(){"new"=>{let name=self.id()?;let args=self.args(depth)?;if matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){self.error_value(&name,args)?}else{self.construct(&name,args)?}},"function"=>{let params=self.params()?;let body=self.capture('{','}')?;Val::Function(self.register_function(params,body)?)},"Promise"=>self.promise_static(depth)?,"JSON"|"Object"|"Array"=>self.builtin(&s,depth)?,"Math"=>{let key=self.property()?;if key=="PI"{Val::Num(std::f64::consts::PI)}else{let a=self.args(depth)?;let n=a.first().ok_or("argument expected")?.number()?;Val::Num(match key.as_str(){"abs"=>n.abs(),"floor"=>n.floor(),"ceil"=>n.ceil(),"round"=>(n+0.5).floor(),"sqrt"=>n.sqrt(),"pow"=>n.powf(a.get(1).ok_or("argument expected")?.number()?),"min"=>a.iter().try_fold(f64::INFINITY,|acc,v|Ok::<f64,String>(acc.min(v.number()?)))?,"max"=>a.iter().try_fold(f64::NEG_INFINITY,|acc,v|Ok::<f64,String>(acc.max(v.number()?)))?,_=>return Err("unsupported Math function".into())})}},"true"=>Val::Bool(true),"false"=>Val::Bool(false),"null"=>Val::Null,"undefined"=>Val::Undefined,"NaN"=>Val::Num(f64::NAN),"typeof"=>{if let Token::Id(name)=self.peek().clone(){let simple=!matches!(self.ts.get(self.pos+1),Some(Token::P('.'|'['|'(')));if simple&&!matches!(name.as_str(),"true"|"false"|"null"|"undefined"|"NaN"|"document"|"Math"|"typeof")&&self.lookup(&name).is_err(){self.next();Val::Text(if self.vm.functions.contains_key(&name)||name=="fetch"&&self.vm.fetch_enabled{"function"}else{"undefined"}.into())}else{Val::Text(self.primary(depth+1)?.type_name().into())}}else{Val::Text(self.primary(depth+1)?.type_name().into())}},"document"=>self.document(depth)?,_=>if self.peek()==&Token::P('('){let a=self.args(depth)?;self.call(&s,a)?}else{self.lookup(&s)?}},
             Token::P('(')=>{let v=self.expr(depth+1,0)?;self.expect(')')?;v},
             Token::P('-')=>Val::Num(-self.primary(depth+1)?.number()?),
             Token::P('!')=>Val::Bool(!self.primary(depth+1)?.truth()),
@@ -432,6 +457,7 @@ impl<'a> Parser<'a>{
     }
     fn precedence(t:&Token)->Option<(String,u8)>{
         match t{
+            Token::Id(s) if s=="instanceof"=>Some((s.clone(),4)),
             Token::Op(s)=>Some((s.clone(),match s.as_str(){"||"|"??"=>1,"&&"=>2,"=="|"==="|"!="|"!=="=>3,"<"|">"|"<="|">="=>4,_=>return None})),
             Token::P(c @ ('+'|'-'))=>Some((c.to_string(),5)),
             Token::P(c @ ('*'|'/'|'%'))=>Some((c.to_string(),6)),_=>None
@@ -443,7 +469,7 @@ impl<'a> Parser<'a>{
         if let Some((_,end))=self.arrow_header(){self.pos=end;self.arrow_body(depth)?;return Ok(())}
         match self.next(){
             Token::Id(s) if s=="function"=>{self.params()?;self.capture('{','}')?;},
-            Token::Id(s) if s=="new"=>{let name=self.id()?;if !matches!(name.as_str(),"Error"|"TypeError"|"RangeError"){return Err("unsupported constructor".into())}self.expect('(')?;if !self.eat(')'){self.skip_expr(depth+1,0)?;self.expect(')')?;}},
+            Token::Id(s) if s=="new"=>{self.id()?;self.expect('(')?;if !self.eat(')'){loop{self.skip_expr(depth+1,0)?;if self.eat(')'){break}self.expect(',')?;}}},
             Token::Id(s) if s=="typeof"=>self.skip_primary(depth+1)?,
             Token::Id(_)|Token::Str(_)|Token::Num(_)=>{},
             Token::P(c @ ('-'|'!'))=>{let _=c;self.skip_primary(depth+1)?;},
@@ -490,7 +516,7 @@ impl<'a> Parser<'a>{
             if matches!(op.as_str(),"&&"|"||"|"??"){
                 let skip=match op.as_str(){"&&"=>!lhs.truth(),"||"=>lhs.truth(),_=>!matches!(&lhs,Val::Null|Val::Undefined)};
                 if skip{self.skip_expr(depth+1,prec+1)?;}else{lhs=self.expr(depth+1,prec+1)?;}
-            }else{let rhs=self.expr(depth+1,prec+1)?;lhs=Self::binary(&op,lhs,rhs)?;}
+            }else{let rhs=self.expr(depth+1,prec+1)?;lhs=if op=="instanceof"{Val::Bool(self.vm.instance_of(&lhs,&rhs)?)}else{Self::binary(&op,lhs,rhs)?};}
         }
         if min==0&&self.eat('?'){
             if lhs.truth(){let yes=self.expr(depth+1,0)?;self.expect(':')?;self.skip_expr(depth+1,0)?;lhs=yes;}
@@ -582,10 +608,56 @@ impl<'a> Parser<'a>{
         let message=args.first().filter(|v|!matches!(v,Val::Undefined)).map(Val::text).unwrap_or_default();
         self.vm.new_object(HashMap::from([("name".into(),Val::Text(name.into())),("message".into(),Val::Text(message))]))
     }
+    fn construct(&mut self,name:&str,args:Vec<Val>)->R<Val>{
+        let Val::Function(function)=self.lookup(name)?else{return Err("constructor expected".into())};
+        let prototype=self.vm.functions.get(&function).and_then(|f|f.prototype).ok_or("only class constructors are supported")?;
+        let Val::Object(id)=self.vm.new_object(HashMap::new())?else{return Err("invalid instance allocation".into())};
+        self.vm.set_prototype(id,Some(prototype))?;
+        let value=self.invoke(&function,args,Val::Object(id),true)?;
+        if matches!(value,Val::Object(_)|Val::Array(_)|Val::Function(_)|Val::Promise(_)|Val::Node(_)|Val::Response(_)){Ok(value)}else{Ok(Val::Object(id))}
+    }
+    fn class_statement(&mut self)->R<()>{
+        let name=self.id()?;
+        if name.starts_with("$callback")||matches!(name.as_str(),"this"|"Object"|"Array"|"Promise"|"JSON"|"Error"|"TypeError"|"RangeError"){return Err("reserved class name".into())}
+        let inherited=if self.peek()==&Token::Id("extends".into()){
+            self.next();let base=self.id()?;
+            let Val::Function(id)=self.lookup(&base)?else{return Err("base class expected".into())};
+            let f=self.vm.functions.get(&id).cloned().ok_or("unknown base class")?;
+            if f.prototype.is_none(){return Err("base class expected".into())}Some(f)
+        }else{None};
+        self.expect('{')?;
+        let Val::Object(proto)=self.vm.new_object(HashMap::new())?else{return Err("invalid class prototype".into())};
+        if let Some(f)=&inherited{self.vm.set_prototype(proto,f.prototype)?;}
+        let mut constructor=None;let mut count=0;
+        while !self.eat('}'){
+            self.tick()?;count+=1;if count>24{return Err("class method limit".into())}
+            let method=self.id()?;
+            let params=self.params()?;
+            if params.iter().any(|p|p=="this"){return Err("invalid class parameter".into())}
+            let body=self.capture('{','}')?;
+            if method=="constructor"{
+                if constructor.is_some(){return Err("duplicate constructor".into())}
+                if inherited.is_some(){return Err("derived constructors and super are not supported".into())}
+                constructor=Some(self.register_function(params,body)?);
+            }else{
+                let id=self.register_function(params,body)?;
+                self.vm.define_hidden(proto,method,Val::Function(id))?;
+            }
+        }
+        let id=if let Some(id)=constructor{id}else if let Some(base)=inherited{
+            let id=self.register_function(vec![],vec![Token::End])?;
+            // A default derived constructor delegates to the base body and scope.
+            self.vm.functions.insert(id.clone(),base);id
+        }else{self.register_function(vec![],vec![Token::End])?};
+        self.vm.functions.get_mut(&id).ok_or("unknown constructor")?.prototype=Some(proto);
+        self.vm.define_hidden(proto,"constructor".into(),Val::Function(id.clone()))?;
+        self.assign(name,Val::Function(id),true)
+    }
     fn statement(&mut self)->R<()>{
         if self.eat(';'){return Ok(())}
         let head=self.id()?;
-        if head=="try"{self.try_statement()?;return Ok(())}
+        if head=="class"{self.class_statement()?;return Ok(())}
+        else if head=="try"{self.try_statement()?;return Ok(())}
         else if head=="throw"{let value=self.expr(0,0)?;if self.peek()!=&Token::End{self.expect(';')?;}return self.raise(value)}
         else if head=="function"{
             let name=self.id()?;self.expect('(')?;let mut params=vec![];
@@ -593,7 +665,7 @@ impl<'a> Parser<'a>{
             let body=self.capture('{','}')?;if self.vm.functions.len()>=64&&!self.vm.functions.contains_key(&name){return Err("function limit".into())}
             if name.starts_with("$callback"){return Err("reserved function name".into())}
             if self.locals.is_some(){let id=self.register_function(params,body)?;self.assign(name,Val::Function(id),true)?;}
-            else{self.vm.functions.insert(name,Function{params,body,environment:None});}return Ok(())
+            else{self.vm.functions.insert(name,Function{params,body,environment:None,arrow:false,prototype:None});}return Ok(())
         }else if head=="for"{
             let (init,test,update)=self.for_parts()?;let body=self.capture('{','}')?;
             self.block(init)?;
@@ -642,9 +714,9 @@ impl<'a> Parser<'a>{
             self.pos-=1;self.expr(0,0)?;
         }else if self.peek()==&Token::P('('){
             let args=self.args(0)?;self.call(&head,args)?;
-        }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_))){
+        }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_)|Val::Function(_))){
             self.collection_statement(&head)?;
-        }else if head=="Promise"||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_))){
+        }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_))){
             self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
@@ -697,10 +769,46 @@ impl Runtime{
     fn array_index(key:&str)->Option<usize>{
         let n=key.parse::<usize>().ok()?;if n.to_string()==key{Some(n)}else{None}
     }
+    fn prototype_argument(&self,v:&Val)->R<Option<usize>>{
+        match v{Val::Null=>Ok(None),Val::Object(id)=>{self.object(*id)?;Ok(Some(*id))},_=>Err("prototype must be object or null".into())}
+    }
+    fn set_prototype(&mut self,id:usize,parent:Option<usize>)->R<()>{
+        self.object(id)?;
+        let mut at=parent;let mut depth=0;
+        while let Some(p)=at{
+            self.object(p)?;
+            if p==id||depth>=32{return Err("prototype cycle or depth limit".into())}
+            at=self.prototypes.get(&p).copied();depth+=1;
+        }
+        if let Some(p)=parent{self.prototypes.insert(id,p);}else{self.prototypes.remove(&id);}Ok(())
+    }
+    fn property_value(&self,id:usize,key:&str)->R<Option<Val>>{
+        let mut at=Some(id);
+        for _ in 0..33{
+            let Some(i)=at else{return Ok(None)};
+            if let Some(v)=self.object(i)?.get(key){return Ok(Some(v.clone()))}
+            at=self.prototypes.get(&i).copied();
+        }
+        if at.is_none(){Ok(None)}else{Err("prototype depth limit".into())}
+    }
+    fn enumerable(&self,id:usize,key:&str)->bool{!self.nonenumerable.get(&id).is_some_and(|keys|keys.contains(key))}
+    fn define_hidden(&mut self,id:usize,key:String,value:Val)->R<()>{
+        self.collection_set(&Val::Object(id),&key,value)?;
+        self.nonenumerable.entry(id).or_default().insert(key);Ok(())
+    }
+    fn instance_of(&self,value:&Val,constructor:&Val)->R<bool>{
+        let Val::Function(name)=constructor else{return Err("instanceof requires class".into())};
+        let proto=self.functions.get(name).and_then(|f|f.prototype).ok_or("instanceof requires class")?;
+        let Val::Object(id)=value else{return Ok(false)};
+        let mut at=self.prototypes.get(id).copied();
+        for _ in 0..32{let Some(i)=at else{return Ok(false)};if i==proto{return Ok(true)}at=self.prototypes.get(&i).copied();}
+        if at.is_none(){Ok(false)}else{Err("prototype depth limit".into())}
+    }
     fn collection_get(&self,v:&Val,key:&str)->R<Val>{
         match v{
             Val::Array(id)=>{let a=self.array(*id)?;if key=="length"{Ok(Val::Num(a.len() as f64))}else{Ok(Self::array_index(key).and_then(|i|a.get(i)).cloned().unwrap_or(Val::Undefined))}},
-            Val::Object(id)=>Ok(self.object(*id)?.get(key).cloned().unwrap_or(Val::Undefined)),
+            Val::Object(id)=>Ok(self.property_value(*id,key)?.unwrap_or(Val::Undefined)),
+            Val::Function(name) if key=="prototype"=>Ok(self.functions.get(name).and_then(|f|f.prototype).map(Val::Object).unwrap_or(Val::Undefined)),
             _=>Err("collection expected".into())
         }
     }
@@ -1194,6 +1302,28 @@ mod tests{
             assert!(vm.run(&mut d,code).is_err(),"{code}");assert_eq!(vm.vars.get("n"),Some(&Val::Num(1.)));assert!(vm.thrown.is_none());
         }
         assert!(vm.run(&mut d,"document.getElementById('out').textContent='changed';throw 0;").is_err());assert_eq!(d.text_content(1),"old");
+    }
+    #[test] fn prototype_lookup_own_keys_and_cycles(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let p={n:2};let o=Object.create(p);let inherited=o.n;let own=Object.hasOwn(o,'n');o.n=4;let keys=Object.keys(o).join(',');let parent=Object.getPrototypeOf(o)===p;let direct=o.hasOwnProperty('n');").unwrap();
+        assert_eq!(vm.vars.get("inherited"),Some(&Val::Num(2.)));assert_eq!(vm.vars.get("own"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("keys"),Some(&Val::Text("n".into())));assert_eq!(vm.vars.get("parent"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("direct"),Some(&Val::Bool(true)));
+        assert!(vm.run(&mut d,"p.n=9;Object.setPrototypeOf(p,o);").is_err());
+        vm.run(&mut d,"let saved=p.n;Object.setPrototypeOf(o,null);let detached=Object.getPrototypeOf(o)===null;").unwrap();
+        assert_eq!(vm.vars.get("saved"),Some(&Val::Num(2.)));assert_eq!(vm.vars.get("detached"),Some(&Val::Bool(true)));
+    }
+    #[test] fn class_methods_and_inheritance(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"class Counter{constructor(n){this.n=n;}add(x){this.n+=x;return this.n;}read(){return this.n;}}class Child extends Counter{double(){return this.read()*2;}}let c=new Child(5);let a=c.add(2);let b=c.double();let kind=c instanceof Counter&&c instanceof Child;let keys=Object.keys(c).join(',');let protoKeys=Object.keys(Counter.prototype).length;let serialized=JSON.stringify(c);").unwrap();
+        assert_eq!(vm.vars.get("a"),Some(&Val::Num(7.)));assert_eq!(vm.vars.get("b"),Some(&Val::Num(14.)));assert_eq!(vm.vars.get("kind"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("keys"),Some(&Val::Text("n".into())));assert_eq!(vm.vars.get("protoKeys"),Some(&Val::Num(0.)));assert_eq!(vm.vars.get("serialized"),Some(&Val::Text("{\"n\":7}".into())));
+        vm.run(&mut d,"let again=c.add(3);").unwrap();assert_eq!(vm.vars.get("again"),Some(&Val::Num(10.)));
+        assert!(vm.run(&mut d,"Counter(1);").is_err());
+        assert!(vm.run(&mut d,"class Unsupported extends Counter{constructor(){super(1);}}").is_err());
+    }
+    #[test] fn lexical_this_and_prototype_gc(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"class Box{constructor(n){this.n=n;}reader(){return ()=>this.n;}}let box=new Box(8);let read=box.reader();box=null;Box=null;").unwrap();
+        vm.run(&mut d,"let result=read();").unwrap();assert_eq!(vm.vars.get("result"),Some(&Val::Num(8.)));assert!(!vm.prototypes.is_empty());
+        vm.run(&mut d,"read=null;").unwrap();assert!(vm.objects.is_empty());assert!(vm.functions.is_empty());assert!(vm.prototypes.is_empty());assert!(vm.nonenumerable.is_empty());
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

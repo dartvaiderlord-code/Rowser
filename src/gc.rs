@@ -57,14 +57,14 @@ impl Runtime{
             if !marked.insert(m.clone()){continue}
             match m{
                 Mark::Array(id)=>if let Some(a)=self.arrays.get(&id){for v in a.iter(){value(v,&mut work);}},
-                Mark::Object(id)=>if let Some(o)=self.objects.get(&id){for v in o.values(){value(v,&mut work);}},
+                Mark::Object(id)=>if let Some(o)=self.objects.get(&id){for v in o.values(){value(v,&mut work);}if let Some(&p)=self.prototypes.get(&id){work.push(Mark::Object(p));}},
                 Mark::Promise(id)=>if let Some(p)=self.promises.get(&id){
                     if let Some(r)=&p.result{result(r,&mut work);}
                     for r in &p.waiting{reaction(r,&mut work);}
                     if let Some(a)=&p.aggregate{for v in a.values.iter().flatten(){value(v,&mut work);}}
                 },
                 Mark::Function(name)=>if let Some(f)=self.functions.get(&name){
-                    if let Some(id)=f.environment{work.push(Mark::Environment(id));}
+                    if let Some(id)=f.environment{work.push(Mark::Environment(id));}if let Some(id)=f.prototype{work.push(Mark::Object(id));}
                     // Preserve direct references to generated callback IDs in reachable code.
                     for token in &f.body{if let Token::Id(name)=token{if name.starts_with("$callback"){work.push(Mark::Function(name.clone()));}}}
                 },
@@ -76,6 +76,8 @@ impl Runtime{
         }
         self.arrays.retain(|&id,_|marked.contains(&Mark::Array(id)));
         self.objects.retain(|&id,_|marked.contains(&Mark::Object(id)));
+        self.prototypes.retain(|&id,_|marked.contains(&Mark::Object(id)));
+        self.nonenumerable.retain(|&id,_|marked.contains(&Mark::Object(id)));
         self.promises.retain(|&id,_|marked.contains(&Mark::Promise(id)));
         self.functions.retain(|name,_|marked.contains(&Mark::Function(name.clone())));
         for (id,env) in self.environments.iter_mut().enumerate(){if !marked.contains(&Mark::Environment(id)){*env=None;}}

@@ -71,7 +71,7 @@ fn write(out:&mut String,v:&Val,depth:usize,count:&mut usize,vm:&Runtime,active:
         Val::Promise(_)|Val::Response(_)=>push(out,"{}"),
         Val::Array(id)=>{let tag=(false,*id);if active.contains(&tag){return Err("cyclic JSON".into())}active.push(tag);let a=vm.array(*id)?;push(out,"[")?;for (i,v) in a.iter().enumerate(){if i>0{push(out,",")?;}write(out,v,depth+1,count,vm,active)?;}active.pop();push(out,"]")},
         Val::Object(id)=>{let tag=(true,*id);if active.contains(&tag){return Err("cyclic JSON".into())}active.push(tag);let a=vm.object(*id)?;push(out,"{")?;let mut keys:Vec<_>=a.keys().collect();keys.sort();let mut first=true;
-            for k in keys{let v=&a[k];if matches!(v,Val::Undefined|Val::Function(_)){continue}if !first{push(out,",")?;}first=false;quote(out,k)?;push(out,":")?;write(out,v,depth+1,count,vm,active)?;}active.pop();push(out,"}")}
+            for k in keys{let v=&a[k];if !vm.enumerable(*id,k)||matches!(v,Val::Undefined|Val::Function(_)){continue}if !first{push(out,",")?;}first=false;quote(out,k)?;push(out,":")?;write(out,v,depth+1,count,vm,active)?;}active.pop();push(out,"}")}
     }
 }
 pub(super) fn stringify(v:&Val,vm:&Runtime)->R<Val>{
