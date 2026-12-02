@@ -109,6 +109,26 @@ impl Dom {
         }
         d
     }
+    /// Plain-text resources must never be interpreted as HTML or scripts.
+    pub fn plain_text(text:&str)->Self{
+        let mut d=Self{nodes:vec![element("#document",None)].into()};
+        let pre=d.add(0,element("pre",None));
+        // Bound widget size while preserving literal text, including markup and entities.
+        let mut end=text.len().min(128*1024);
+        while !text.is_char_boundary(end){end-=1;}
+        let mut remaining=&text[..end];
+        while !remaining.is_empty(){
+            let mut cut=remaining.len().min(8192);
+            while !remaining.is_char_boundary(cut){cut-=1;}
+            if cut<remaining.len(){
+                if let Some(i)=remaining[..cut].rfind('\n'){if i>0{cut=i+1;}}
+            }
+            d.add(pre,Node{kind:Kind::Text(remaining[..cut].into()),children:vec![],attrs:vec![],parent:None});
+            remaining=&remaining[cut..];
+        }
+        if end<text.len(){d.add(pre,Node{kind:Kind::Text("\n[Rowser: text display truncated]".into()),children:vec![],attrs:vec![],parent:None});}
+        d
+    }
     pub fn title(&self) -> String {
         self.document_order().into_iter().filter_map(|i|self.nodes.get(i)).find_map(|n| match &n.kind { Kind::Element { tag, .. } if tag == "title" => Some(n.children.iter().filter_map(|i| match &self.nodes[*i].kind { Kind::Text(t) => Some(t.as_str()), _ => None }).collect::<Vec<_>>().join(" ")), _ => None }).unwrap_or_default()
     }
@@ -514,5 +534,22 @@ mod arena_tests{
         assert!(d.shares_nodes(&original));assert_eq!(d.revision(),revision);
         d.set_text(1,"after").unwrap();assert!(!d.shares_nodes(&original));assert_ne!(d.revision(),revision);
         assert_eq!(original.text_content(1),"before");assert_eq!(d.text_content(1),"after");
+    }
+}
+
+#[cfg(test)]
+mod plaintext_tests{
+    use super::*;
+    #[test] fn plain_text_is_not_executable_markup(){
+        let d=Dom::plain_text("<script>throw 1;</script>\n&amp; <b>text</b>");
+        assert_eq!(d.nodes.len(),3);assert_eq!(d.tag(1),"pre");
+        assert_eq!(layout(&d,&[])[0].text,"<script>throw 1;</script>\n&amp; <b>text</b>");
+        let mut d=d;let mut vm=js::Runtime::default();vm.inline_scripts(&mut d);
+        assert_eq!(vm.executed,0);assert_eq!(vm.skipped,0);
+    }
+    #[test] fn large_plain_text_is_bounded_at_unicode_boundary(){
+        let d=Dom::plain_text(&"Я".repeat(100000));
+        assert!(d.nodes.len()<24);
+        assert!(d.nodes.iter().any(|n|matches!(&n.kind,Kind::Text(s) if s.contains("truncated"))));
     }
 }

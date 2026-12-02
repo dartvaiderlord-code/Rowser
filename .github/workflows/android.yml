@@ -61,6 +61,31 @@ jobs:
           cp "$APK" dist/rowser-arm64.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-0.29-android-arm64
+          name: rowser-0.30-android-arm64
           path: dist/rowser-arm64.apk
           if-no-files-found: error
+
+  compatibility:
+    name: Desktop integration and live web compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native desktop build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev libx11-dev libxi-dev libxcursor-dev libxrandr-dev
+      - name: Test full browser library (no window required)
+        run: cargo test --lib
+      - name: Run diagnostic live site smoke tests
+        run: |
+          set -o pipefail
+          cargo test --lib real_site_smoke -- --ignored --nocapture --test-threads=1 | tee /tmp/rowser-live-smoke.log
+          { echo '### Real site smoke (not a full compatibility certification)'; echo '~~~'; grep '^ROWSER_SMOKE ' /tmp/rowser-live-smoke.log || true; echo '~~~'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rowser-0.30-web-compatibility
+          path: /tmp/rowser-live-smoke.log
+          if-no-files-found: warn
