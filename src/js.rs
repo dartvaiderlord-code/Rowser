@@ -6,6 +6,8 @@ mod json;
 use std::sync::Arc;
 use std::time::{Instant,Duration};
 use std::collections::{HashMap,VecDeque};
+#[path="gc.rs"]
+mod gc;
 #[derive(Clone,Debug,PartialEq)]
 enum Token{Id(String),Str(String),Num(f64),P(char),Op(String),End}
 type R<T>=Result<T,String>;
@@ -67,7 +69,7 @@ pub struct FetchResponse{pub status:u16,pub url:String,pub body:String}
 #[derive(Clone)]
 struct ResponseRecord{data:FetchResponse,used:bool}
 #[derive(Clone,Default)]
-pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:Vec<PromiseRecord>,environments:Vec<Option<Environment>>,arrays:Vec<Arc<Vec<Val>>>,objects:Vec<Arc<HashMap<String,Val>>>,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>}
+pub struct Runtime{vars:HashMap<String,Val>,functions:HashMap<String,Function>,fuel:usize,pub executed:usize,pub skipped:usize,pub log:Vec<String>,pub last_error:Option<String>,timers:Vec<(Instant,String)>,timer_count:usize,loading:bool,ready_callbacks:Vec<String>,microtasks:VecDeque<Microtask>,promises:HashMap<usize,PromiseRecord>,environments:Vec<Option<Environment>>,arrays:HashMap<usize,Arc<Vec<Val>>>,objects:HashMap<usize,Arc<HashMap<String,Val>>>,next_heap:usize,next_promise:usize,next_callback:usize,fetch_enabled:bool,fetch_count:usize,fetch_queue:Vec<FetchRequest>,fetch_pending:Vec<usize>,responses:Vec<ResponseRecord>}
 #[derive(Clone,Copy,PartialEq,Eq)]
 enum Flow{Normal,Break,Continue}
 struct Parser<'a>{ts:Vec<Token>,pos:usize,dom:&'a mut Dom,vm:&'a mut Runtime,locals:Option<usize>,returned:Option<Val>,depth:usize,loop_depth:usize,flow:Flow}
@@ -90,7 +92,7 @@ impl<'a> Parser<'a>{
     }
     fn register_function(&mut self,params:Vec<String>,body:Vec<Token>)->R<String>{
         if self.vm.functions.len()>=64{return Err("function limit".into())}
-        let mut n=0;let name=loop{let name=format!("$callback{n}");if !self.vm.functions.contains_key(&name){break name}n+=1;};
+        let n=self.vm.next_callback;self.vm.next_callback=n.checked_add(1).ok_or("callback ID limit")?;let name=format!("$callback{n}");
         if let Some(i)=self.locals{self.vm.environments[i].as_mut().ok_or("invalid environment")?.captured=true;}
         self.vm.functions.insert(name.clone(),Function{params,body,environment:self.locals});Ok(name)
     }
@@ -303,10 +305,10 @@ impl<'a> Parser<'a>{
                     record.used=true;let body=record.data.body.clone();
                     if key=="text"{Ok(Val::Text(body))}
                     else{
-                        let arrays=self.vm.arrays.len();let objects=self.vm.objects.len();
+                        let arrays=self.vm.arrays.clone();let objects=self.vm.objects.clone();let next_heap=self.vm.next_heap;
                         match json::parse(&body,self.vm){
                             Ok(v)=>Ok(v),
-                            Err(e)=>{self.vm.arrays.truncate(arrays);self.vm.objects.truncate(objects);Err(Val::Text(e))}
+                            Err(e)=>{self.vm.arrays=arrays;self.vm.objects=objects;self.vm.next_heap=next_heap;Err(Val::Text(e))}
                         }
                     }
                 };
@@ -619,18 +621,18 @@ impl<'a> Parser<'a>{
     }
 }
 impl Runtime{
-    fn array(&self,id:usize)->R<&Vec<Val>>{self.arrays.get(id).map(Arc::as_ref).ok_or("invalid array reference".into())}
-    fn object(&self,id:usize)->R<&HashMap<String,Val>>{self.objects.get(id).map(Arc::as_ref).ok_or("invalid object reference".into())}
+    fn array(&self,id:usize)->R<&Vec<Val>>{self.arrays.get(&id).map(Arc::as_ref).ok_or("invalid array reference".into())}
+    fn object(&self,id:usize)->R<&HashMap<String,Val>>{self.objects.get(&id).map(Arc::as_ref).ok_or("invalid object reference".into())}
     fn new_array(&mut self,values:Vec<Val>)->R<Val>{
         if self.arrays.len()+self.objects.len()>=512||values.len()>128{return Err("heap or array limit".into())}
-        let id=self.arrays.len();self.arrays.push(Arc::new(values));Ok(Val::Array(id))
+        let id=self.next_heap;self.next_heap=id.checked_add(1).ok_or("heap ID limit")?;self.arrays.insert(id,Arc::new(values));Ok(Val::Array(id))
     }
     fn new_object(&mut self,values:HashMap<String,Val>)->R<Val>{
         if self.arrays.len()+self.objects.len()>=512||values.len()>128||values.keys().any(|k|k.len()>1024){return Err("heap or object limit".into())}
-        let id=self.objects.len();self.objects.push(Arc::new(values));Ok(Val::Object(id))
+        let id=self.next_heap;self.next_heap=id.checked_add(1).ok_or("heap ID limit")?;self.objects.insert(id,Arc::new(values));Ok(Val::Object(id))
     }
-    fn array_mut(&mut self,id:usize)->R<&mut Vec<Val>>{self.arrays.get_mut(id).map(Arc::make_mut).ok_or("invalid array reference".into())}
-    fn object_mut(&mut self,id:usize)->R<&mut HashMap<String,Val>>{self.objects.get_mut(id).map(Arc::make_mut).ok_or("invalid object reference".into())}
+    fn array_mut(&mut self,id:usize)->R<&mut Vec<Val>>{self.arrays.get_mut(&id).map(Arc::make_mut).ok_or("invalid array reference".into())}
+    fn object_mut(&mut self,id:usize)->R<&mut HashMap<String,Val>>{self.objects.get_mut(&id).map(Arc::make_mut).ok_or("invalid object reference".into())}
     // Dense array subset: canonical indices only. Do not silently create sparse arrays.
     fn array_index(key:&str)->Option<usize>{
         let n=key.parse::<usize>().ok()?;if n.to_string()==key{Some(n)}else{None}
@@ -668,15 +670,15 @@ impl Runtime{
     }
     fn new_promise(&mut self)->R<usize>{
         if self.promises.len()>=128{return Err("document Promise limit".into())}
-        let id=self.promises.len();self.promises.push(PromiseRecord::default());Ok(id)
+        let id=self.next_promise;self.next_promise=id.checked_add(1).ok_or("Promise ID limit")?;self.promises.insert(id,PromiseRecord::default());Ok(id)
     }
     fn attach_reaction(&mut self,id:usize,reaction:Reaction)->R<()>{
-        let p=self.promises.get_mut(id).ok_or("invalid Promise")?;
+        let p=self.promises.get_mut(&id).ok_or("invalid Promise")?;
         if let Some(value)=p.result.clone(){self.enqueue(Microtask::Reaction(reaction,value))}
         else{if p.waiting.len()>=32{return Err("Promise listener limit".into())}p.waiting.push(reaction);Ok(())}
     }
     fn settle_promise(&mut self,id:usize,value:Result<Val,Val>)->R<()>{
-        let p=self.promises.get_mut(id).ok_or("invalid Promise")?;
+        let p=self.promises.get_mut(&id).ok_or("invalid Promise")?;
         if p.result.is_some(){return Err("Promise already settled".into())}
         p.result=Some(value.clone());p.aggregate=None;
         let waiting=std::mem::take(&mut p.waiting);
@@ -696,7 +698,7 @@ impl Runtime{
             if mode!=AggregateMode::Race{let empty=self.new_array(vec![])?;self.settle_promise(target,Ok(empty))?;}
             return Ok(Val::Promise(target))
         }
-        self.promises[target].aggregate=Some(Aggregate{mode,remaining:items.len(),values:vec![None;items.len()]});
+        self.promises.get_mut(&target).ok_or("invalid Promise")?.aggregate=Some(Aggregate{mode,remaining:items.len(),values:vec![None;items.len()]});
         for (index,item) in items.into_iter().enumerate(){
             let reaction=Reaction::Aggregate{target,index};
             if let Val::Promise(source)=item{self.attach_reaction(source,reaction)?;}
@@ -705,7 +707,7 @@ impl Runtime{
         Ok(Val::Promise(target))
     }
     fn aggregate_result(&mut self,target:usize,index:usize,result:Result<Val,Val>)->R<()>{
-        let p=self.promises.get(target).ok_or("invalid Promise")?;
+        let p=self.promises.get(&target).ok_or("invalid Promise")?;
         if p.result.is_some(){return Ok(())}
         let mode=p.aggregate.as_ref().ok_or("missing Promise aggregate")?.mode;
         if mode==AggregateMode::Race||mode==AggregateMode::All&&result.is_err(){return self.settle_promise(target,result)}
@@ -719,7 +721,7 @@ impl Runtime{
             },
             _=>return Err("invalid aggregate state".into())
         };
-        let aggregate=self.promises[target].aggregate.as_mut().ok_or("missing Promise aggregate")?;
+        let aggregate=self.promises.get_mut(&target).and_then(|p|p.aggregate.as_mut()).ok_or("missing Promise aggregate")?;
         let slot=aggregate.values.get_mut(index).ok_or("invalid aggregate index")?;
         if slot.is_some(){return Err("duplicate Promise aggregate result".into())}
         *slot=Some(value);aggregate.remaining-=1;
@@ -749,11 +751,11 @@ impl Runtime{
             Ok(())
         })();
         match completed{
-            Ok(())=>{state.executed+=1;state.last_error=None;*self=state;*dom=staged;}
+            Ok(())=>{state.collect_garbage(&staged);state.executed+=1;state.last_error=None;*self=state;*dom=staged;}
             Err(e)=>{
                 // A failing callback must not commit partial DOM, heap or new requests.
                 self.skipped+=1;self.last_error=Some(e.clone());
-                if let Some(p)=self.promises.get_mut(id){p.result=Some(Err(Val::Text(e)));p.waiting.clear();p.aggregate=None;}
+                if let Some(p)=self.promises.get_mut(&id){p.result=Some(Err(Val::Text(e)));p.waiting.clear();p.aggregate=None;}
             }
         }
         true
@@ -796,6 +798,7 @@ impl Runtime{
         let mut staged=dom.clone();let mut state=self.clone();state.fuel=4096;
         let mut p=Parser{ts,pos:0,dom:&mut staged,vm:&mut state,locals:None,returned:None,depth:0,loop_depth:0,flow:Flow::Normal};p.program()?;
         Self::drain_microtasks(&mut p)?;
+        state.collect_garbage(&staged);
         state.executed+=1;*dom=staged;*self=state;Ok(())
     }
     pub fn next_timer(&self)->Option<Instant>{self.timers.iter().map(|(at,_)|*at).min()}
@@ -804,7 +807,7 @@ impl Runtime{
         let (_,name)=self.timers.remove(i);self.execute(dom,&format!("{name}();"));true
     }
     pub fn begin_loading(&mut self){self.loading=true;self.ready_callbacks.clear();}
-    pub fn finish_loading(&mut self,dom:&mut Dom){self.loading=false;for callback in std::mem::take(&mut self.ready_callbacks){self.execute(dom,&format!("{callback}();"));}}
+    pub fn finish_loading(&mut self,dom:&mut Dom){self.loading=false;while !self.ready_callbacks.is_empty(){let callback=self.ready_callbacks.remove(0);self.execute(dom,&format!("{callback}();"));}}
     pub fn inline_scripts(&mut self,dom:&mut Dom){
         self.begin_loading();
         let scripts:Vec<String>=dom.nodes.iter().enumerate().filter(|(i,n)|dom.tag(*i)=="script"&&n.attr("src").is_none()&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(8).map(|(i,_)|dom.text_content(i)).collect();
@@ -1046,6 +1049,48 @@ mod tests{
         assert_eq!(d.text_content(1),"21 ");
         vm.run(&mut d,"let gone=a.removeChild(two);let disconnected=gone.isConnected;let missing=a.querySelector('#outside');one.setAttribute('data-test','yes');let value=one.getAttribute('data-test');").unwrap();
         assert_eq!(vm.vars.get("disconnected"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("missing"),Some(&Val::Null));assert_eq!(vm.vars.get("value"),Some(&Val::Text("yes".into())));
+    }
+    #[test] fn gc_reclaims_cycles_and_temporary_collections(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let keep={n:7};let alias=keep;let trash={};trash.self=trash;trash=null;").unwrap();
+        assert_eq!(vm.objects.len(),1);
+        for _ in 0..600{
+            vm.run(&mut d,"let tmp=[{a:1}, {b:2}];tmp=null;Promise.resolve(3).then(x=>x+1);").unwrap();
+        }
+        assert_eq!(vm.objects.len(),1);assert!(vm.arrays.is_empty());assert!(vm.promises.is_empty());
+        assert!(vm.functions.is_empty());
+        vm.run(&mut d,"let same=alias===keep;let n=alias.n;").unwrap();
+        assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("n"),Some(&Val::Num(7.)));
+    }
+    #[test] fn gc_preserves_closures_events_and_timers(){
+        let mut d=Dom::parse("<button id='b'>click</button><p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"function make(){let obj={n:2};return ()=>{obj.n++;return obj.n;};}let inc=make();let btn=document.getElementById('b');btn.addEventListener('click',()=>{document.getElementById('out').textContent=inc();});setTimeout(()=>{document.getElementById('out').textContent=inc();},50);").unwrap();
+        for _ in 0..70{vm.run(&mut d,"let tmp=make();tmp=null;").unwrap();}
+        assert_eq!(vm.objects.len(),1);
+        let button=d.document_order().into_iter().find(|&i|d.nodes[i].attr("id")==Some("b")).unwrap();
+        let code=d.nodes[button].attr("onclick").unwrap().to_owned();vm.run(&mut d,&code).unwrap();
+        let out=d.document_order().into_iter().find(|&i|d.nodes[i].attr("id")==Some("out")).unwrap();
+        assert_eq!(d.text_content(out),"3");vm.timers[0].0=Instant::now();assert!(vm.poll_timer(&mut d));assert_eq!(d.text_content(out),"4");
+        vm.run(&mut d,"inc=null;").unwrap();assert!(vm.objects.is_empty());
+    }
+    #[test] fn gc_keeps_pending_fetch_and_ready_callbacks(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();vm.enable_fetch();vm.begin_loading();
+        vm.run(&mut d,"let state={n:0};document.addEventListener('DOMContentLoaded',()=>{state.n+=1;});document.addEventListener('DOMContentLoaded',()=>{state.n+=2;});fetch('/data').then(r=>r.json()).then(v=>{state.n+=v.n;});").unwrap();
+        let req=vm.take_fetch_requests();assert_eq!(req.len(),1);
+        vm.finish_loading(&mut d);vm.run(&mut d,"let before=state.n;").unwrap();assert_eq!(vm.vars.get("before"),Some(&Val::Num(3.)));
+        vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":4}".into()}));
+        vm.run(&mut d,"let after=state.n;").unwrap();assert_eq!(vm.vars.get("after"),Some(&Val::Num(7.)));assert!(vm.promises.is_empty());
+        vm.run(&mut d,"fetch('/next');").unwrap();let next=vm.take_fetch_requests();
+        assert_ne!(req[0].id,next[0].id);assert!(!vm.complete_fetch(&mut d,req[0].id,Err("stale".into())));
+    }
+    #[test] fn gc_preserves_reachable_settled_promise_and_rollback(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let p=Promise.resolve({n:5});let held={p:p};p=null;").unwrap();
+        assert_eq!(vm.promises.len(),1);
+        assert!(vm.run(&mut d,"held=null;missing();").is_err());
+        vm.run(&mut d,"let out=0;let saved=held.p;saved.then(v=>{out=v.n;});").unwrap();
+        assert_eq!(vm.vars.get("out"),Some(&Val::Num(5.)));
+        vm.run(&mut d,"held=null;saved=null;").unwrap();assert!(vm.objects.is_empty());assert!(vm.promises.is_empty());
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }

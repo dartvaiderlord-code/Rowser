@@ -1,4 +1,4 @@
-# Rowser 0.20.0
+# Rowser 0.21.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.20-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.21-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -60,3 +60,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.20 preview
 - Pure Rust GET form preparation module tested independently: connected controls in document order, disabled fieldsets (first legend exception), explicit submitters and implicit Enter submit, empty action uses document URL, stale selection validation, CRLF normalization, bounded form data. Removed DOM controls no longer submit. Named unsupported fields (including radio and multiple select) fail closed rather than silently dropping data. Password/file and POST remain unavailable; no full HTML form validation or radio editing. Disabled controls remain hidden in this experimental renderer.
 - Offline HTML fixture integrates parser, CSS media queries/variables, grid, DOM, JSON, array references/callbacks, Promise and form preparation. This is an integration regression, not a live site compatibility score. Existing tests preserved. No new dependencies. Android visual and real-site testing remain required.
+
+## 0.21 preview
+- Native transaction-boundary mark-and-sweep for unreachable arrays, objects (including cycles), settled promises, anonymous functions and captured lexical environments. Monotonic collection/Promise/callback IDs avoid stale identifier reuse. Named global functions, global values, timers, DOM click handlers, ready callbacks and pending promises are roots. Pending promises are conservatively retained; responses and DOM nodes retain existing lifetime limits. No collection during an executing script, and existing per-transaction limits remain. JSON failure restores collection maps and allocation counter. Added regression tests for hundreds of transactions, cycles, closures, timers, event callbacks, pending fetch and stale completion IDs, ready callback order and rollback. No new dependencies. This is not a complete ECMAScript GC.
