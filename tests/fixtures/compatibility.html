@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><title>Offline compatibility fixture</title>
+<style>
+:root{--accent:#205fbb}
+#result{color:var(--accent)}
+@media (max-width:500px){#result{font-size:22px}}
+.grid{display:grid;grid-template-columns:80px 1fr 2fr;gap:6px 10px}
+</style></head><body>
+<p id="result">waiting</p>
+<div class="grid"><span>Alpha</span><span>Beta</span><span>Gamma</span></div>
+<form id="form" action="/search"><input id="q" name="q" value="initial"><input id="discard" name="discard" value="hidden"><fieldset disabled><input name="disabled" value="no"></fieldset><select name="lang"><option value="ru" selected>Russian<option value="en">English</select><button id="go" name="submit" value="yes">Go</button></form>
+<script>
+let result=document.getElementById('result');
+let data=JSON.parse('{"values":[1,2,3]}');
+let alias=data.values;alias.push(4);
+let sum=alias.map(x=>x*2).reduce((a,b)=>a+b,0);
+document.getElementById('discard').remove();
+let q=document.getElementById('q');q.value='Rust browser';
+Promise.all([Promise.resolve(sum),Promise.resolve(2)]).then(v=>{result.textContent='Result: '+(v[0]+v[1]);});
+</script>
+</body></html>

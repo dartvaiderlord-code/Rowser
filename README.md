@@ -1,4 +1,4 @@
-# Rowser 0.19.0
+# Rowser 0.20.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.19-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.20-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -56,3 +56,7 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.19 preview
 - Rust layout geometry module: simple grid tracks in px, percentages, fr, auto (approximated as 1fr), bounded repeat; simple flex-grow proportional widths and basic table rows, separate row/column gaps. Tracks shrink on narrow screens instead of overflowing. Only single-block cells without nested frames qualify; complex children fall back to normal flow. Flex intrinsic sizing, wrap, reverse ordering, table spanning and shared column sizing are not implemented.
 - Box model: asymmetric padding/margin, auto horizontal margins, min-width, percentage max-width, border-box/content-box, improved frame width and spacing. Text measurements and height remain approximate. Added geometry/HTML regression tests and visual Layout Lab inside JS Lab 15. No new dependencies. Android visual verification still required; modern websites remain partially supported.
+
+## 0.20 preview
+- Pure Rust GET form preparation module tested independently: connected controls in document order, disabled fieldsets (first legend exception), explicit submitters and implicit Enter submit, empty action uses document URL, stale selection validation, CRLF normalization, bounded form data. Removed DOM controls no longer submit. Named unsupported fields (including radio and multiple select) fail closed rather than silently dropping data. Password/file and POST remain unavailable; no full HTML form validation or radio editing. Disabled controls remain hidden in this experimental renderer.
+- Offline HTML fixture integrates parser, CSS media queries/variables, grid, DOM, JSON, array references/callbacks, Promise and form preparation. This is an integration regression, not a live site compatibility score. Existing tests preserved. No new dependencies. Android visual and real-site testing remain required.

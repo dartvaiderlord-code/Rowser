@@ -92,6 +92,8 @@ mod css;
 pub use css::Style;
 #[path="geometry.rs"]
 pub mod geometry;
+#[path="forms.rs"]
+pub mod forms;
 #[path="js.rs"]
 pub mod js;
 #[path="svg.rs"]
@@ -219,8 +221,24 @@ impl Dom {
         let i=self.document_order().into_iter().find(|&i|self.tag(i)=="title").ok_or("no title element")?;self.set_text(i,s)
     }
     pub fn tag(&self,i:usize)->&str{ match &self.nodes[i].kind{Kind::Element{tag,..}=>tag, _=>""} }
+    pub fn control_disabled(&self,i:usize)->bool{
+        let Some(node)=self.nodes.get(i)else{return true};
+        if node.attr("disabled").is_some(){return true}
+        let mut child=i;let mut parent=node.parent;
+        for _ in 0..130{
+            let Some(p)=parent else{break};
+            if self.tag(p)=="fieldset"&&self.nodes[p].attr("disabled").is_some(){
+                let legend=self.nodes[p].children.iter().copied().find(|&n|self.tag(n)=="legend");
+                if legend!=Some(child){return true}
+            }
+            child=p;parent=self.nodes[p].parent;
+        }false
+    }
     pub fn owner_form(&self,i:usize)->Option<usize>{
-        if let Some(name)=self.nodes[i].attr("form"){return self.nodes.iter().enumerate().find(|(j,n)|self.tag(*j)=="form"&&n.attr("id")==Some(name)).map(|(j,_)|j);}
+        if !self.connected(i){return None}
+        if let Some(name)=self.nodes[i].attr("form"){
+            return self.document_order().into_iter().find(|&j|self.nodes[j].attr("id")==Some(name)).filter(|&j|self.tag(j)=="form");
+        }
         let mut p=self.nodes[i].parent;
         while let Some(j)=p{if self.tag(j)=="form"{return Some(j)}p=self.nodes[j].parent;}
         None
@@ -277,7 +295,7 @@ pub fn layout_for(dom:&Dom, external:&[String],viewport:f32)->Vec<Block>{
                 let start=out.len();
                 let top=st.margin_top;let bottom=st.margin_bottom;
                 if tag=="input"||tag=="button"||tag=="textarea"||tag=="select" {
-                    if n.attr("disabled").is_some(){return}
+                    if d.control_disabled(i){return}
                     let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
                     if typ=="hidden"{return}
                     let label=if tag=="button" { n.children.iter().filter_map(|j|if let Kind::Text(t)=&d.nodes[*j].kind{Some(t.as_str())}else{None}).collect::<Vec<_>>().join(" ") } else { n.attr("placeholder").or_else(||n.attr("value")).unwrap_or("").into() };
@@ -418,5 +436,25 @@ mod lab_regression{
         for (name,expected) in [("dom-api","DOM API: AB / 2"),("aggregate","Promise.all: [4,5,6]"),("heap","Objects: [4,2,3] / true"),("functions","Functions: 26"),("promise","Promise: 42"),("async","Microtask: ABC"),("loop-control","Циклы: 5"),("move-result","DOM: true / false")]{let i=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some(name)).unwrap();assert_eq!(d.text_content(i),expected);}
         let counter=(0..d.nodes.len()).find(|&i|d.nodes[i].attr("id")==Some("counter")).unwrap();
         vm.run(&mut d,"inc();").unwrap();assert_eq!(d.text_content(counter),"1");
+    }
+}
+
+#[cfg(test)]
+mod compatibility_regression{
+    use super::*;
+    #[test]
+    fn offline_site_pipeline(){
+        let mut d=Dom::parse(include_str!("../tests/fixtures/compatibility.html"));
+        let mut vm=js::Runtime::default();vm.inline_scripts(&mut d);
+        assert_eq!(vm.skipped,0,"{:?}",vm.last_error);
+        let mobile=layout_for(&d,&[],400.);let desktop=layout_for(&d,&[],900.);
+        let result=mobile.iter().find(|b|b.text=="Result: 22").unwrap();
+        assert_eq!(result.style.color,Some([32,95,187]));assert_eq!(result.style.size,22.);
+        assert_eq!(desktop.iter().find(|b|b.text=="Result: 22").unwrap().style.size,16.);
+        let alpha=mobile.iter().find(|b|b.text=="Alpha").unwrap();
+        assert_eq!(alpha.cell_tracks,vec![geometry::Track::Px(80.),geometry::Track::Fr(1.),geometry::Track::Fr(2.)]);
+        let q=d.document_order().into_iter().find(|&i|d.nodes[i].attr("id")==Some("q")).unwrap();
+        let sub=forms::prepare(&d,q,&std::collections::HashMap::new()).unwrap();
+        assert_eq!(sub.fields,vec![("q".into(),"Rust browser".into()),("lang".into(),"ru".into()),("submit".into(),"yes".into())]);
     }
 }
