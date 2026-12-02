@@ -3,9 +3,9 @@ use super::{Node,Dom};
 #[derive(Debug,Clone,PartialEq)]
 pub struct Style{
     pub size:f32,pub bold:bool,pub italic:bool,pub color:Option<[u8;3]>,pub background:Option<[u8;3]>,
-    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>
+    pub display:Option<String>,pub hidden:bool,pub width:Option<f32>,pub height:Option<f32>,pub align:Option<String>,pub margin_top:f32,pub margin_bottom:f32
 }
-impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None}}}
+impl Default for Style{fn default()->Self{Self{size:16.,bold:false,italic:false,color:None,background:None,display:None,hidden:false,width:None,height:None,align:None,margin_top:0.,margin_bottom:0.}}}
 pub struct Rule{selector:String,body:String,specificity:u32}
 fn color(s:&str)->Option<[u8;3]>{
     let s=s.trim().to_ascii_lowercase();
@@ -35,7 +35,12 @@ pub fn declarations(body:&str,st:&mut Style){
             "font-style"=>st.italic=val=="italic"||val=="oblique",
             "display"=>st.display=Some(val),
             "visibility"=>st.hidden=val=="hidden"||val=="collapse",
-            "width"=>st.width=px(&val),"height"=>st.height=px(&val),_=>{}
+            "width"=>st.width=px(&val),"height"=>st.height=px(&val),
+            "text-align"=>if matches!(val.as_str(),"left"|"center"|"right"|"start"|"end"){st.align=Some(val)},
+            "margin-top"=>if let Some(n)=px(&val){st.margin_top=n.min(60.)},
+            "margin-bottom"=>if let Some(n)=px(&val){st.margin_bottom=n.min(60.)},
+            "margin"=>{let v:Vec<_>=val.split_whitespace().collect();if let Some(n)=v.first().and_then(|s|px(s)){st.margin_top=n.min(60.);st.margin_bottom=v.get(2).and_then(|s|px(s)).unwrap_or(n).min(60.);}},
+            _=>{}
         }
     }
 }

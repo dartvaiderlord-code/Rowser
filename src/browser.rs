@@ -2,7 +2,7 @@ use eframe::egui;
 use crate::engine::{Dom,Block,layout};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.3</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.4</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom}
 impl Page{
@@ -22,7 +22,7 @@ fn fetch(input:String)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
     let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.3.0").build().map_err(|e|e.to_string())?;
+        .user_agent("Rowser/0.4.0").build().map_err(|e|e.to_string())?;
     let (url,ct,bytes)=download(&client,u,2_000_000,Duration::from_secs(15))?;
     if !ct.is_empty()&&!ct.starts_with("text/html")&&!ct.starts_with("text/plain")&&!ct.starts_with("application/xhtml+xml"){return Err(format!("Unsupported content type: {ct}"))}
     let encoding=ct.split(';').find_map(|s|s.trim().strip_prefix("charset=")).map(|s|s.trim_matches('"').as_bytes()).and_then(encoding_rs::Encoding::for_label).unwrap_or(encoding_rs::UTF_8);
@@ -60,21 +60,27 @@ fn target(s:&str)->String{
     let s=s.trim();
     if s=="about:home"||s.contains("://"){return s.into()}
     if !s.contains(char::is_whitespace)&&s.contains('.') {return format!("https://{s}")}
-    let mut u=Url::parse("https://www.google.com/search").unwrap();u.query_pairs_mut().append_pair("q",s);u.to_string()
+    search_url(s).to_string()
 }
+fn search_url(query:&str)->Url{
+    let mut u=Url::parse("https://html.duckduckgo.com/html/").unwrap();
+    u.query_pairs_mut().append_pair("q",query);u
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0}}
+    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:!cfg!(target_os="android"),menu:false,bookmarks:vec![]}}
     fn commit(&mut self,p:Page,history:Option<usize>){
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
-        self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
+        self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
     }
     fn open(&mut self,s:String,history:Option<usize>){
         if self.pending.is_some()||s.trim().is_empty(){return}
-        let t=target(&s);self.error.clear();
+        let t=target(&s);self.error.clear();self.keyboard=None;
         if t=="about:home"{self.commit(Page::home(),history);return}
         self.pending_history=Some((t.clone(),history));let(tx,rx)=mpsc::channel();self.pending=Some(rx);
         std::thread::spawn(move||{let _=tx.send(fetch(t));});
@@ -91,46 +97,119 @@ impl Tab{
             }
         }
         let mobile=cfg!(target_os="android")||ctx.screen_rect().width()<600.;
-        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(egui::Color32::from_rgb(25,34,48)).inner_margin(egui::Margin::same(8))).show(ctx,|ui|{
+        let mut submit=None;
+        egui::TopBottomPanel::top("toolbar").frame(egui::Frame::new().fill(egui::Color32::from_rgb(25,34,48)).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
             *ui.visuals_mut()=egui::Visuals::dark();
-            if mobile{ui.spacing_mut().interact_size.y=34.;}
+            ui.spacing_mut().interact_size.y=if mobile{32.}else{27.};
             let idle=self.pending.is_none();
             ui.horizontal(|ui|{
-                if ui.add_enabled(idle&&self.index>0,egui::Button::new("<")).clicked(){let i=self.index-1;self.open(self.history[i].clone(),Some(i))}
-                if ui.add_enabled(idle&&self.index+1<self.history.len(),egui::Button::new(">")).clicked(){let i=self.index+1;self.open(self.history[i].clone(),Some(i))}
-                if ui.add_enabled(idle,egui::Button::new("Reload")).clicked(){self.open(self.page.url.clone(),Some(self.index))}
-                if ui.add_enabled(idle,egui::Button::new("Home")).clicked(){self.open("about:home".into(),None)}
-                if self.pending.is_some(){ui.spinner();} 
-                if ui.button("-").clicked(){self.zoom=(self.zoom-0.1).max(0.7);}
-                if ui.button("+").clicked(){self.zoom=(self.zoom+0.1).min(1.7);}
+                if ui.add_enabled(idle&&self.index>0,egui::Button::new("<").min_size(egui::vec2(30.,32.))).clicked(){let i=self.index-1;self.open(self.history[i].clone(),Some(i))}
+                if ui.add_enabled(idle&&self.index+1<self.history.len(),egui::Button::new(">").min_size(egui::vec2(30.,32.))).clicked(){let i=self.index+1;self.open(self.history[i].clone(),Some(i))}
+                if ui.add_enabled(idle,egui::Button::new("Обн.")).clicked(){self.open(self.page.url.clone(),Some(self.index))}
+                if ui.add_enabled(idle,egui::Button::new("Дом")).clicked(){self.open("about:home".into(),None)}
+                if ui.button("Меню").clicked(){self.menu=!self.menu;}
+                if self.pending.is_some(){ui.spinner();}
             });
             ui.horizontal(|ui|{
-                let edit=ui.add_sized([(ui.available_width()-56.).max(40.),36.],egui::TextEdit::singleline(&mut self.address).hint_text("Address or search"));
-                let enter=edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
-                if (ui.add_enabled(idle,egui::Button::new("Go")).clicked()||enter)&&idle{edit.surrender_focus();self.open(self.address.clone(),None);}
+                let w=(ui.available_width()-54.).max(40.);
+                let mut enter=false;
+                if self.native_keyboard{
+                    let edit=ui.add_sized([w,35.],egui::TextEdit::singleline(&mut self.address).id_salt(("addr",tab_id)).hint_text("Адрес или поиск"));
+                    enter=edit.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter));
+                    if enter{edit.surrender_focus();}
+                }else{
+                    let display=if self.address.is_empty(){"Адрес или поиск".into()}else{self.address.chars().take(55).collect::<String>()};
+                    if ui.add_sized([w,35.],egui::Button::new(display).fill(egui::Color32::from_rgb(47,62,81)).truncate()).clicked(){self.keyboard=Some(EditTarget::Address);}
+                }
+                if (ui.add_enabled(idle,egui::Button::new("Go")) .clicked()||enter)&&idle{self.open(self.address.clone(),None);}
             });
             if self.pending.is_some(){ui.add(egui::ProgressBar::new(0.5).animate(true).desired_width(ui.available_width()));}
-            if !self.error.is_empty(){ui.colored_label(egui::Color32::DARK_RED,&self.error);}
+            if !self.error.is_empty(){ui.colored_label(egui::Color32::LIGHT_RED,&self.error);}
+            if self.menu{
+                ui.separator();
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button("A-").clicked(){self.zoom=(self.zoom-0.1).max(0.7);}
+                    if ui.button(format!("{:.0}%",self.zoom*100.)).clicked(){self.zoom=1.;}
+                    if ui.button("A+").clicked(){self.zoom=(self.zoom+0.1).min(1.7);}
+                    if ui.button(if self.native_keyboard{"Клавиатура Rowser"}else{"Клавиатура Android"}).clicked(){self.native_keyboard=!self.native_keyboard;self.keyboard=None;}
+                    if self.page.url.starts_with("https://")&&ui.button("В закладки").clicked()&&!self.bookmarks.iter().any(|(u,_)|u==&self.page.url){self.bookmarks.push((self.page.url.clone(),self.page.title.clone()));}
+                });
+                let mut dest=None;
+                for (u,t) in &self.bookmarks{if ui.link(if t.is_empty(){u}else{t}).clicked(){dest=Some(u.clone());}}
+                if let Some(u)=dest{self.menu=false;self.open(u,None);}
+            }
         });
+        if let Some(field)=self.keyboard {
+            let mut action=None;let mut done=false;let mut hide=false;
+            egui::TopBottomPanel::bottom("custom_keys").frame(egui::Frame::new().fill(egui::Color32::from_rgb(25,34,48)).inner_margin(egui::Margin::same(6))).show(ctx,|ui|{
+                *ui.visuals_mut()=egui::Visuals::dark();
+                let value=match field{EditTarget::Address=>self.address.as_str(),EditTarget::Field(i)=>self.values.get(&i).map(String::as_str).unwrap_or("")};
+                let preview:String=value.chars().rev().take(65).collect::<Vec<_>>().into_iter().rev().collect();
+                ui.label(egui::RichText::new(format!("{preview}|")).size(18.).color(egui::Color32::WHITE));
+                let rows: &[&str]=if self.symbols{&["1234567890","!@#$%&*()","-_+=:;/?",".,[]{}"]}else if self.russian{&["1234567890","йцукенгшщзх","фывапролджэ","ячсмитьбюёъ"]}else{&["1234567890","qwertyuiop","asdfghjkl","zxcvbnm"]};
+                for row in rows{
+                    ui.horizontal(|ui|{
+                        ui.spacing_mut().item_spacing.x=3.;
+                        let n=row.chars().count() as f32;
+                        let w=((ui.available_width()-3.*(n-1.))/n).max(10.);
+                        for c in row.chars(){
+                            let key=if self.shift{c.to_uppercase().collect::<String>()}else{c.to_string()};
+                            if ui.add_sized([w,34.],egui::Button::new(&key).fill(egui::Color32::from_rgb(49,64,83))).clicked(){action=Some(key);self.shift=false;}
+                        }
+                    });
+                }
+                ui.horizontal_wrapped(|ui|{
+                    if ui.button(if self.russian{"RU"}else{"EN"}).clicked(){self.russian=!self.russian;self.symbols=false;}
+                    if ui.button(if self.symbols{"ABC"}else{"?123"}).clicked(){self.symbols=!self.symbols;}
+                    if ui.selectable_label(self.shift,"Shift").clicked(){self.shift=!self.shift;}
+                    if ui.button("Пробел").clicked(){action=Some(" ".into());}
+                    if ui.button(".").clicked(){action=Some(".".into());}
+                    if ui.button("Del").clicked(){action=Some("\u{8}".into());}
+                    if ui.button("C").clicked(){action=Some("\u{7}".into());}
+                    if ui.button("Готово").clicked(){done=true;}
+                    if ui.button("Скрыть").clicked(){hide=true;}
+                });
+            });
+            if let Some(key)=action{
+                let value=match field{EditTarget::Address=>&mut self.address,EditTarget::Field(i)=>self.values.entry(i).or_default()};
+                if key=="\u{8}"{value.pop();}else if key=="\u{7}"{value.clear();}else if value.len()+key.len()<=8192{value.push_str(&key);}
+            }
+            if hide||done{self.keyboard=None;}
+            if done{match field{EditTarget::Address=>self.open(self.address.clone(),None),EditTarget::Field(i)=>submit=Some(i)}}
+        }
         let mut clicked=None;
         let mut rows:Vec<Vec<usize>>=vec![];
         for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.is_empty(){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
-        let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut submit=None;
+        let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;
         egui::CentralPanel::default().show(ctx,|ui|{
-            ui.label(egui::RichText::new(if page.title.is_empty(){&page.url}else{&page.title}).size(13.).color(egui::Color32::from_gray(105)));ui.separator();
+            
             if page.url=="about:home"{
                 ui.add_space(16.);
                 ui.vertical_centered(|ui|{
                     ui.heading(egui::RichText::new("Rowser").size(34.).strong().color(egui::Color32::from_rgb(36,102,205)));
-                    ui.label("Independent Rust browser");ui.add_space(12.);
-                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Google","https://google.com/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/")] {
+                    ui.label("Независимый браузер на Rust");ui.add_space(12.);
+                    ui.horizontal_wrapped(|ui|{for (name,url) in [("Поиск HTML","https://html.duckduckgo.com/html/"),("Google","https://google.com/"),("Yandex","https://ya.ru/"),("Wikipedia","https://www.wikipedia.org/"),("Example","https://example.com/")] {
                         if ui.add_sized([100.,42.],egui::Button::new(name)).clicked(){clicked=Some(url.into());}
                     }});ui.add_space(12.);
                 });
+                return;
+            }
+            if page.blocks.is_empty() || !page.blocks.iter().any(|b|!b.text.trim().is_empty()||b.control.is_some()||b.image.is_some()){
+                ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser пока не выполняет скрипты.");
+                if let Ok(u)=Url::parse(&page.url){if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){if ui.button("Повторить запрос через HTML-поиск").clicked(){clicked=Some(search_url(&q).to_string());}}}
+                if ui.button("На главную").clicked(){clicked=Some("about:home".into());}
             }
             egui::ScrollArea::vertical().id_salt(page_id).show(ui,|ui|{
                 for row in rows{
+                    let first=&page.blocks[row[0]];
+                    let top=first.style.margin_top*zoom;let bottom=page.blocks[*row.last().unwrap()].style.margin_bottom*zoom;
+                    if top>0.{ui.add_space(top);}
+                    let center=first.style.align.as_deref()==Some("center");let right=matches!(first.style.align.as_deref(),Some("right"|"end"));
                     ui.horizontal_wrapped(|ui|{
+                        if center||right{
+                            let estimated: f32=row.iter().map(|&i|{let b=&page.blocks[i];if b.control.is_some(){220.}else if let Some(k)=&b.image{b.style.width.or_else(||page.pictures.get(k).map(|p|p.size[0] as f32)).unwrap_or(80.)*zoom}else{(b.text.chars().count() as f32*b.style.size*zoom*0.52).min(ui.available_width())}}).sum();
+                            let free=(ui.available_width()-estimated-8.).max(0.);ui.add_space(if center{free/2.}else{free});
+                        }
                         for i in row{
                             let b=&page.blocks[i];
                             if let Some(id)=b.control {
@@ -138,9 +217,16 @@ impl Tab{
                                 let typ=node.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
                                 if tag=="textarea"||tag=="input"&&matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"){
                                     let val=values.entry(id).or_insert_with(||node.attr("value").unwrap_or("").to_string());
-                                    let edit=egui::TextEdit::singleline(val).hint_text(node.attr("placeholder").or(node.attr("name")).unwrap_or("Text")).char_limit(4096);
-                                    let r=ui.add_sized([ui.available_width().min(280.).max(60.),34.],edit);
-                                    if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
+                                    let hint=node.attr("placeholder").or(node.attr("name")).unwrap_or("Текст");
+                                    let w=ui.available_width().min(320.).max(60.);
+                                    if native{
+                                        let edit=egui::TextEdit::singleline(val).id_salt((page_id,id)).hint_text(hint).char_limit(4096);
+                                        let r=ui.add_sized([w,36.],edit);
+                                        if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
+                                    }else{
+                                        let label=if val.is_empty(){hint.to_string()}else{val.chars().take(100).collect()};
+                                        if ui.add_sized([w,36.],egui::Button::new(label).fill(egui::Color32::WHITE).stroke(egui::Stroke::new(1.,egui::Color32::from_gray(175))).truncate()).clicked(){edit_field=Some(id);}
+                                    }
                                 }else if (tag=="button"||tag=="input")&&typ=="submit"{
                                     let name=if b.text.trim().is_empty(){"Submit"}else{&b.text};
                                     if ui.button(name).clicked(){submit=Some(id);}
@@ -164,10 +250,12 @@ impl Tab{
                             if let Some(l)=&b.link{if ui.link(t).clicked(){clicked=Some(l.clone())}}else{ui.label(t);}
                         }
                     });
+                    if bottom>0.{ui.add_space(bottom);}
                 }
             });
         });
-        if let Some(l)=clicked{if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
+        if let Some(id)=edit_field{self.keyboard=Some(EditTarget::Field(id));}
+        if let Some(l)=clicked{if l=="about:home"{self.open(l,None);}else if let Some(u)=resolve(&self.page.base,&l){self.open(u.to_string(),None);}}
         if let Some(id)=submit{
             match form_url(&self.page,id,&self.values){Ok(u)=>self.open(u.to_string(),None),Err(e)=>self.error=e}
         }
@@ -194,6 +282,7 @@ fn form_url(page:&Page,clicked:usize,values:&HashMap<usize,String>)->Result<Url,
         let value=values.get(&i).map(String::as_str).or(n.attr("value")).unwrap_or("");
         pairs.push((name,value));
     }
+    if url.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com")&&url.path()=="/search"{pairs.retain(|(k,_)|*k!="ie"&&*k!="oe");pairs.push(("ie","UTF-8"));pairs.push(("oe","UTF-8"));}
     url.query_pairs_mut().extend_pairs(pairs);
     if url.as_str().len()>8192{return Err("Form URL too long".into())}
     Ok(url)
@@ -222,23 +311,22 @@ impl eframe::App for Browser{
         let chrome=egui::Color32::from_rgb(25,34,48);
         if cfg!(target_os="android"){
             egui::TopBottomPanel::top("status_inset").exact_height(32.).frame(egui::Frame::new().fill(chrome)).show(ctx,|_|{});
-            egui::TopBottomPanel::bottom("navigation_inset").exact_height(34.).frame(egui::Frame::new().fill(chrome)).show(ctx,|_|{});
+            egui::TopBottomPanel::bottom("navigation_inset").exact_height(34.).frame(egui::Frame::new().fill(egui::Color32::from_gray(245))).show(ctx,|_|{});
         }
         let mut add=false;let mut close=false;
         egui::TopBottomPanel::top("tabs").frame(egui::Frame::new().fill(chrome).inner_margin(egui::Margin::same(7))).show(ctx,|ui|{
             *ui.visuals_mut()=egui::Visuals::dark();
             ui.horizontal(|ui|{
                 ui.label(egui::RichText::new("Rowser").strong().color(egui::Color32::from_rgb(141,185,255)));
-                ui.label(format!("{}",self.tabs.len()));
-                if ui.add_enabled(self.tabs.len()<6,egui::Button::new("+ Tab")).clicked(){add=true;}
-                if ui.add_enabled(self.tabs.len()>1,egui::Button::new("Close")).clicked(){close=true;}
+                ui.menu_button(format!("Вкладки {}",self.tabs.len()),|ui|{
+                    for (i,t) in self.tabs.iter().enumerate(){
+                        let name:String=if t.page.url=="about:home"{"Новая вкладка".into()}else{t.page.title.chars().take(40).collect()};
+                        if ui.selectable_label(i==self.active,if name.is_empty(){"Страница".into()}else{name}).clicked(){self.active=i;ui.close_menu();}
+                    }
+                });
+                if ui.add_enabled(self.tabs.len()<6,egui::Button::new("+")).clicked(){add=true;}
+                if ui.add_enabled(self.tabs.len()>1,egui::Button::new("x")).clicked(){close=true;}
             });
-            egui::ScrollArea::horizontal().id_salt("tab_scroll").show(ui,|ui|{ui.horizontal(|ui|{
-                for (i,t) in self.tabs.iter().enumerate(){
-                    let name:String=if t.page.url=="about:home"{"New tab".into()}else{t.page.title.chars().take(20).collect()};
-                    if ui.selectable_label(i==self.active,if name.is_empty(){"Page".into()}else{name}).clicked(){self.active=i;}
-                }
-            });});
         });
         if close{self.tabs.remove(self.active);self.ids.remove(self.active);self.active=self.active.min(self.tabs.len()-1);}
         if add{self.tabs.push(Tab::new());self.ids.push(self.next_id);self.next_id=self.next_id.wrapping_add(1);self.active=self.tabs.len()-1;}

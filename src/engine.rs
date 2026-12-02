@@ -62,7 +62,7 @@ impl Dom {
                     if let Some(value) = attr(&raw[n..], key) { node.attrs.push((key.into(),value)); }
                 }
                 let id = d.add(parent,node);
-                if matches!(tag.as_str(), "script" | "style" | "title" | "textarea" | "noscript" | "xmp") {
+                if matches!(tag.as_str(), "script" | "style" | "title" | "textarea" | "xmp") {
                     let close = format!("</{}", tag);
                     if let Some(pos) = s.as_bytes().windows(close.len()).position(|w| w.eq_ignore_ascii_case(close.as_bytes())) { d.add(id, Node { kind: Kind::Text(if tag=="style"||tag=="script"{s[..pos].into()}else{decode(&s[..pos])}), children: vec![], attrs: vec![], parent:None }); s = s[pos..].find('>').map(|j|&s[pos+j+1..]).unwrap_or(""); }
                     else { s = ""; } continue;
@@ -127,7 +127,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                 if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None});*nl=false;}
             }
             Kind::Element{tag,href}=>{
-                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"noscript"|"svg"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
+                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"svg"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
                 let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form");
                 let mut link=link;
                 match tag.as_str() {
@@ -139,12 +139,16 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                     "a"=>{st.color=Some([40,112,210]);link=href.clone();},
                     "br"|"hr"=>{*nl=true;return;}, _=>{}
                 }
-                st.display=None;st.width=None;st.height=None;
+                st.display=None;st.width=None;st.height=None;st.margin_top=0.;st.margin_bottom=0.;
                 css::apply(d,i,rules,&mut st);
+                if let Some(a)=n.attr("align"){if matches!(a,"left"|"center"|"right"){st.align=Some(a.into());}}
+                if tag=="center"{st.align=Some("center".into());block=true;}
                 if n.attr("style").is_some(){css::declarations(n.attr("style").unwrap_or(""),&mut st);}
                 match st.display.as_deref(){Some("none")=>return,Some("block"|"flex"|"grid")=>block=true,Some("inline"|"inline-block")=>block=false,_=>{}}
                 if st.hidden{return}
                 if block{*nl=true;}
+                let start=out.len();
+                let top=st.margin_top;let bottom=st.margin_bottom;
                 if tag=="input"||tag=="button"||tag=="textarea"||tag=="select" {
                     if n.attr("disabled").is_some(){return}
                     let typ=n.attr("type").unwrap_or(if tag=="button"{"submit"}else{"text"}).to_ascii_lowercase();
@@ -160,6 +164,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                 }
                 if tag=="li"{out.push(Block{text:"•".into(),style:st.clone(),link:None,image:None,new_line:*nl,control:None});*nl=false;}
                 for child in &n.children{walk(d,*child,st.clone(),link.clone(),rules,out,nl);}
+                if block&&out.len()>start{out[start].style.margin_top=out[start].style.margin_top.max(top);let end=out.len()-1;out[end].style.margin_bottom=out[end].style.margin_bottom.max(bottom);}
                 if block{*nl=true;}
             }
         }
@@ -184,6 +189,10 @@ mod tests{
     #[test] fn forms_and_descendant_css(){
         let d=Dom::parse("<style>form .q{font-size:22px}</style><form action='/search'><input name='q' class='q'><button>Go</button></form>");
         let b=layout(&d,&[]);assert_eq!(b.len(),2);let i=b[0].control.unwrap();assert_eq!(b[0].style.size,22.);assert_eq!(d.tag(d.owner_form(i).unwrap()),"form");assert_eq!(b[1].text,"Go");
+    }
+    #[test] fn no_script_and_alignment(){
+        let d=Dom::parse("<noscript><a href='/next'>Continue</a></noscript><center><p style='margin-top:12px'>Centered</p></center>");
+        let b=layout(&d,&[]);assert_eq!(b[0].text,"Continue");assert_eq!(b[1].style.align.as_deref(),Some("center"));assert_eq!(b[1].style.margin_top,12.);
     }
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");
