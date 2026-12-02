@@ -1,4 +1,4 @@
-# Rowser 0.17.0
+# Rowser 0.18.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.17-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.18-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -47,3 +47,8 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 
 ## 0.17 preview
 - Experimental native Fetch API: one URL string, same-origin HTTPS GET, no cookies, credentials, custom headers, request body or redirects; maximum 4 requests per document, 5-second request timeout, 16 KiB decoded body. HTTP error statuses are available via Response.status/ok; transport/policy failures reject. Response.url, bodyUsed, text(), json() supported. Body reads are single-use. No CORS, POST, streaming, AbortController, async/await, or standards-complete Fetch. Requests launch only after a successful interpreter transaction, on separate Rust worker threads; results delivered to the active document via channel. Discarded page cannot receive result; in-flight network work may finish independently. Network callback errors use existing transactional rollback, not standard JS exceptions; downstream promises may remain pending after a callback failure. Local lab has network disabled. Engine regression tests use synthetic responses (not live HTTP), URL policy test available via cargo test; actual Android network behavior remains to be tested. No new dependencies; existing reqwest used for HTTPS.
+
+## 0.18 preview
+- Native DOM: createTextNode, insertBefore, return values from appendChild/removeChild, scoped querySelector/querySelectorAll, closest, getElementsByTagName/ClassName, nodeType/nodeName/nodeValue, childNodes, firstChild/lastChild, parentNode and sibling access. Node collections are bounded snapshots, not live NodeLists. Existing selector and DOM limits remain.
+- textContent replacement detaches previous child nodes instead of mutating an existing text node. Empty content removes children; direct text-node assignment is supported. Title lookup ignores detached elements. Safe data-* / aria-* attributes supported; scripts/resource attributes remain restricted.
+- Tests cover identity, moves, text replacement, scoped queries, sibling access, invalid insertions, and actual Lab 14. No new dependencies. Fetch limitations remain; no full HTML5 parser or standard-complete Web API yet.

@@ -234,7 +234,7 @@ impl<'a> Parser<'a>{
     fn id(&mut self)->R<String>{match self.next(){Token::Id(v)=>Ok(v),_=>Err("identifier expected".into())}}
     fn property(&mut self)->R<String>{self.expect('.')?;self.id()}
     fn find(&self,sel:&str)->Option<usize>{
-        self.dom.document_order().into_iter().find(|&i|self.dom.selector_matches(i,sel))
+        self.dom.descendants(0).into_iter().find(|&i|self.dom.selector_matches(i,sel))
     }
     fn document(&mut self,depth:usize)->R<Val>{
         let name=self.property()?;
@@ -244,14 +244,38 @@ impl<'a> Parser<'a>{
             "documentElement"=>Ok(self.find("html").map(Val::Node).unwrap_or(Val::Null)),
             "readyState"=>Ok(Val::Text(if self.vm.loading{"loading"}else{"complete"}.into())),
             "createElement"=>{let a=self.args(depth)?;let tag=a.first().ok_or("tag expected")?.text();Ok(Val::Node(self.dom.create_element(&tag)?))},
-            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();let nodes=self.dom.document_order().into_iter().filter(|&i|self.dom.selector_matches(i,&sel)).take(128).map(Val::Node).collect();self.vm.new_array(nodes)},
+            "createTextNode"=>{let a=self.args(depth)?;let text=a.first().ok_or("text expected")?.text();Ok(Val::Node(self.dom.create_text_node(&text)?))},
+            "getElementsByTagName"|"getElementsByClassName"=>{let a=self.args(depth)?;let value=a.first().ok_or("query expected")?.text();self.element_query(0,&name,&value)},
+            "querySelectorAll"=>{let a=self.args(depth)?;let sel=a.first().ok_or("selector expected")?.text();self.element_query(0,"querySelectorAll",&sel)},
             "getElementById"|"querySelector"=>{self.expect('(')?;let mut s=self.expr(depth+1,0)?.text();self.expect(')')?;if name=="getElementById"{s=format!("#{s}");}Ok((if name=="getElementById"{self.dom.document_order().into_iter().find(|&i|self.dom.nodes[i].attr("id")==s.strip_prefix('#'))}else{self.find(&s)}).map(Val::Node).unwrap_or(Val::Null))},
             _=>Err("unsupported document API".into())
         }
     }
+    fn element_query(&mut self,root:usize,key:&str,value:&str)->R<Val>{
+        if value.len()>1024{return Err("DOM query limit".into())}
+        let query=value.to_ascii_lowercase();
+        let classes:Vec<_>=value.split_whitespace().collect();
+        let nodes=self.dom.descendants(root).into_iter().filter(|&i|{
+            let tag=self.dom.tag(i);if tag.is_empty(){return false}
+            match key{
+                "getElementsByTagName"=>query=="*"||tag==query,
+                "getElementsByClassName"=>!classes.is_empty()&&self.dom.nodes[i].attr("class").is_some_and(|c|classes.iter().all(|name|c.split_whitespace().any(|x|x==*name))),
+                _=>self.dom.selector_matches(i,value)
+            }
+        }).take(128).map(Val::Node).collect::<Vec<_>>();
+        if key=="querySelector"{Ok(nodes.into_iter().next().unwrap_or(Val::Null))}
+        else{self.vm.new_array(nodes)}
+    }
     fn read_prop(&mut self,v:Val,key:&str)->R<Val>{
         match (v,key){(Val::Node(i),"textContent"|"innerText")=>Ok(Val::Text(self.dom.text_content(i))),
             (Val::Node(i),"tagName")=>Ok(Val::Text(self.dom.tag(i).to_ascii_uppercase())),(Val::Node(i),"id"|"className")=>Ok(Val::Text(self.dom.nodes[i].attr(if key=="id"{"id"}else{"class"}).unwrap_or("").into())),(Val::Node(i),"parentElement")=>Ok(self.dom.nodes[i].parent.filter(|&p|p!=0).map(Val::Node).unwrap_or(Val::Null)),
+            (Val::Node(i),"nodeType")=>Ok(Val::Num(if i==0{9.}else if self.dom.tag(i).is_empty(){3.}else{1.})),
+            (Val::Node(i),"nodeName")=>Ok(Val::Text(if i==0{"#document".into()}else if self.dom.tag(i).is_empty(){"#text".into()}else{self.dom.tag(i).to_ascii_uppercase()})),
+            (Val::Node(i),"nodeValue")=>Ok(match &self.dom.nodes[i].kind{super::Kind::Text(t)=>Val::Text(t.clone()),_=>Val::Null}),
+            (Val::Node(i),"parentNode")=>Ok(self.dom.nodes[i].parent.map(Val::Node).unwrap_or(Val::Null)),
+            (Val::Node(i),"childNodes")=>{let nodes=self.dom.nodes[i].children.iter().take(128).copied().map(Val::Node).collect();self.vm.new_array(nodes)},
+            (Val::Node(i),"firstChild"|"lastChild")=>Ok((if key=="firstChild"{self.dom.nodes[i].children.first()}else{self.dom.nodes[i].children.last()}).copied().map(Val::Node).unwrap_or(Val::Null)),
+            (Val::Node(i),"nextSibling"|"previousSibling"|"nextElementSibling"|"previousElementSibling")=>Ok(self.dom.sibling(i,key.starts_with("next"),key.contains("Element")).map(Val::Node).unwrap_or(Val::Null)),
             (Val::Response(id),k)=>{
                 let r=self.vm.responses.get(id).ok_or("invalid response")?;
                 match k{"status"=>Ok(Val::Num(r.data.status as f64)),"ok"=>Ok(Val::Bool((200..300).contains(&r.data.status))),"url"=>Ok(Val::Text(r.data.url.clone())),"bodyUsed"=>Ok(Val::Bool(r.used)),_=>Err("unsupported Response property".into())}
@@ -340,6 +364,23 @@ impl<'a> Parser<'a>{
             },
             Val::Object(id)=>{
                 let Some(Val::Function(name))=self.vm.object(id)?.get(key).cloned()else{return Err("unsupported object method".into())};self.call_function(&name,a)
+            },
+            Val::Node(i) if matches!(key,"querySelector"|"querySelectorAll"|"getElementsByTagName"|"getElementsByClassName")=>self.element_query(i,key,&first),
+            Val::Node(i) if key=="closest"=>{
+                let mut at=Some(i);for _ in 0..130{
+                    let Some(n)=at else{break};if n!=0&&self.dom.selector_matches(n,&first){return Ok(Val::Node(n))}
+                    at=self.dom.nodes[n].parent;
+                }Ok(Val::Null)
+            },
+            Val::Node(i) if matches!(key,"appendChild"|"insertBefore"|"removeChild"|"remove")=>{
+                if key=="remove"{if !a.is_empty(){return Err("remove expects no arguments".into())}self.dom.remove_node(i)?;return Ok(Val::Undefined)}
+                let Some(Val::Node(child))=a.first()else{return Err("node expected".into())};
+                match key{
+                    "appendChild"=>self.dom.append_child(i,*child)?,
+                    "removeChild"=>self.dom.remove_child(i,*child)?,
+                    _=>{let before=match a.get(1){Some(Val::Node(n))=>Some(*n),Some(Val::Null)=>None,_=>return Err("reference node or null expected".into())};self.dom.insert_before(i,*child,before)?;}
+                }
+                Ok(Val::Node(*child))
             },
             Val::Node(i) if key=="matches"=>Ok(Val::Bool(self.dom.selector_matches(i,&first))),
             Val::Node(i) if key=="contains"=>{
@@ -458,6 +499,7 @@ impl<'a> Parser<'a>{
         let text=v.text();if text.len()>16384{return Err("string limit".into())}
         match key.as_str(){
             "textContent"|"innerText"=>self.dom.set_text(i,&text)?,
+            "nodeValue"=>{if matches!(&self.dom.nodes[i].kind,super::Kind::Text(_)){self.dom.set_text(i,if matches!(v,Val::Null){""}else{&text})?;}},
             "value"=>self.dom.set_attr(i,"value",&text),
             "className"=>self.dom.set_attr(i,"class",&text),
             "id"=>self.dom.set_attr(i,"id",&text),
@@ -548,14 +590,10 @@ impl<'a> Parser<'a>{
             let key=self.property()?;
             if key=="setAttribute"||key=="removeAttribute"{
                 let a=self.args(0)?;let k=a.first().ok_or("attribute expected")?.text().to_ascii_lowercase();
-                if !matches!(k.as_str(),"id"|"class"|"title"|"value"|"hidden"|"disabled"|"aria-label"|"style"){return Err("attribute not supported".into())}
-                if key=="removeAttribute"{self.dom.remove_attr(i,&k)}else{let v=a.get(1).ok_or("value expected")?.text();if v.len()>4096{return Err("attribute limit".into())}self.dom.set_attr(i,&k,&v);}
-            }else if key=="remove"{
-                let args=self.args(0)?;if !args.is_empty(){return Err("remove expects no arguments".into())}self.dom.remove_node(i)?;
-            }else if key=="removeChild"{
-                let args=self.args(0)?;let Some(Val::Node(child))=args.first()else{return Err("element expected".into())};self.dom.remove_child(i,*child)?;
-            }else if key=="appendChild"{
-                let args=self.args(0)?;let Some(Val::Node(child))=args.first()else{return Err("element expected".into())};self.dom.append_child(i,*child)?;
+                if k.len()>128||!k.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_'))||!(matches!(k.as_str(),"id"|"class"|"title"|"value"|"hidden"|"disabled"|"style")||k.starts_with("data-")||k.starts_with("aria-"))||self.dom.tag(i).is_empty()||i==0{return Err("attribute not supported".into())}
+                if key=="removeAttribute"{self.dom.remove_attr(i,&k)}else{let v=a.get(1).ok_or("value expected")?.text();if v.len()>4096||self.dom.nodes[i].attrs.len()>=128&&self.dom.nodes[i].attr(&k).is_none(){return Err("attribute limit".into())}self.dom.set_attr(i,&k,&v);}
+            }else if matches!(key.as_str(),"remove"|"removeChild"|"appendChild"|"insertBefore"){
+                let args=self.args(0)?;self.method(Val::Node(i),&key,args)?;
             }else if key=="addEventListener"{
                 self.expect('(')?;let event=self.expr(0,0)?.text();self.expect(',')?;let name=self.callback()?;self.expect(')')?;
                 if event!="click"||!self.vm.functions.contains_key(&name){return Err("only named click listeners supported".into())}
@@ -987,6 +1025,27 @@ mod tests{
         let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/bad".into(),body:"[{\"a\":1},]".into()}));
         assert!(matches!(vm.vars.get("failure"),Some(Val::Text(s)) if !s.is_empty()));assert!(vm.arrays.is_empty());assert!(vm.objects.is_empty());
         assert!(vm.run(&mut d,"fetch('/1');fetch('/2');fetch('/3');fetch('/4');").is_err());assert!(vm.take_fetch_requests().is_empty());
+    }
+    #[test] fn dom_text_and_reference_identity(){
+        let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let p=document.getElementById('out');let old=p.firstChild;p.textContent='new';let detached=old.isConnected;let oldText=old.nodeValue;let t=document.createTextNode('!');let returned=p.appendChild(t);t.nodeValue='?';let kind=t.nodeType;let same=returned===t;").unwrap();
+        assert_eq!(d.text_content(1),"new?");
+        assert_eq!(vm.vars.get("oldText"),Some(&Val::Text("old".into())));
+        assert_eq!(vm.vars.get("detached"),Some(&Val::Bool(false)));
+        assert_eq!(vm.vars.get("kind"),Some(&Val::Num(3.)));assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));
+        vm.run(&mut d,"p.textContent='';let empty=p.childNodes.length;").unwrap();
+        assert_eq!(vm.vars.get("empty"),Some(&Val::Num(0.)));
+    }
+    #[test] fn dom_insert_and_scoped_queries(){
+        let mut d=Dom::parse("<section id='a'><p class='x y' id='one'>1</p> <p class='x' id='two'>2</p></section><p class='x' id='outside'>3</p>");let mut vm=Runtime::default();
+        vm.run(&mut d,"let a=document.getElementById('a');let one=a.querySelector('#one');let two=a.querySelector('#two');let next=one.nextElementSibling;let text=one.nextSibling;let owner=two.closest('section');let list=a.getElementsByClassName('x y');let all=document.getElementsByTagName('P');let swapped=a.insertBefore(two,one);let first=a.firstElementChild;let same=first===two&&swapped===two&&owner===a&&next===two;let count=list.length;let total=all.length;let textType=text.nodeType;").unwrap();
+        assert_eq!(vm.vars.get("same"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("count"),Some(&Val::Num(1.)));assert_eq!(vm.vars.get("total"),Some(&Val::Num(3.)));assert_eq!(vm.vars.get("textType"),Some(&Val::Num(3.)));
+        assert_eq!(d.text_content(1),"21 ");
+        assert!(vm.run(&mut d,"a.insertBefore(one,document.getElementById('outside'));").is_err());
+        assert!(vm.run(&mut d,"two.insertBefore(a,null);").is_err());
+        assert_eq!(d.text_content(1),"21 ");
+        vm.run(&mut d,"let gone=a.removeChild(two);let disconnected=gone.isConnected;let missing=a.querySelector('#outside');one.setAttribute('data-test','yes');let value=one.getAttribute('data-test');").unwrap();
+        assert_eq!(vm.vars.get("disconnected"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("missing"),Some(&Val::Null));assert_eq!(vm.vars.get("value"),Some(&Val::Text("yes".into())));
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
 }
