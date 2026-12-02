@@ -1,9 +1,9 @@
 use eframe::egui;
 use crate::engine::{Dom,Block,layout};
-use crate::engine::js::{FetchRequest,FetchResponse};
+use crate::engine::js::{FetchRequest,FetchResponse,FetchMethod,fetch_policy};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.24.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.25.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. Experimental JavaScript and layout.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime,net_jobs:Vec<(usize,Receiver<Result<FetchResponse,String>>)>}
 impl Page{
@@ -12,7 +12,7 @@ impl Page{
 fn resolve(base:&str,raw:&str)->Option<Url>{
     Url::parse(raw).or_else(|_|Url::parse(base).and_then(|u|u.join(raw))).ok().filter(|u|u.scheme()=="https"&&u.username().is_empty()&&u.password().is_none())
 }
-// No credentials, cookies, cross-origin access, redirects or arbitrary methods.
+// No credentials, cookies, cross-origin access or arbitrary methods.
 fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
     let origin=resolve("",document).ok_or("Fetch requires an HTTPS document")?.origin();
     let mut u=resolve(base,target).ok_or("Only HTTPS Fetch URLs are supported")?;
@@ -20,18 +20,50 @@ fn fetch_url(document:&str,base:&str,target:&str)->Result<Url,String>{
     u.set_fragment(None);Ok(u)
 }
 fn fetch_resource(document:&str,base:&str,request:FetchRequest)->Result<FetchResponse,String>{
-    let url=fetch_url(document,base,&request.target)?;
+    let mut url=fetch_url(document,base,&request.target)?;
     let client=reqwest::blocking::Client::builder().cookie_store(false).redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.24.0").build().map_err(|_|"Fetch client error")?;
-    let response=client.get(url).timeout(Duration::from_secs(5)).send().map_err(|_|"Fetch network error")?;
-    let status=response.status();
-    if status.is_redirection(){return Err("Fetch redirects are disabled".into())}
-    let final_url=response.url().to_string();
-    let mut bytes=Vec::new();response.take(16385).read_to_end(&mut bytes).map_err(|_|"Fetch body read error")?;
-    if bytes.len()>16384{return Err("Fetch response exceeds 16 KiB".into())}
-    let body=String::from_utf8_lossy(&bytes).into_owned();
-    if body.len()>16384{return Err("Fetch decoded response exceeds 16 KiB".into())}
-    Ok(FetchResponse{status:status.as_u16(),url:final_url,body})
+        .connect_timeout(Duration::from_secs(3)).user_agent("Rowser/0.25.0").build().map_err(|_|"Fetch client error")?;
+    let deadline=Instant::now()+Duration::from_secs(5);
+    let mut redirects=0usize;
+    loop{
+        let timeout=deadline.checked_duration_since(Instant::now()).filter(|v|!v.is_zero()).ok_or("Fetch timed out")?;
+        let mut builder=match request.method{FetchMethod::Get=>client.get(url.clone()),FetchMethod::Head=>client.head(url.clone())};
+        for (name,value) in &request.headers{
+            if !fetch_policy::request_header(name,value){return Err("Fetch header blocked".into())}
+            builder=builder.header(name.as_str(),value.as_str());
+        }
+        let response=builder.timeout(timeout).send().map_err(|_|"Fetch network error")?;
+        let status=response.status().as_u16();
+        if fetch_policy::redirect_status(status){
+            if !request.follow_redirects{return Err("Fetch redirects are disabled".into())}
+            if redirects>=fetch_policy::REDIRECT_LIMIT{return Err("Fetch redirect limit".into())}
+            let location=response.headers().get(reqwest::header::LOCATION).and_then(|h|h.to_str().ok()).filter(|s|!s.is_empty()&&s.len()<=8192).ok_or("Invalid Fetch redirect")?;
+            url=fetch_url(document,url.as_str(),location)?;
+            redirects+=1;continue
+        }
+        let final_url=response.url().to_string();
+        let mut headers=HashMap::new();
+        for name in ["content-type","content-length","content-language","cache-control","etag","last-modified","expires"]{
+            let values=response.headers().get_all(name);
+            let mut combined=String::new();let mut valid=true;
+            for value in values.iter(){
+                let Ok(value)=value.to_str()else{valid=false;break};
+                if combined.len()+value.len()+2>1024{valid=false;break}
+                if !combined.is_empty(){combined.push_str(", ")}
+                combined.push_str(value);
+            }
+            if valid&&response.headers().contains_key(name){headers.insert(name.into(),combined);}
+        }
+        fetch_policy::sanitize_response_headers(&mut headers);
+        let mut bytes=Vec::new();
+        if request.method==FetchMethod::Get{
+            response.take((fetch_policy::BODY_LIMIT+1) as u64).read_to_end(&mut bytes).map_err(|_|"Fetch body read error")?;
+        }
+        if bytes.len()>fetch_policy::BODY_LIMIT{return Err("Fetch response exceeds 16 KiB".into())}
+        let body=String::from_utf8_lossy(&bytes).into_owned();
+        if body.len()>fetch_policy::BODY_LIMIT{return Err("Fetch decoded response exceeds 16 KiB".into())}
+        return Ok(FetchResponse{status,url:final_url,body,headers,redirected:redirects>0})
+    }
 }
 impl Page{
     fn poll_fetch(&mut self)->bool{
@@ -65,7 +97,7 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
 fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
     reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.24.0").build().map_err(|e|e.to_string())
+        .user_agent("Rowser/0.25.0").build().map_err(|e|e.to_string())
 }
 fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32)->Result<Page,String>{
     let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
@@ -88,7 +120,7 @@ fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client,viewport:f32
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.24.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.25.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -503,7 +535,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 20</title><body><h1>JavaScript Lab 20</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальный HTTPS GET на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
+    let html=r##"<title>Rowser JS Lab 21</title><body><h1>JavaScript Lab 21</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><div style="--demo-color:#205fbb;--demo-size:20px;color:var(--demo-color);font-size:var(--demo-size);border:1px solid #ccc;padding:8px"><p>CSS-переменные работают</p></div><p>Fetch: экспериментальные HTTPS GET и HEAD, безопасные заголовки и ограниченные перенаправления на сайте с включённым JS. В локальной лаборатории сеть отключена.</p><h3>Layout Lab</h3><div style="display:grid;grid-template-columns:70px 1fr 2fr;gap:6px 10px"><span style="background:#ddeeff">70px</span><span style="background:#eeffdd">1fr</span><span style="background:#ffeedd">2fr</span><span>Row 2</span></div><div style="width:240px;max-width:85%;margin:8px auto;padding:6px 14px 10px 20px;box-sizing:border-box;background:#eef3fa;border:1px solid #aabbcc;border-radius:8px">Centered box</div><p id="dom-api">DOM API: ожидание</p><p id="aggregate">Promise.all: ожидание</p><p>Memory: освобождение недостижимых объектов после выполнения скрипта.</p><p id="async-await">Async/await: ожидание</p><p id="class-demo">Classes: ожидание</p><p id="exceptions">Exceptions: ожидание</p><p id="heap">Объекты: ожидание</p><p id="functions">Функции: ожидание</p><p id="promise">Promise: ожидание</p><p id="async">Microtask: ожидание</p><p id="loop-control">Циклы: ожидание</p><p id="move-result">DOM: ожидание</p><p id="json">JSON: ожидание</p><p id="logic">Логика: ожидание</p><p id="compat" data-test="yes">Совместимость: ожидание</p><style>@media (max-width: 600px){#compat{color:blue}} @media (min-width: 601px){#compat{color:green}}</style><select><option>Русский<option>English</select><input type="checkbox" aria-label="Тест checkbox"><textarea placeholder="Многострочное поле"></textarea><div style="background:#e8f1ff;border:2px solid #3475ce;border-radius:12px;padding:12px;margin:10px 0;width:90%"><strong>CSS Box Lab</strong><p>Фон, рамка и внутренние отступы контейнера.</p></div><div style="display:grid;grid-template-columns:repeat(2,1fr);gap:12px"><span>Колонка A</span><span>Колонка B</span><span>Колонка C</span><span>Колонка D</span></div><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><svg width="140" height="80" viewBox="0 0 140 80"><path d="M 0 40 Q 35 -20 70 40 Q 105 100 130 40" fill="none" stroke="#2864c5" stroke-width="4" transform="translate(4,0)"/><path d="M 10 15 L 25 15 L 25 30 Z" fill="green"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -546,7 +578,7 @@ fn js_demo()->Page{
     document.getElementById('class-demo').textContent='Classes: '+classResult;
     async function labAsync(){let v=await Promise.resolve(20);return v+22;}
     labAsync().then(v=>{document.getElementById('async-await').textContent='Async/await: '+v;});
-    console.log('JS Lab 20 ready');
+    console.log('JS Lab 21 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
     let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
@@ -617,5 +649,7 @@ mod fetch_policy_tests{
         }
         assert!(fetch_url(origin,"https://other.example/","data").is_err());
         assert!(fetch_url("about:js",origin,"/data").is_err());
+        assert_eq!(fetch_url(origin,"https://example.com/dir/first","second").unwrap().as_str(),"https://example.com/dir/second");
+        assert!(fetch_url(origin,"https://example.com/dir/first","//other.example/redirect").is_err());
     }
 }

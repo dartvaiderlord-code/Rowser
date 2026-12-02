@@ -1,4 +1,4 @@
-# Rowser 0.24.0
+# Rowser 0.25.0
 
 Самостоятельный экспериментальный движок на Rust, без WebView/Chromium/Servo/V8.
 - CSS: вложенные декорированные блоки с фоном, рамкой, радиусом, padding, ограниченными width/max-width/height и процентной шириной; горизонтальные отступы; простые равные ячейки grid/flex для одноэлементных детей. Это приближённая компоновка, не полный CSS box model.
@@ -8,7 +8,7 @@
 - JS Lab 4 проверяет CSS-контейнер, простые grid-ячейки и SVG-кривую вместе с предыдущими тестами.
 
 Google всё ещё может требовать полноценного JS/DOM. HTML-поиск DuckDuckGo сохранён. Не использовать для конфиденциальных данных. Кеширование и полноценные Flexbox/Grid, Promise/Fetch, SVG gradients пока отсутствуют.
-APK: Actions → Build Android APK → Artifacts → rowser-0.24-android-arm64.
+APK: Actions → Build Android APK → Artifacts → rowser-0.25-android-arm64.
 
 ## 0.9 — compatibility
 - HTML: optional end tags for common elements, generic bounded attributes, stricter raw-text end tags.
@@ -73,3 +73,6 @@ Native experimental Promise records with resolve/reject, then/catch, FIFO microt
 ## 0.24 preview
 - Resumable async function declarations and anonymous async function expressions. Whole-statement await, single variable declaration/assignment with await, return await; resumes via FIFO Promise reactions (including primitive values) with saved token position and lexical environment. No replay or blocking network wait. Explicit throws and rejected awaits reject the returned promise. Suspended frames participate in GC. Tests cover order, multiple awaits, synthetic Fetch completion across transactions, rejection, return await, fatal rollback and actual Lab 20.
 - Deliberately restricted subset: no async arrows/methods, top-level await, await nested inside expressions/loops/try blocks, destructuring, or full ECMAScript async semantics. Internal resource/policy errors remain fatal to the current transaction. Existing bounds apply; no new dependencies. Real Android network behavior still needs verification.
+
+## 0.25 preview
+- Experimental Fetch options: GET/HEAD, credentials omit only, allowlisted Accept/Accept-Language/Cache-Control, redirect error by default or explicitly follow up to 3 same-origin HTTPS redirects. No cookies, authorization, request bodies, CORS, arbitrary headers or non-HTTPS. One total 5-second request/redirect budget and 16 KiB decoded body cap. HTTP 304 is no longer treated as redirect. Response.redirected and read-only headers.get/has for seven allowlisted response headers; Set-Cookie is not exposed. Four requests per document retained. New pure Rust policy module and synthetic response regression tests. Actual Android HTTP requests and redirects still require device testing. No new dependencies.

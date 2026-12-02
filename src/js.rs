@@ -10,6 +10,9 @@ use std::collections::{HashMap,VecDeque};
 mod gc;
 #[path="async_js.rs"]
 mod async_js;
+#[path="fetch_policy.rs"]
+pub mod fetch_policy;
+pub use fetch_policy::{FetchRequest,FetchResponse,FetchMethod};
 use async_js::{AsyncFrame,AwaitDestination};
 #[derive(Clone,Debug,PartialEq)]
 enum Token{Id(String),Str(String),Num(f64),P(char),Op(String),End}
@@ -39,9 +42,9 @@ fn lex(s:&str)->R<Vec<Token>>{
     out.push(Token::End);Ok(out)
 }
 #[derive(Clone,Debug,PartialEq)]
-enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(usize),Object(usize),Promise(usize),Response(usize),Function(String),Null,Undefined}
+enum Val{Text(String),Num(f64),Bool(bool),Node(usize),Array(usize),Object(usize),Promise(usize),Response(usize),Headers(usize),Function(String),Null,Undefined}
 impl Val{
-    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Response(_)=>"[object Response]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
+    fn text(&self)->String{match self{Self::Text(v)=>v.clone(),Self::Num(v)=>v.to_string(),Self::Bool(v)=>v.to_string(),Self::Node(_)=>"[object Element]".into(),Self::Array(_)=>"[object Array]".into(),Self::Object(_)=>"[object Object]".into(),Self::Promise(_)=>"[object Promise]".into(),Self::Response(_)=>"[object Response]".into(),Self::Headers(_)=>"[object Headers]".into(),Self::Function(_)=>"function () { [Rowser code] }".into(),Self::Null=>"null".into(),Self::Undefined=>"undefined".into()}}
     fn truth(&self)->bool{match self{Self::Null|Self::Undefined=>false,Self::Bool(b)=>*b,Self::Num(n)=>*n!=0.&&!n.is_nan(),Self::Text(t)=>!t.is_empty(),_=>true}}
     fn type_name(&self)->&'static str{match self{Self::Undefined=>"undefined",Self::Num(_)=>"number",Self::Bool(_)=>"boolean",Self::Text(_)=>"string",Self::Function(_)=>"function",_=>"object"}}
     fn number(&self)->R<f64>{match self{Self::Num(v)=>Ok(*v),Self::Bool(v)=>Ok(if *v{1.}else{0.}),Self::Null=>Ok(0.),Self::Undefined=>Ok(f64::NAN),Self::Text(v)=>Ok(if v.trim().is_empty(){0.}else{v.trim().parse().unwrap_or(f64::NAN)}),_=>Err("not a number".into())}}
@@ -66,10 +69,6 @@ struct Aggregate{mode:AggregateMode,remaining:usize,values:Vec<Option<Val>>}
 struct PromiseRecord{result:Option<Result<Val,Val>>,waiting:Vec<Reaction>,aggregate:Option<Aggregate>}
 #[derive(Clone)]
 enum Microtask{Callback(String),Reaction(Reaction,Result<Val,Val>)}
-#[derive(Clone,Debug)]
-pub struct FetchRequest{pub id:usize,pub target:String}
-#[derive(Clone,Debug)]
-pub struct FetchResponse{pub status:u16,pub url:String,pub body:String}
 #[derive(Clone)]
 struct ResponseRecord{data:FetchResponse,used:bool}
 #[derive(Clone,Default)]
@@ -159,15 +158,40 @@ impl<'a> Parser<'a>{
         self.tick()?;
         if name=="fetch"{
             if !self.vm.fetch_enabled{return Err("Fetch API disabled for this document".into())}
-            let [Val::Text(target)]=args.as_slice()else{return Err("fetch requires one URL string".into())};
-            if target.is_empty()||target.len()>8192||target.chars().any(char::is_control){return Err("invalid fetch URL".into())}
+            let request=self.fetch_options(&args)?;
             if self.vm.fetch_count>=4{return Err("document fetch limit".into())}
             let id=self.vm.new_promise()?;
-            self.vm.fetch_count+=1;self.vm.fetch_queue.push(FetchRequest{id,target:target.clone()});self.vm.fetch_pending.push(id);
+            self.vm.fetch_count+=1;self.vm.fetch_queue.push(FetchRequest{id,..request});self.vm.fetch_pending.push(id);
             return Ok(Val::Promise(id))
         }
         let first=args.first().cloned().unwrap_or(Val::Null);
         match name{"Error"|"TypeError"|"RangeError"=>self.error_value(name,args),"String"=>Ok(Val::Text(first.text())),"Number"=>Ok(Val::Num(first.number().unwrap_or(f64::NAN))),"Boolean"=>Ok(Val::Bool(first.truth())),_=>Err("unknown function".into())}
+    }
+    fn fetch_options(&self,args:&[Val])->R<FetchRequest>{
+        let Some(Val::Text(target))=args.first()else{return Err("fetch requires URL string".into())};
+        if args.len()>2||target.is_empty()||target.len()>8192||target.chars().any(char::is_control){return Err("invalid fetch arguments".into())}
+        let mut request=FetchRequest{target:target.clone(),..Default::default()};
+        let Some(options)=args.get(1)else{return Ok(request)};
+        if matches!(options,Val::Undefined|Val::Null){return Ok(request)}
+        let Val::Object(id)=options else{return Err("Fetch options must be object".into())};
+        // Do not walk inherited properties or accept arbitrary header names.
+        for (name,value) in self.vm.object(*id)?{
+            match (name.as_str(),value){
+                ("method",Val::Text(method))=>request.method=match method.to_ascii_uppercase().as_str(){"GET"=>FetchMethod::Get,"HEAD"=>FetchMethod::Head,_=>return Err("only GET and HEAD are supported".into())},
+                ("redirect",Val::Text(mode))=>request.follow_redirects=match mode.as_str(){"follow"=>true,"error"=>false,_=>return Err("unsupported redirect mode".into())},
+                ("credentials",Val::Text(mode)) if mode=="omit"=>{},
+                ("headers",Val::Object(id))=>{
+                    for (key,value) in self.vm.object(*id)?{
+                        let name=key.to_ascii_lowercase();
+                        let Val::Text(value)=value else{return Err("Fetch header value must be string".into())};
+                        if !fetch_policy::request_header(&name,value)||request.headers.contains_key(&name){return Err("unsupported or duplicate Fetch header".into())}
+                        request.headers.insert(name,value.clone());
+                    }
+                },
+                _=>return Err("unsupported Fetch option".into())
+            }
+        }
+        Ok(request)
     }
     fn call_function(&mut self,name:&str,args:Vec<Val>)->R<Val>{
         self.invoke(name,args,Val::Undefined,false)
@@ -295,7 +319,7 @@ impl<'a> Parser<'a>{
             (Val::Node(i),"nextSibling"|"previousSibling"|"nextElementSibling"|"previousElementSibling")=>Ok(self.dom.sibling(i,key.starts_with("next"),key.contains("Element")).map(Val::Node).unwrap_or(Val::Null)),
             (Val::Response(id),k)=>{
                 let r=self.vm.responses.get(id).ok_or("invalid response")?;
-                match k{"status"=>Ok(Val::Num(r.data.status as f64)),"ok"=>Ok(Val::Bool((200..300).contains(&r.data.status))),"url"=>Ok(Val::Text(r.data.url.clone())),"bodyUsed"=>Ok(Val::Bool(r.used)),_=>Err("unsupported Response property".into())}
+                match k{"status"=>Ok(Val::Num(r.data.status as f64)),"ok"=>Ok(Val::Bool((200..300).contains(&r.data.status))),"url"=>Ok(Val::Text(r.data.url.clone())),"bodyUsed"=>Ok(Val::Bool(r.used)),"headers"=>Ok(Val::Headers(id)),"redirected"=>Ok(Val::Bool(r.data.redirected)),_=>Err("unsupported Response property".into())}
             },
             (Val::Node(i),"children")=>{let nodes=self.dom.nodes[i].children.iter().copied().filter(|&n|!self.dom.tag(n).is_empty()).take(128).map(Val::Node).collect();self.vm.new_array(nodes)},
             (Val::Node(i),"childElementCount")=>Ok(Val::Num(self.dom.nodes[i].children.iter().filter(|&&n|!self.dom.tag(n).is_empty()).count() as f64)),
@@ -311,6 +335,13 @@ impl<'a> Parser<'a>{
     fn method(&mut self,v:Val,key:&str,a:Vec<Val>)->R<Val>{
         let first=a.first().map(Val::text).unwrap_or_default();
         match v{
+            Val::Headers(id) if key=="get"||key=="has"=>{
+                let [Val::Text(name)]=a.as_slice()else{return Err("Headers requires one name".into())};
+                let name=name.to_ascii_lowercase();
+                let record=self.vm.responses.get(id).ok_or("invalid response headers")?;
+                let value=record.data.headers.get(&name);
+                Ok(if key=="has"{Val::Bool(value.is_some())}else{value.cloned().map(Val::Text).unwrap_or(Val::Null)})
+            },
             Val::Response(id) if key=="text"||key=="json"=>{
                 if !a.is_empty(){return Err("Response body method requires no arguments".into())}
                 let promise=self.vm.new_promise()?;
@@ -505,7 +536,7 @@ impl<'a> Parser<'a>{
     }
     fn binary(op:&str,lhs:Val,rhs:Val)->R<Val>{
         if matches!(op,"=="|"==="|"!="|"!=="){
-            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))|(Val::Response(a),Val::Response(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>a==b,(Val::Object(a),Val::Object(b))=>a==b,_=>false};
+            let strict=match (&lhs,&rhs){(Val::Num(a),Val::Num(b))=>a==b,(Val::Text(a),Val::Text(b))=>a==b,(Val::Bool(a),Val::Bool(b))=>a==b,(Val::Null,Val::Null)|(Val::Undefined,Val::Undefined)=>true,(Val::Node(a),Val::Node(b))|(Val::Promise(a),Val::Promise(b))|(Val::Response(a),Val::Response(b))|(Val::Headers(a),Val::Headers(b))=>a==b,(Val::Function(a),Val::Function(b))=>a==b,(Val::Array(a),Val::Array(b))=>a==b,(Val::Object(a),Val::Object(b))=>a==b,_=>false};
             let eq=strict||matches!(op,"=="|"!=")&&(matches!((&lhs,&rhs),(Val::Null,Val::Undefined)|(Val::Undefined,Val::Null))||matches!((&lhs,&rhs),(Val::Num(_),Val::Text(_))|(Val::Text(_),Val::Num(_))|(Val::Bool(_),Val::Num(_)|Val::Text(_))|(Val::Num(_)|Val::Text(_),Val::Bool(_)))&&lhs.number()?==rhs.number()?);
             return Ok(Val::Bool(if op.starts_with('!'){!eq}else{eq}))
         }
@@ -730,7 +761,7 @@ impl<'a> Parser<'a>{
             self.pos-=1;self.expr(0,0)?;
         }else if matches!(self.peek(),Token::P('.'|'['))&&matches!(self.lookup(&head),Ok(Val::Array(_)|Val::Object(_)|Val::Function(_))){
             self.collection_statement(&head)?;
-        }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_))){
+        }else if matches!(head.as_str(),"Promise"|"Object"|"Array"|"JSON")||self.peek()==&Token::P('.')&&matches!(self.lookup(&head),Ok(Val::Promise(_)|Val::Response(_)|Val::Headers(_))){
             self.pos-=1;self.expr(0,0)?;
         }else if head=="document"||self.peek()==&Token::P('.'){
             let v=if head=="document"{self.document(0)?}else{self.lookup(&head)?};
@@ -921,7 +952,8 @@ impl Runtime{
         let mut state=self.clone();let mut staged=dom.clone();state.fuel=4096;
         let completed=(||->R<()>{
             let value=match result{
-                Ok(r) if r.body.len()<=16384&&r.url.len()<=8192&&state.responses.len()<4=>{
+                Ok(mut r) if r.body.len()<=fetch_policy::BODY_LIMIT&&r.url.len()<=8192&&state.responses.len()<4=>{
+                    fetch_policy::sanitize_response_headers(&mut r.headers);
                     let n=state.responses.len();state.responses.push(ResponseRecord{data:r,used:false});Ok(Val::Response(n))
                 },
                 Ok(_)=>Err(Val::Text("Fetch response limit".into())),
@@ -1189,7 +1221,7 @@ mod tests{
         assert!(vm.take_fetch_requests().is_empty());assert!(!vm.has_fetch_work());
         vm.run(&mut d,"let seen=0;let url='';fetch('/data').then(r=>{seen=r.status;url=r.url;return r.json();}).then(v=>{document.getElementById('out').textContent=v.name;});").unwrap();
         let req=vm.take_fetch_requests();assert_eq!(req.len(),1);assert_eq!(req[0].target,"/data");assert_eq!(d.text_content(1),"old");
-        assert!(vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"name\":\"ready\"}".into()})));
+        assert!(vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"name\":\"ready\"}".into(),..Default::default()})));
         assert_eq!(d.text_content(1),"ready");assert_eq!(vm.vars.get("seen"),Some(&Val::Num(200.)));assert!(!vm.has_fetch_work());
         assert!(!vm.complete_fetch(&mut d,req[0].id,Err("duplicate".into())));
     }
@@ -1197,23 +1229,23 @@ mod tests{
         let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();vm.enable_fetch();
         vm.run(&mut d,"let message='';let ok=true;fetch('/missing').then(r=>{ok=r.ok;return r.text();}).then(t=>{message=t;});let failure='';fetch('/bad').catch(e=>{failure=e;});").unwrap();
         let req=vm.take_fetch_requests();
-        vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:404,url:"https://example.com/missing".into(),body:"not found".into()}));
+        vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:404,url:"https://example.com/missing".into(),body:"not found".into(),..Default::default()}));
         vm.complete_fetch(&mut d,req[1].id,Err("network error".into()));
         assert_eq!(vm.vars.get("message"),Some(&Val::Text("not found".into())));assert_eq!(vm.vars.get("ok"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("failure"),Some(&Val::Text("network error".into())));
         vm.run(&mut d,"let used=false;let rejected='';fetch('/json').then(r=>{r.text();used=r.bodyUsed;return r.json();}).catch(e=>{rejected=e;});").unwrap();
-        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/json".into(),body:"{}".into()}));
+        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/json".into(),body:"{}".into(),..Default::default()}));
         assert_eq!(vm.vars.get("used"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("rejected"),Some(&Val::Text("Response body already used".into())));
     }
     #[test] fn fetch_callback_rollback(){
         let mut d=Dom::parse("<p id='out'>old</p>");let mut vm=Runtime::default();vm.enable_fetch();
         vm.run(&mut d,"fetch('/data').then(r=>{document.getElementById('out').textContent='bad';fetch('/another');missing();});").unwrap();
-        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"ok".into()}));
+        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"ok".into(),..Default::default()}));
         assert_eq!(d.text_content(1),"old");assert!(vm.take_fetch_requests().is_empty());assert!(!vm.has_fetch_work());assert!(vm.last_error.is_some());
     }
     #[test] fn fetch_bad_json_and_limit(){
         let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();vm.enable_fetch();
         vm.run(&mut d,"let failure='';fetch('/bad').then(r=>r.json()).catch(e=>{failure=e;});").unwrap();
-        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/bad".into(),body:"[{\"a\":1},]".into()}));
+        let id=vm.take_fetch_requests()[0].id;vm.complete_fetch(&mut d,id,Ok(FetchResponse{status:200,url:"https://example.com/bad".into(),body:"[{\"a\":1},]".into(),..Default::default()}));
         assert!(matches!(vm.vars.get("failure"),Some(Val::Text(s)) if !s.is_empty()));assert!(vm.arrays.is_empty());assert!(vm.objects.is_empty());
         assert!(vm.run(&mut d,"fetch('/1');fetch('/2');fetch('/3');fetch('/4');").is_err());assert!(vm.take_fetch_requests().is_empty());
     }
@@ -1266,7 +1298,7 @@ mod tests{
         vm.run(&mut d,"let state={n:0};document.addEventListener('DOMContentLoaded',()=>{state.n+=1;});document.addEventListener('DOMContentLoaded',()=>{state.n+=2;});fetch('/data').then(r=>r.json()).then(v=>{state.n+=v.n;});").unwrap();
         let req=vm.take_fetch_requests();assert_eq!(req.len(),1);
         vm.finish_loading(&mut d);vm.run(&mut d,"let before=state.n;").unwrap();assert_eq!(vm.vars.get("before"),Some(&Val::Num(3.)));
-        vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":4}".into()}));
+        vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":4}".into(),..Default::default()}));
         vm.run(&mut d,"let after=state.n;").unwrap();assert_eq!(vm.vars.get("after"),Some(&Val::Num(7.)));assert!(vm.promises.is_empty());
         vm.run(&mut d,"fetch('/next');").unwrap();let next=vm.take_fetch_requests();
         assert_ne!(req[0].id,next[0].id);assert!(!vm.complete_fetch(&mut d,req[0].id,Err("stale".into())));
@@ -1352,7 +1384,7 @@ mod tests{
         assert_eq!(vm.vars.get("calls"),Some(&Val::Num(1.)));assert_eq!(d.text_content(1),"old");
         let req=vm.take_fetch_requests();assert_eq!(req.len(),1);
         vm.run(&mut d,"let trash={};trash=null;let result=0;pending.then(v=>{result=v;});").unwrap();
-        assert!(vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":5}".into()})));
+        assert!(vm.complete_fetch(&mut d,req[0].id,Ok(FetchResponse{status:200,url:"https://example.com/data".into(),body:"{\"n\":5}".into(),..Default::default()})));
         assert_eq!(d.text_content(1),"7");assert_eq!(vm.vars.get("calls"),Some(&Val::Num(1.)));assert_eq!(vm.vars.get("result"),Some(&Val::Num(5.)));
         assert!(vm.environments.iter().all(Option::is_none));
     }
@@ -1368,6 +1400,28 @@ mod tests{
         for code in ["await Promise.resolve(1);","async function bad(){await 1;while(true){}}bad();","async function bad(){let a=1+await Promise.resolve(1);}bad();","async function bad(){try{await 1;}catch(e){}}bad();","async function bad(){await 1;fetch('/x');missing();}bad();"]{
             assert!(vm.run(&mut d,code).is_err(),"{code}");
             assert!(vm.take_fetch_requests().is_empty());assert!(vm.promises.is_empty());assert!(vm.environments.is_empty());assert!(vm.functions.is_empty());
+        }
+    }
+    #[test] fn fetch_options_and_safe_response_headers(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();vm.enable_fetch();
+        vm.run(&mut d,"let status=0;let mime='';let redirected=false;let secret=true;let length='';fetch('/data',{method:'head',redirect:'follow',credentials:'omit',headers:{Accept:'application/json','Accept-Language':'ru'}}).then(r=>{status=r.status;mime=r.headers.get('Content-Type');secret=r.headers.has('Set-Cookie');redirected=r.redirected;let h=r.headers;length=h.get('Content-Length');});").unwrap();
+        let requests=vm.take_fetch_requests();assert_eq!(requests.len(),1);let req=&requests[0];
+        assert_eq!(req.method,FetchMethod::Head);assert!(req.follow_redirects);assert_eq!(req.headers.get("accept").map(String::as_str),Some("application/json"));
+        let headers=HashMap::from([("content-type".into(),"application/json".into()),("content-length".into(),"42".into()),("set-cookie".into(),"private".into())]);
+        assert!(vm.complete_fetch(&mut d,req.id,Ok(FetchResponse{status:200,url:"https://example.com/final".into(),headers,redirected:true,..Default::default()})));
+        assert_eq!(vm.vars.get("status"),Some(&Val::Num(200.)));assert_eq!(vm.vars.get("mime"),Some(&Val::Text("application/json".into())));assert_eq!(vm.vars.get("secret"),Some(&Val::Bool(false)));assert_eq!(vm.vars.get("redirected"),Some(&Val::Bool(true)));assert_eq!(vm.vars.get("length"),Some(&Val::Text("42".into())));
+        vm.run(&mut d,"fetch('/plain');").unwrap();let req=vm.take_fetch_requests().pop().unwrap();assert_eq!(req.method,FetchMethod::Get);assert!(!req.follow_redirects);assert!(req.headers.is_empty());
+    }
+    #[test] fn fetch_options_fail_closed(){
+        let mut d=Dom::parse("<p>test</p>");let mut vm=Runtime::default();vm.enable_fetch();
+        for source in [
+            "fetch('/x',{method:'POST'});","fetch('/x',{credentials:'include'});","fetch('/x',{redirect:'manual'});",
+            "fetch('/x',{headers:{Cookie:'secret'}});","fetch('/x',{headers:{Authorization:'secret'}});",
+            "fetch('/x',{headers:{Accept:'a',accept:'b'}});","fetch('/x',{headers:{Accept:'a\\r\\nb'}});",
+            "fetch('/x',{body:'secret'});","fetch('/x',{mode:'cors'});","fetch('/x',{headers:{Accept:1}});"
+        ]{
+            assert!(vm.run(&mut d,source).is_err(),"{source}");
+            assert!(vm.take_fetch_requests().is_empty());assert!(!vm.has_fetch_work());assert_eq!(vm.fetch_count,0);
         }
     }
     #[test] fn event_state(){let mut d=Dom::parse("<p id='x'>0</p>");let mut vm=Runtime::default();vm.run(&mut d,"let n=0;").unwrap();for _ in 0..2{vm.run(&mut d,"n=n+1;document.querySelector('#x').textContent=n;").unwrap();}assert_eq!(super::super::layout(&d,&[])[0].text,"2");}
