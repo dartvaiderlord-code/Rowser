@@ -30,7 +30,7 @@ pub fn declarations(body:&str,st:&mut Style){
         match key.as_str(){
             "color"=>if let Some(c)=color(&val){st.color=Some(c)},
             "background"|"background-color"=>if let Some(c)=color(&val){st.background=Some(c)}else if val=="transparent"{st.background=None},
-            "font-size"=>if let Some(n)=px(&val){st.size=n.clamp(8.,80.)},
+            "font-size"=>{let n=if let Some(v)=val.strip_suffix("rem"){v.parse::<f32>().ok().map(|v|v*16.)}else if let Some(v)=val.strip_suffix("em"){v.parse::<f32>().ok().map(|v|v*st.size)}else if let Some(v)=val.strip_suffix("%"){v.parse::<f32>().ok().map(|v|v*st.size/100.)}else{px(&val)};if let Some(n)=n.filter(|n|n.is_finite()){st.size=n.clamp(8.,80.)}},
             "font-weight"=>st.bold=val=="bold"||val=="bolder"||val.parse::<u16>().is_ok_and(|n|n>=600),
             "font-style"=>st.italic=val=="italic"||val=="oblique",
             "display"=>st.display=Some(val),

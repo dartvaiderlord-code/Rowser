@@ -2,7 +2,7 @@ use eframe::egui;
 use crate::engine::{Dom,Block,layout};
 use std::{collections::HashMap,io::{Read,Cursor},sync::mpsc::{self,Receiver},time::{Duration,Instant}};
 use url::Url;
-const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.6.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
+const HOME:&str="<title>Rowser</title><style>h1{color:#2767c5} p{font-size:17px}</style><h1>Rowser 0.7.0</h1><p>Enter a website or search above.</p><p><a href='https://example.com/'>Example Domain</a></p><p><a href='https://ya.ru/'>Yandex</a></p><p><a href='https://en.wikipedia.org/'>Wikipedia</a></p><p>Experimental independent Rust engine. No JavaScript yet.</p>";
 struct Picture{size:[usize;2],rgba:Vec<u8>}
 struct Page{url:String,base:String,title:String,blocks:Vec<Block>,pictures:HashMap<String,Picture>,dom:Dom,styles:Vec<String>,vm:crate::engine::js::Runtime}
 impl Page{
@@ -18,23 +18,31 @@ fn download(client:&reqwest::blocking::Client,url:Url,max:usize,timeout:Duration
     let mut bytes=Vec::new();response.take(max as u64+1).read_to_end(&mut bytes).map_err(|e|e.to_string())?;
     if bytes.len()>max{return Err("Resource exceeds size limit".into())}Ok((final_url,ct,bytes))
 }
-fn fetch(input:String,scripts:bool)->Result<Page,String>{
-    let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
-    let client=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(5))
+fn make_client(cookies:bool)->Result<reqwest::blocking::Client,String>{
+    reqwest::blocking::Client::builder().cookie_store(cookies).connect_timeout(Duration::from_secs(5))
         .redirect(reqwest::redirect::Policy::custom(|a|{if a.url().scheme()!="https"||!a.url().username().is_empty()||a.url().password().is_some()||a.previous().len()>=8{a.error("Unsafe or excessive redirect")}else{a.follow()}}))
-        .user_agent("Rowser/0.6.0").build().map_err(|e|e.to_string())?;
-    let (url,ct,bytes)=download(&client,u,2_000_000,Duration::from_secs(15))?;
-    if !ct.is_empty()&&!ct.starts_with("text/html")&&!ct.starts_with("text/plain")&&!ct.starts_with("application/xhtml+xml"){return Err(format!("Unsupported content type: {ct}"))}
-    let encoding=ct.split(';').find_map(|s|s.trim().strip_prefix("charset=")).map(|s|s.trim_matches('"').as_bytes()).and_then(encoding_rs::Encoding::for_label).unwrap_or(encoding_rs::UTF_8);
-    let (html,_,_)=encoding.decode(&bytes);let mut d=Dom::parse(&html);
+        .user_agent("Rowser/0.7.0").build().map_err(|e|e.to_string())
+}
+fn fetch(input:String,scripts:bool,client:reqwest::blocking::Client)->Result<Page,String>{
+    let u=resolve("",&input).ok_or("Only HTTPS URLs are supported")?;
+    let mut current=u;let mut visited=std::collections::HashSet::new();
+    let (url,mut d,base)=loop{
+        if visited.len()>=5||!visited.insert(current.to_string()){return Err("Слишком много перенаправлений HTML".into())}
+        let (url,ct,bytes)=download(&client,current,2_000_000,Duration::from_secs(12))?;
+        if !ct.is_empty()&&!ct.starts_with("text/html")&&!ct.starts_with("text/plain")&&!ct.starts_with("application/xhtml+xml"){return Err(format!("Unsupported content type: {ct}"))}
+        let encoding=ct.split(';').find_map(|s|s.trim().strip_prefix("charset=")).map(|s|s.trim_matches('"').as_bytes()).and_then(encoding_rs::Encoding::for_label).unwrap_or(encoding_rs::UTF_8);
+        let (html,_,_)=encoding.decode(&bytes);let d=Dom::parse(&html);
+        let base=d.base_href().and_then(|h|resolve(&url,h)).map(|u|u.to_string()).unwrap_or_else(||url.clone());
+        if let Some((delay,dest))=d.refresh(){if let Some(next)=resolve(&base,&dest){if next.as_str()!=url{if delay>0.{std::thread::sleep(Duration::from_secs_f32(delay));}current=next;continue}}}
+        break (url,d,base)
+    };
     let mut vm=crate::engine::js::Runtime::default();
-    let base=d.base_href().and_then(|h|resolve(&url,h)).map(|u|u.to_string()).unwrap_or_else(||url.clone());
     let deadline=Instant::now()+Duration::from_secs(15);
     if scripts{
         let descriptors:Vec<(Option<String>,String)>=d.nodes.iter().enumerate().filter(|(i,n)|d.tag(*i)=="script"&&matches!(n.attr("type").unwrap_or(""),""|"text/javascript"|"application/javascript")).take(12).map(|(i,n)|(n.attr("src").map(str::to_owned),d.text_content(i))).collect();
         let origin=Url::parse(&url).ok().map(|u|u.origin());
         // External scripts are restricted to the document origin and never follow redirects.
-        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.6.0").build().map_err(|e|e.to_string())?;
+        let direct=reqwest::blocking::Client::builder().connect_timeout(Duration::from_secs(3)).redirect(reqwest::redirect::Policy::none()).user_agent("Rowser/0.7.0").build().map_err(|e|e.to_string())?;
         for (src,code) in descriptors{
             if Instant::now()>=deadline{vm.skipped+=1;break}
             if let Some(src)=src{
@@ -49,11 +57,12 @@ fn fetch(input:String,scripts:bool)->Result<Page,String>{
             }else{vm.execute(&mut d,&code);}
         }
     }
+    let resource_client=make_client(false)?;
     let mut styles=vec![];
     for h in d.stylesheets(){
         if Instant::now()>=deadline{break}
         if let Some(u)=resolve(&base,&h){
-            if let Ok((_,ct,b))=download(&client,u,250_000,Duration::from_secs(3)){if ct.starts_with("text/css"){styles.push(String::from_utf8_lossy(&b).into_owned())}}
+            if let Ok((_,ct,b))=download(&resource_client,u,250_000,Duration::from_secs(3)){if ct.starts_with("text/css"){styles.push(String::from_utf8_lossy(&b).into_owned())}}
         }
     }
     let blocks=layout(&d,&styles);let mut pictures=HashMap::new();
@@ -61,9 +70,17 @@ fn fetch(input:String,scripts:bool)->Result<Page,String>{
     for block in &blocks{
         if attempted.len()>=8||Instant::now()>=deadline{break}
         let Some(raw)=&block.image else{continue};
-        let Some(u)=resolve(&base,raw) else{continue};
         if !attempted.insert(raw.clone()){continue}
-        if let Ok((_,ct,bytes))=download(&client,u,2_000_000,Duration::from_secs(3)){
+        if let Some(i)=raw.strip_prefix("rowser-inline-svg:").and_then(|s|s.parse::<usize>().ok()).filter(|i|*i<d.nodes.len()){
+            if let Some(r)=crate::engine::svg::render(&d,i){pictures.insert(raw.clone(),Picture{size:[r.width,r.height],rgba:r.rgba});}
+            continue
+        }
+        let Some(u)=resolve(&base,raw) else{continue};
+        if let Ok((_,ct,bytes))=download(&resource_client,u,2_000_000,Duration::from_secs(3)){
+            if ct.starts_with("image/svg+xml"){
+                if bytes.len()<=128_000{if let Ok(s)=std::str::from_utf8(&bytes){let svg=Dom::parse(s);if let Some(i)=(0..svg.nodes.len()).find(|&i|svg.tag(i)=="svg"){if let Some(r)=crate::engine::svg::render(&svg,i){pictures.insert(raw.clone(),Picture{size:[r.width,r.height],rgba:r.rgba});}}}}
+                continue
+            }
             if !ct.starts_with("image/"){continue}
             if let Ok(mut reader)=image::ImageReader::new(Cursor::new(bytes)).with_guessed_format(){
                 let mut limits=image::Limits::default();limits.max_image_width=Some(2048);limits.max_image_height=Some(2048);limits.max_alloc=Some(24*1024*1024);reader.limits(limits);
@@ -90,10 +107,10 @@ fn search_url(query:&str)->Url{
 enum EditTarget{Address,Field(usize)}
 struct Tab{
     address:String,page:Page,pending:Option<Receiver<Result<Page,String>>>,error:String,history:Vec<String>,index:usize,
-    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool
+    textures:HashMap<String,egui::TextureHandle>,page_id:u64,pending_history:Option<(String,Option<usize>)>,values:HashMap<usize,String>,zoom:f32,keyboard:Option<EditTarget>,russian:bool,shift:bool,symbols:bool,native_keyboard:bool,menu:bool,bookmarks:Vec<(String,String)>,scripts:bool,cookies:bool,client:Option<reqwest::blocking::Client>,last_query:Option<String>,show_history:bool
 }
 impl Tab{
-    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false}}
+    pub fn new()->Self{Self{address:"".into(),page:Page::home(),pending:None,error:String::new(),history:vec!["about:home".into()],index:0,textures:HashMap::new(),page_id:0,pending_history:None,values:HashMap::new(),zoom:1.0,keyboard:None,russian:true,shift:false,symbols:false,native_keyboard:true,menu:false,bookmarks:vec![],scripts:false,cookies:false,client:None,last_query:None,show_history:false}}
     fn commit(&mut self,p:Page,history:Option<usize>){
         if let Some(i)=history{self.index=i;self.history[i]=p.url.clone()}else{self.history.truncate(self.index+1);self.history.push(p.url.clone());self.index=self.history.len()-1}
         self.address=if p.url=="about:home"{String::new()}else{p.url.clone()};self.page=p;self.keyboard=None;self.values.clear();self.textures.clear();self.page_id=self.page_id.wrapping_add(1);self.error.clear();
@@ -104,7 +121,13 @@ impl Tab{
         if t=="about:home"{self.commit(Page::home(),history);return}
         if t=="about:js"{self.commit(js_demo(),history);return}
         self.pending_history=Some((t.clone(),history));let(tx,rx)=mpsc::channel();self.pending=Some(rx);
-        let scripts=self.scripts;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts));});
+        if let Ok(u)=Url::parse(&t){
+            if let Some((_,q))=u.query_pairs().find(|(k,_)|k=="q"||k=="text"){self.last_query=Some(q.into_owned());}
+            else if !u.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com"){self.last_query=None;}
+        }
+        if self.client.is_none(){match make_client(self.cookies){Ok(c)=>self.client=Some(c),Err(e)=>{self.pending=None;self.pending_history=None;self.error=e;return}}}
+        let client=self.client.as_ref().unwrap().clone();
+        let scripts=self.scripts;std::thread::spawn(move||{let _=tx.send(fetch(t,scripts,client));});
     }
 }
 fn rgb(c:[u8;3])->egui::Color32{egui::Color32::from_rgb(c[0],c[1],c[2])}
@@ -116,6 +139,13 @@ impl Tab{
                 Err(mpsc::TryRecvError::Disconnected)=>{self.pending=None;self.pending_history=None;self.error="Network worker stopped".into();self.address=self.page.url.clone();},
                 Err(mpsc::TryRecvError::Empty)=>ctx.request_repaint_after(Duration::from_millis(100))
             }
+        }
+        if self.scripts||self.page.url=="about:js"{
+            if self.page.vm.next_timer().is_some_and(|at|at<=Instant::now()){
+                for (&i,v) in &self.values{if i<self.page.dom.nodes.len(){self.page.dom.set_attr(i,"value",v);}}
+                if self.page.vm.poll_timer(&mut self.page.dom){self.page.blocks=layout(&self.page.dom,&self.page.styles);self.page.title=self.page.dom.title();for (&i,v) in &mut self.values{if let Some(n)=self.page.dom.nodes.get(i){if let Some(value)=n.attr("value"){*v=value.into();}}}}
+            }
+            if let Some(at)=self.page.vm.next_timer(){ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));}
         }
         let mobile=cfg!(target_os="android")||ctx.screen_rect().width()<600.;
         let mut submit=None;let mut run_event=None;
@@ -150,6 +180,9 @@ impl Tab{
             if self.menu{
                 ui.separator();
                 ui.checkbox(&mut self.scripts,"Экспериментальный JS (после обновления страницы)");
+                if ui.checkbox(&mut self.cookies,"Cookies в этой вкладке").changed(){self.client=None;}
+                if ui.button("Очистить cookies").clicked(){self.client=None;}
+                if ui.button("История").clicked(){self.show_history=!self.show_history;}
                 if ui.button("Тест JavaScript").clicked(){self.menu=false;self.open("about:js".into(),None);}
                 ui.small(format!("JS: выполнено {}, пропущено {}",self.page.vm.executed,self.page.vm.skipped));
                 if let Some(e)=&self.page.vm.last_error{ui.small(format!("JS: {e}"));}
@@ -162,6 +195,7 @@ impl Tab{
                     if self.page.url.starts_with("https://")&&ui.button("В закладки").clicked()&&!self.bookmarks.iter().any(|(u,_)|u==&self.page.url){self.bookmarks.push((self.page.url.clone(),self.page.title.clone()));}
                 });
                 let mut dest=None;
+                if self.show_history{egui::ScrollArea::vertical().max_height(130.).id_salt(("history",tab_id)).show(ui,|ui|{for u in self.history.iter().rev().take(30){if ui.link(u).clicked(){dest=Some(u.clone());}}});}
                 for (u,t) in &self.bookmarks{if ui.link(if t.is_empty(){u}else{t}).clicked(){dest=Some(u.clone());}}
                 if let Some(u)=dest{self.menu=false;self.open(u,None);}
             }
@@ -207,8 +241,9 @@ impl Tab{
         let mut clicked=None;
         let mut rows:Vec<Vec<usize>>=vec![];
         for (i,b) in self.page.blocks.iter().enumerate(){if b.new_line||rows.is_empty(){rows.push(vec![])}rows.last_mut().unwrap().push(i);}
-        let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;
+        let page_id=(self.page_id,tab_id);let page=&self.page;let textures=&mut self.textures;let values=&mut self.values;let zoom=self.zoom;let mut edit_field=None;let native=self.native_keyboard;let js_enabled=self.scripts;let last_query=self.last_query.as_deref();
         egui::CentralPanel::default().frame(egui::Frame::new().fill(egui::Color32::WHITE).inner_margin(egui::Margin::same(10))).show(ctx,|ui|{
+            ui.visuals_mut().widgets.inactive.bg_stroke=egui::Stroke::new(1.,egui::Color32::from_gray(180));
             
             if page.url=="about:home"{
                 ui.add_space(36.);
@@ -220,6 +255,11 @@ impl Tab{
                     }});ui.add_space(12.);
                 });
                 return;
+            }
+            if let Ok(u)=Url::parse(&page.url){
+                let google=u.host_str().is_some_and(|h|h=="google.com"||h=="www.google.com");
+                let blocked=google&&(u.path().contains("/httpservice/retry/")||u.path()=="/search"&&page.blocks.len()<8);
+                if blocked{ui.group(|ui|{ui.label("Google требует возможности, которые Rowser пока не поддерживает.");if let Some(q)=last_query{if ui.button("Искать тот же запрос через HTML-поиск").clicked(){clicked=Some(search_url(q).to_string());}}});ui.add_space(8.);}
             }
             if page.blocks.is_empty() || !page.blocks.iter().any(|b|!b.text.trim().is_empty()||b.control.is_some()||b.image.is_some()){
                 ui.add_space(24.);ui.heading("Страница не отобразилась");ui.label("Возможно, сайт требует JavaScript. Rowser поддерживает лишь небольшой поднабор JavaScript.");
@@ -245,9 +285,9 @@ impl Tab{
                                 if tag=="textarea"||tag=="input"&&matches!(typ.as_str(),"text"|"search"|"email"|"url"|"tel"|"number"){
                                     let val=values.entry(id).or_insert_with(||node.attr("value").unwrap_or("").to_string());
                                     let hint=node.attr("placeholder").or(node.attr("name")).unwrap_or("Текст");
-                                    let w=ui.available_width().min(320.).max(60.);
+                                    let w=ui.available_width().min(360.).max(60.);
                                     if native{
-                                        let edit=egui::TextEdit::singleline(val).id_salt((page_id,id)).hint_text(hint).char_limit(4096);
+                                        let edit=egui::TextEdit::singleline(val).id_salt((page_id,id)).hint_text(hint).char_limit(4096).margin(egui::Margin::symmetric(8,5));
                                         let r=ui.add_sized([w,36.],edit);
                                         if r.lost_focus()&&ui.input(|i|i.key_pressed(egui::Key::Enter)){r.surrender_focus();submit=Some(id);}
                                     }else{
@@ -389,7 +429,7 @@ fn chrome_style(ui:&mut egui::Ui){
     v.extreme_bg_color=egui::Color32::from_rgb(12,23,39);
 }
 fn js_demo()->Page{
-    let html=r##"<title>Rowser JS Lab 2</title><body><h1>JavaScript Lab 2</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><script>
+    let html=r##"<title>Rowser JS Lab 3</title><body><h1>JavaScript Lab 3</h1><p>Функции, циклы, массивы, DOM и события.</p><h2 id="counter">0</h2><button id="plus" type="button">+1</button><button type="button" onclick="n=0;document.getElementById('counter').textContent=n;">Сброс</button><p id="result">Ожидание</p><button id="add" type="button">Добавить элемент DOM</button><section id="items"></section><p id="timer">Таймер: ожидание</p><p id="for">Цикл: ожидание</p><svg width="140" height="80" viewBox="0 0 140 80"><rect x="4" y="4" width="132" height="72" fill="#dbeafe"/><circle cx="40" cy="40" r="24" fill="#2563eb"/><polygon points="78,60 100,15 126,60" fill="#22a060"/></svg><script>
     let n=0;
     function inc(){n=n+1;document.getElementById('counter').textContent=n;}
     function twice(x){return x*2;}
@@ -399,8 +439,13 @@ fn js_demo()->Page{
     function add(){let p=document.createElement('p');p.textContent='Новый элемент DOM';p.style.color='blue';document.getElementById('items').appendChild(p);}
     let plus=document.getElementById('plus');plus.addEventListener('click',inc);
     let button=document.getElementById('add');button.addEventListener('click',add);
-    console.log('JS Lab 2 ready');
+    let total=0;for(let j=0;j<5;j++){total=total+j;}
+    document.getElementById('for').textContent='Цикл for = '+total;
+    function timerDone(){document.getElementById('timer').textContent='Таймер: готово';document.getElementById('timer').style.color='green';}
+    setTimeout(timerDone,1200);
+    console.log('JS Lab 3 ready');
     </script></body>"##;
     let mut dom=Dom::parse(html);let mut vm=crate::engine::js::Runtime::default();vm.inline_scripts(&mut dom);
-    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures:HashMap::new(),dom,styles:vec![],vm}
+    let mut pictures=HashMap::new();for i in 0..dom.nodes.len(){if dom.tag(i)=="svg"{if let Some(r)=crate::engine::svg::render(&dom,i){pictures.insert(format!("rowser-inline-svg:{i}"),Picture{size:[r.width,r.height],rgba:r.rgba});}}}
+    Page{url:"about:js".into(),base:"about:js".into(),title:dom.title(),blocks:layout(&dom,&[]),pictures,dom,styles:vec![],vm}
 }

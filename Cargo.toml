@@ -1,11 +1,11 @@
 [package]
 name = "rowser"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 [lib]
 crate-type = ["rlib", "cdylib"]
 [dependencies]
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli", "deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli", "deflate", "cookies"] }
 url = "2.5"
 encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

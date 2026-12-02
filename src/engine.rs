@@ -58,7 +58,7 @@ impl Dom {
                 let n = raw.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(raw.len()); let tag = raw[..n].to_ascii_lowercase();
                 if closing { if let Some(i) = stack.iter().rposition(|id| matches!(&d.nodes[*id].kind, Kind::Element { tag: t, .. } if t == &tag)) { if i > 0 { stack.truncate(i); } } continue; }
                 let mut node = element(&tag, attr(&raw[n..], "href"));
-                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected","onclick","list-style"] {
+                for key in ["id","class","style","src","alt","width","height","rel","type","hidden","aria-hidden","action","method","name","value","placeholder","disabled","autocomplete","maxlength","align","form","formaction","formmethod","checked","selected","onclick","list-style","http-equiv","content","viewbox","x","y","cx","cy","r","rx","ry","x1","y1","x2","y2","fill","stroke","stroke-width","points","opacity"] {
                     if let Some(value) = attr(&raw[n..], key) { node.attrs.push((key.into(),value)); }
                 }
                 let id = d.add(parent,node);
@@ -85,17 +85,35 @@ mod css;
 pub use css::Style;
 #[path="js.rs"]
 pub mod js;
+#[path="svg.rs"]
+pub mod svg;
 impl Node {
     pub fn attr(&self, key:&str)->Option<&str> {
         self.attrs.iter().find(|(k,_)|k==key).map(|(_,v)|v.as_str())
     }
 }
 impl Dom {
+    pub fn refresh(&self)->Option<(f32,String)>{
+        self.nodes.iter().enumerate().find_map(|(i,n)|{
+            if self.tag(i)!="meta"||!n.attr("http-equiv").is_some_and(|s|s.eq_ignore_ascii_case("refresh")){return None}
+            let (delay,target)=n.attr("content")?.split_once(';')?;
+            let delay=delay.trim().parse::<f32>().ok()?;
+            if !delay.is_finite()||delay<0.||delay>1.{return None}
+            let (k,v)=target.trim().split_once('=')?;
+            if !k.trim().eq_ignore_ascii_case("url"){return None}
+            let v=v.trim().trim_matches(['\'','"']);
+            if v.is_empty()||v.len()>8192{return None}
+            Some((delay,v.into()))
+        })
+    }
     pub fn stylesheets(&self)->Vec<String>{
         self.nodes.iter().filter_map(|n| match &n.kind {
             Kind::Element{tag,href:Some(h)} if tag=="link" && n.attr("rel").is_some_and(|r|r.split_whitespace().any(|s|s.eq_ignore_ascii_case("stylesheet"))) => Some(h.clone()),
             _=>None
         }).take(4).collect()
+    }
+    pub fn connected(&self,i:usize)->bool{
+        let mut p=Some(i);for _ in 0..130{match p{Some(0)=>return true,Some(j)=>p=self.nodes.get(j).and_then(|n|n.parent),None=>return false}}false
     }
     pub fn text_content(&self,i:usize)->String{
         fn collect(d:&Dom,i:usize,out:&mut String){if out.len()>32768{return}match &d.nodes[i].kind{Kind::Text(s)=>{out.push_str(s);},_=>for c in &d.nodes[i].children{collect(d,*c,out)}}}
@@ -160,7 +178,7 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                 if !text.is_empty(){out.push(Block{text,style:st,link,image:None,new_line:*nl,control:None,event:None});*nl=false;}
             }
             Kind::Element{tag,href}=>{
-                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"svg"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
+                if matches!(tag.as_str(),"head"|"script"|"style"|"title"|"meta"|"link"|"template"|"xmp"|"iframe"|"object"|"canvas") || n.attr("hidden").is_some() || n.attr("aria-hidden")==Some("true"){return}
                 let mut block=matches!(tag.as_str(),"body"|"div"|"p"|"section"|"article"|"header"|"footer"|"main"|"nav"|"aside"|"ul"|"ol"|"li"|"h1"|"h2"|"h3"|"h4"|"h5"|"h6"|"blockquote"|"pre"|"table"|"tr"|"form");
                 let mut link=link;
                 match tag.as_str() {
@@ -188,6 +206,9 @@ pub fn layout(dom:&Dom, external:&[String])->Vec<Block>{
                     if typ=="hidden"{return}
                     let label=if tag=="button" { n.children.iter().filter_map(|j|if let Kind::Text(t)=&d.nodes[*j].kind{Some(t.as_str())}else{None}).collect::<Vec<_>>().join(" ") } else { n.attr("placeholder").or_else(||n.attr("value")).unwrap_or("").into() };
                     out.push(Block{text:label,style:st,link:None,image:None,new_line:*nl,control:Some(i),event:n.attr("onclick").map(|_|i)});*nl=false;return;
+                }
+                if tag=="svg"{
+                    out.push(Block{text:"SVG".into(),style:st,link,image:Some(format!("rowser-inline-svg:{i}")),new_line:*nl,control:None,event:None});*nl=false;return;
                 }
                 if tag=="img" {
                     if st.width.is_none(){st.width=n.attr("width").and_then(|v|v.parse::<f32>().ok()).filter(|v|v.is_finite()&&*v>0.);}
@@ -240,6 +261,11 @@ mod tests{
     #[test] fn simple_flex_grid(){
         let d=Dom::parse("<div style='display:flex'><div>A</div><div>B</div></div><div style='display:grid;grid-template-columns:repeat(2,1fr)'><div>C</div><div>D</div><div>E</div></div>");
         let b=layout(&d,&[]);assert_eq!(b.len(),5);assert!(b[0].new_line);assert!(!b[1].new_line);assert!(b[2].new_line);assert!(!b[3].new_line);assert!(b[4].new_line);
+    }
+    #[test] fn refresh_parsing(){
+        let d=Dom::parse("<meta http-equiv='Refresh' content='0; URL=/next?a=1&amp;b=2'>");
+        assert_eq!(d.refresh(),Some((0.,"/next?a=1&b=2".into())));
+        assert!(Dom::parse("<meta http-equiv='refresh' content='30;url=/next'>").refresh().is_none());
     }
     #[test] fn cascade(){
         let d=Dom::parse("<style>#a{color:blue}p{color:red}</style><p id='a' style='color:green'>hi</p>");
