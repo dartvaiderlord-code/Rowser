@@ -226,13 +226,35 @@ public final class GoogleProbe extends Instrumentation{
         swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
         swipePage(.5f,.25f,.5f,.68f);awaitChrome(true,height[0],cssHeight);
         tapMenuItem("Адресная строка");tapText("Свайп влево или вправо: скрыть / показать");
-        swipePage(.5f,.68f,.5f,.24f);awaitChrome(true,height[0],cssHeight);
+        awaitChrome(false,height[0],cssHeight);
+        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
+        swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
         swipePage(.25f,.45f,.75f,.45f);awaitChrome(false,height[0],cssHeight);
         swipePage(.75f,.45f,.25f,.45f);awaitChrome(true,height[0],cssHeight);
         swipePage(.75f,.45f,.25f,.45f);awaitChrome(false,height[0],cssHeight);
         swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
+        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        evaluate("window.resizeCount=0;true;");
+        awaitChrome(false,height[0],evaluate("innerHeight"));
+        swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
+    }
+    private void previewAcceptance()throws Exception{
+        navigate(FIXTURE+"scroll.html");awaitValue("document.title","\"Rowser scroll\"");
+        awaitValue("document.readyState","\"complete\"");
+        tapMenuItem("⚡ Быстрое открытие");tapText("Включить");
+        java.io.File dir=new java.io.File(activity.getCacheDir(),"quick-preview");
+        long deadline=SystemClock.elapsedRealtime()+8000;
+        boolean saved=false;
+        while(SystemClock.elapsedRealtime()<deadline){
+            java.io.File[] files=dir.listFiles(f->f.getName().endsWith(".jpg")&&f.length()>0&&f.length()<=512*1024);
+            if(files!=null&&files.length>0){saved=true;break;}
+            SystemClock.sleep(200);
+        }
+        if(!saved)throw new Exception("Quick preview was not saved");
+        tapMenuItem("⚡ Отключить быстрое открытие");
+        System.out.println("ROWSER_PREVIEW_PASS local bounded image cache");
     }
     private void imageAcceptance()throws Exception{
         navigate(FIXTURE+"images.html");awaitValue("document.title","\"Rowser images\"");
@@ -466,10 +488,11 @@ public final class GoogleProbe extends Instrumentation{
         // Close search via its actual visible button; keyboard may consume system Back.
         tapToolbar(0x102010a);
         tapMenuItem("Добавить в закладки");
-        tapMenuItem("Закладки");tapText("Rowser next\n"+FIXTURE+"next.html");
+        tapMenuItem("Закладки");tapText("Rowser next");
         awaitValue("document.title","\"Rowser next\"");
         tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         chromeAcceptance();
+        previewAcceptance();
         imageAcceptance();
         performanceAcceptance();
         localPassed=true;

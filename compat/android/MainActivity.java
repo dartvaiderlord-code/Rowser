@@ -85,6 +85,14 @@ public final class MainActivity extends Activity {
     private static final String EXPRESS="rowser://start";
     private ScrollView expressView;
     private JSONArray shortcuts;
+    private final Set<String> quickSites=new LinkedHashSet<>();
+    private final java.util.concurrent.ExecutorService previewWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final Map<WebView,String> previewKeys=new IdentityHashMap<>();
+    private FrameLayout previewOverlay;
+    private long previewGeneration=0;
+    private boolean previewWriting=false;
+    private Runnable previewTimeout;
+    private final Set<WebView> failedPages=Collections.newSetFromMap(new IdentityHashMap<WebView,Boolean>());
     private final Set<Integer> fromExpress=new HashSet<>();
     private volatile boolean adBlocking=true;
     private final java.util.concurrent.atomic.AtomicLong blockedAds=new java.util.concurrent.atomic.AtomicLong();
@@ -231,6 +239,10 @@ public final class MainActivity extends Activity {
         reuseTabs=getPreferences(MODE_PRIVATE).getBoolean("reuse_tabs",true);
         command("home_setting",0,homeUrl);command("search_setting",searchEngine,webOnly?"web":"normal");
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
+        chromeHidden=swipeReveal;settleChrome();
+        for(String url:getPreferences(MODE_PRIVATE).getStringSet("quick_sites",Collections.emptySet())){
+            if(quickSites.size()<6&&allowed(url)&&url.length()<=2048)quickSites.add(url);
+        }
         memorySaver=getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false);
         batterySaver=getPreferences(MODE_PRIVATE).getBoolean("battery_saver",false);
         lightLoading=getPreferences(MODE_PRIVATE).getBoolean("light_loading",false);
@@ -248,6 +260,89 @@ public final class MainActivity extends Activity {
         if(page!=null&&page.canGoBack()){page.goBack();return;}
         if(page!=null&&fromExpress.remove(active)){apply(command("express",0,""),true);return;}
         if(exitIfEmpty)super.onBackPressed();
+    }
+    // Only the exact page is eligible. YouTube may redirect its homepage between
+    // www and m; allow that specific alias, never generic cross-site redirects.
+    private String previewAddress(String raw){
+        if(!allowed(raw))return "";
+        Uri u=Uri.parse(raw);String host=u.getHost();if(host==null)return "";
+        String path=u.getEncodedPath();if(path==null||path.isEmpty())path="/";
+        if(("www.youtube.com".equalsIgnoreCase(host)||"m.youtube.com".equalsIgnoreCase(host)||"youtube.com".equalsIgnoreCase(host))&&"/".equals(path)&&u.getEncodedQuery()==null&&u.getEncodedFragment()==null)host="www.youtube.com";
+        return u.getScheme().toLowerCase(Locale.ROOT)+"://"+host.toLowerCase(Locale.ROOT)+(u.getPort()==-1?"":":"+u.getPort())+path+
+            (u.getEncodedQuery()==null?"":"?"+u.getEncodedQuery())+(u.getEncodedFragment()==null?"":"#"+u.getEncodedFragment());
+    }
+    private String quickKey(String url){
+        String address=previewAddress(url);if(address.isEmpty())return null;
+        for(String saved:quickSites)if(address.equals(previewAddress(saved)))return saved;
+        return null;
+    }
+    private void persistQuickSites(){getPreferences(MODE_PRIVATE).edit().putStringSet("quick_sites",new HashSet<>(quickSites)).apply();}
+    private void toggleQuick(String url){
+        if(!allowed(url)||url.length()>2048)return;
+        String old=quickKey(url);
+        if(old!=null){
+            quickSites.remove(old);persistQuickSites();dismissPreview();
+            previewWorker.execute(()->QuickPreview.remove(getApplicationContext(),old));
+            if(expressView!=null){removeExpress();showExpress();}
+            return;
+        }
+        if(quickSites.size()>=6){Toast.makeText(this,"Не более шести страниц с быстрым открытием",Toast.LENGTH_SHORT).show();return;}
+        new AlertDialog.Builder(this).setTitle("⚡ Быстрое открытие")
+            .setMessage("Сохранять локальный снимок этой страницы на срок до 7 дней? При повторном входе будет показан прошлый вид, пока загружается свежий сайт. Снимок может содержать личные данные. Он не отправляется в интернет. Можно отключить и удалить его в любой момент.")
+            .setNegativeButton("Отмена",null).setPositiveButton("Включить",(d,i)->{
+                quickSites.add(url);persistQuickSites();
+                if(expressView!=null){removeExpress();showExpress();}
+                WebView page=current();
+                if(page!=null&&urlMatches(url,page.getUrl())&&page.getProgress()==100&&!failedPages.contains(page))schedulePreviewCapture(page,url);
+            }).show();
+    }
+    private boolean urlMatches(String key,String url){return key!=null&&url!=null&&!previewAddress(key).isEmpty()&&previewAddress(key).equals(previewAddress(url));}
+    private void dismissPreview(){
+        previewGeneration++;
+        if(previewTimeout!=null){uiHandler.removeCallbacks(previewTimeout);previewTimeout=null;}
+        if(previewOverlay!=null){content.removeView(previewOverlay);previewOverlay=null;}
+    }
+    private void preparePreview(WebView page,String url){
+        dismissPreview();failedPages.remove(page);
+        String key=quickKey(url);if(key==null){previewKeys.remove(page);return;}
+        previewKeys.put(page,key);long generation=previewGeneration;
+        previewTimeout=()->{if(generation==previewGeneration)dismissPreview();};
+        uiHandler.postDelayed(previewTimeout,8000);
+        previewWorker.execute(()->{
+            android.graphics.Bitmap bitmap=QuickPreview.read(getApplicationContext(),key);
+            if(bitmap==null)return;
+            runOnUiThread(()->{
+                if(destroyed||generation!=previewGeneration||current()!=page||!quickSites.contains(key)){bitmap.recycle();return;}
+                previewOverlay=new FrameLayout(this);previewOverlay.setBackgroundColor(PAPER);previewOverlay.setClickable(true);
+                previewOverlay.setContentDescription("Сохранённый вид страницы. Нажмите для перехода к живой странице.");
+                ImageView image=new ImageView(this);image.setScaleType(ImageView.ScaleType.FIT_START);image.setImageBitmap(bitmap);
+                previewOverlay.addView(image,new FrameLayout.LayoutParams(-1,-1));
+                TextView badge=label("⚡ Сохранённый вид · обновляется · закрыть ×",12,INK);
+                badge.setGravity(Gravity.CENTER);badge.setBackground(shape(0xffe6f0f7,12));badge.setPadding(dp(6),0,dp(6),0);
+                FrameLayout.LayoutParams lp=new FrameLayout.LayoutParams(-1,dp(40),Gravity.TOP);lp.setMargins(dp(10),dp(10),dp(10),0);previewOverlay.addView(badge,lp);
+                previewOverlay.setOnClickListener(v->dismissPreview());
+                content.addView(previewOverlay,new FrameLayout.LayoutParams(-1,-1));
+            });
+        });
+    }
+    private void schedulePreviewCapture(WebView page,String key){
+        if(key==null)return;
+        uiHandler.postDelayed(()->{
+            if(destroyed||activityStopped||previewWriting||current()!=page||videoView!=null||previewOverlay!=null||findTarget!=null||address.hasFocus()||
+               page.getProgress()!=100||page.getScrollY()!=0||failedPages.contains(page)||!quickSites.contains(key)||!urlMatches(key,page.getUrl()))return;
+            int width=page.getWidth(),height=page.getHeight();if(width<=0||height<=0)return;
+            float scale=Math.min(1f,Math.min(480f/width,960f/height));
+            android.graphics.Bitmap bitmap=null;
+            try{
+                bitmap=android.graphics.Bitmap.createBitmap(Math.max(1,Math.round(width*scale)),Math.max(1,Math.round(height*scale)),android.graphics.Bitmap.Config.RGB_565);
+                Canvas canvas=new Canvas(bitmap);canvas.drawColor(Color.WHITE);canvas.scale(scale,scale);page.draw(canvas);
+            }catch(RuntimeException e){if(bitmap!=null)bitmap.recycle();return;}
+            final android.graphics.Bitmap image=bitmap;previewWriting=true;
+            previewWorker.execute(()->{
+                try{QuickPreview.write(getApplicationContext(),key,image);}
+                finally{image.recycle();runOnUiThread(()->previewWriting=false);}
+            });
+        },900);
     }
     private void loadShortcuts(){
         if(shortcuts!=null)return;
@@ -310,9 +405,11 @@ public final class MainActivity extends Activity {
                 String title=add?"Добавить":item.optString("title","Сайт");String url=add?"":item.optString("url");
                 String initial=title.isEmpty()?"?":title.substring(0,title.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT);
                 TextView mark=label(add?"+":initial,24,ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(shape(0xffe1eaf2,16));tile.addView(mark,new LinearLayout.LayoutParams(dp(46),dp(46)));
-                TextView caption=label(title,14,INK);caption.setSingleLine(true);caption.setEllipsize(TextUtils.TruncateAt.END);caption.setGravity(Gravity.CENTER);tile.addView(caption,new LinearLayout.LayoutParams(-1,dp(28)));
+                TextView caption=label(!add&&quickKey(url)!=null?"⚡ "+title:title,14,INK);caption.setSingleLine(true);caption.setEllipsize(TextUtils.TruncateAt.END);caption.setGravity(Gravity.CENTER);tile.addView(caption,new LinearLayout.LayoutParams(-1,dp(28)));
                 tile.setContentDescription(title);tile.setOnClickListener(v->{if(add)editShortcut(-1);else apply(command(reuseTabs?"navigate_reuse":"navigate",active,url),true);});
-                if(!add)tile.setOnLongClickListener(v->{editShortcut(index);return true;});
+                if(!add)tile.setOnLongClickListener(v->{
+                    new AlertDialog.Builder(this).setTitle(title).setItems(new String[]{"Изменить ярлык",quickKey(url)==null?"⚡ Включить быстрое открытие":"⚡ Выключить быстрое открытие"},(d,k)->{if(k==0)editShortcut(index);else toggleQuick(url);}).setNegativeButton("Отмена",null).show();return true;
+                });
                 LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,dp(96),1);lp.setMargins(dp(4),dp(4),dp(4),dp(4));row.addView(tile,lp);
             }
             if(row.getChildCount()==1)row.addView(new View(this),new LinearLayout.LayoutParams(0,dp(96),1));
@@ -367,7 +464,7 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Адресная строка")
             .setSingleChoiceItems(new String[]{"Прокрутка: вниз скрыть, вверх показать","Свайп влево или вправо: скрыть / показать"},swipeReveal?1:0,(d,i)->{
                 swipeReveal=i==1;getPreferences(MODE_PRIVATE).edit().putBoolean("swipe_reveal",swipeReveal).apply();
-                setChromeHidden(false);d.dismiss();
+                setChromeHidden(swipeReveal);d.dismiss();
                 if(swipeReveal)Toast.makeText(this,"Свайп влево или вправо переключает видимость панели",Toast.LENGTH_LONG).show();
             }).setNegativeButton("Отмена",null).show();
     }
@@ -473,18 +570,36 @@ public final class MainActivity extends Activity {
     private void showLibrary(boolean stars){
         if(stars)ensureBookmarks();else ensureHistory();
         JSONArray entries=stars?bookmarks:historyEntries;
-        String[] items=new String[entries.length()];
-        for(int i=0;i<items.length;i++){
-            JSONObject item=entries.optJSONObject(i);String url=item.optString("url");
-            items[i]=item.optString("title",url)+"\n"+url;
-        }
         AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(stars?"Закладки":"История").setNegativeButton("Закрыть",null);
-        if(items.length==0){builder.setMessage("Пока пусто").show();return;}
-        builder.setItems(items,(d,i)->apply(command(reuseTabs?"navigate_reuse":"navigate",active,entries.optJSONObject(i).optString("url")),true));
+        if(entries.length()==0){builder.setMessage("Пока пусто").show();return;}
+        ListView list=new ListView(this);list.setDivider(null);list.setPadding(dp(12),dp(4),dp(12),dp(4));list.setClipToPadding(false);
+        list.setAdapter(new BaseAdapter(){
+            public int getCount(){return entries.length();}
+            public Object getItem(int position){return entries.optJSONObject(position);}
+            public long getItemId(int position){return position;}
+            public View getView(int position,View convert,android.view.ViewGroup parent){
+                LinearLayout row;
+                if(convert==null){
+                    row=new LinearLayout(MainActivity.this);row.setPadding(dp(6),dp(4),dp(6),dp(4));
+                    LinearLayout card=new LinearLayout(MainActivity.this);card.setOrientation(LinearLayout.VERTICAL);card.setPadding(dp(14),dp(10),dp(14),dp(10));card.setBackground(shape(FIELD,14));
+                    TextView title=label("",15,INK);title.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));title.setMaxLines(2);title.setEllipsize(TextUtils.TruncateAt.END);
+                    TextView domain=label("",12,MUTED);domain.setSingleLine(true);domain.setEllipsize(TextUtils.TruncateAt.END);
+                    card.addView(title);card.addView(domain);row.addView(card,new LinearLayout.LayoutParams(-1,-2));row.setTag(new TextView[]{title,domain});
+                }else row=(LinearLayout)convert;
+                JSONObject item=entries.optJSONObject(position);String url=item.optString("url"),host=Uri.parse(url).getHost();
+                TextView[] fields=(TextView[])row.getTag();fields[0].setText(item.optString("title",url));fields[1].setText(host==null?url:host);return row;
+            }
+        });
+        builder.setView(list);
         builder.setNeutralButton(stars?"Удалить закладку":"Очистить историю",(d,i)->{
-            if(stars)new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);bookmarksChanged();showLibrary(true);}).setNegativeButton("Отмена",null).show();
-            else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();historyChanged();}).show();
-        });builder.show();
+            if(stars){
+                String[] items=new String[entries.length()];for(int j=0;j<items.length;j++)items[j]=entries.optJSONObject(j).optString("title");
+                new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);bookmarksChanged();showLibrary(true);}).setNegativeButton("Отмена",null).show();
+            }else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();historyChanged();}).show();
+        });
+        AlertDialog dialog=builder.create();
+        list.setOnItemClickListener((parent,view,position,id)->{dialog.dismiss();apply(command(reuseTabs?"navigate_reuse":"navigate",active,entries.optJSONObject(position).optString("url")),true);});
+        dialog.show();
     }
     private void download(String url,String ua,String disposition,String mime){
         if(!allowed(url)){Toast.makeText(this,"Этот формат загрузки не поддерживается",Toast.LENGTH_SHORT).show();return;}
@@ -827,19 +942,25 @@ public final class MainActivity extends Activity {
                 WebView page=current();if(page!=null)page.reload();
             }).setNegativeButton("Закрыть",null).show();
     }
+    private void quickSettings(){
+        if(quickSites.isEmpty()){new AlertDialog.Builder(this).setTitle("Быстрое открытие").setMessage("Включите ⚡ через меню сайта или долгим нажатием на ярлык.").setPositiveButton("OK",null).show();return;}
+        String[] urls=quickSites.toArray(new String[0]);
+        new AlertDialog.Builder(this).setTitle("Быстрое открытие · отключить страницу").setItems(urls,(d,i)->toggleQuick(urls[i])).setNeutralButton("Удалить все снимки",(d,i)->clearPreviews()).setNegativeButton("Закрыть",null).show();
+    }
+    private void clearPreviews(){dismissPreview();previewKeys.clear();previewWorker.execute(()->QuickPreview.clear(getApplicationContext()));}
     private void cacheSettings(){
         new AlertDialog.Builder(this).setTitle("Кэш и данные сайтов")
             .setMessage("HTTP-кэш сохраняется между запусками автоматически. Сайты решают, какие ресурсы можно использовать повторно. Открытые вкладки могут возвращаться без загрузки; режим экономии памяти выгружает их. Кэш не гарантирует работу YouTube без интернета.")
             .setPositiveButton("Закрыть",null)
-            .setNeutralButton("Очистить кэш",(d,i)->new AlertDialog.Builder(this).setMessage("Очистить HTTP-кэш? Cookies и история сохранятся.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(x,j)->{WebView page=timerAnchor();if(page!=null)page.clearCache(true);}).show())
+            .setNeutralButton("Очистить кэш",(d,i)->new AlertDialog.Builder(this).setMessage("Очистить HTTP-кэш? Cookies и история сохранятся.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(x,j)->{WebView page=timerAnchor();if(page!=null)page.clearCache(true);clearPreviews();}).show())
             .setNegativeButton("Cookies и кэш",(d,i)->clearSiteData()).show();
     }
     private void clearSiteData(){
         new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null)
-            .setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());WebView page=timerAnchor();if(page!=null)page.clearCache(true);}).show();
+            .setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());WebView page=timerAnchor();if(page!=null)page.clearCache(true);clearPreviews();}).show();
     }
     private void settings(){
-        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","О браузере"};
+        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере"};
         new AlertDialog.Builder(this).setTitle("Настройки").setItems(names,(d,i)->{
             switch(i){
                 case 0:homeSettings();break;
@@ -852,7 +973,8 @@ public final class MainActivity extends Activity {
                 case 7:energySettings();break;
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
-                case 10:new AlertDialog.Builder(this).setTitle("Rowser 0.42").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 10:quickSettings();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rowser 0.43").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -874,9 +996,9 @@ public final class MainActivity extends Activity {
         menu.add(0,14,5,"История");
         menu.add(0,15,6,"Загрузки");
         if(lightLoading)menu.add(0,19,1,"Показать изображения");
-        menu.add(0,20,0,"Настройки");
+        menu.add(0,20,30,"Настройки");
         menu.add(0,21,2,"Экспресс-панель");
-        if(w!=null&&allowed(addressUrl))menu.add(0,22,12,"Добавить на экспресс-панель");
+        if(w!=null&&allowed(addressUrl)){menu.add(0,22,12,"Добавить на экспресс-панель");menu.add(0,23,13,quickKey(addressUrl)==null?"⚡ Быстрое открытие":"⚡ Отключить быстрое открытие");}
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
@@ -895,6 +1017,7 @@ public final class MainActivity extends Activity {
                 case 20:settings();break;
                 case 21:apply(command("express",0,""),true);break;
                 case 22:editShortcut(-1);break;
+                case 23:toggleQuick(addressUrl);break;
             }return true;
         });popup.show();
     }
@@ -929,7 +1052,8 @@ public final class MainActivity extends Activity {
     private void apply(JSONObject state,boolean doLoad){
         if(!state.isNull("error"))return;
         JSONArray list=state.optJSONArray("tabs");if(list==null)return;
-        if(doLoad||state.optInt("active")!=active){exitVideo();closeFind(false);setChromeHidden(false);}
+        boolean changingPage=doLoad||state.optInt("active")!=active;
+        if(changingPage){exitVideo();closeFind(false);dismissPreview();if(!swipeReveal)setChromeHidden(false);}
         Set<Integer> ids=new HashSet<>();
         for(int i=0;i<list.length();i++){JSONObject t=list.optJSONObject(i);if(t!=null)ids.add(t.optInt("id"));}
         for(Integer id:new ArrayList<>(views.keySet())){
@@ -951,15 +1075,17 @@ public final class MainActivity extends Activity {
         }
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         if(address.hasFocus()){changingFocus=true;address.clearFocus();changingFocus=false;go.setGlyph("reload","Обновить");}
+        if(changingPage&&swipeReveal){chromeHidden=true;settleChrome();}
         if(isExpress){showExpress();showAddress(EXPRESS);}
         else if((doLoad&&!state.isNull("load"))||created){
-            if(allowed(target)){showAddress(target);selected.loadUrl(target);selected.requestFocus();}
+            if(allowed(target)){showAddress(target);preparePreview(selected,target);selected.loadUrl(target);selected.requestFocus();}
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
         enforceMemoryBudget();updateNav();sessionChanged();
     }
     private void releaseView(int id){
         lastUrls.remove(id);lastTitles.remove(id);
         WebView w=views.remove(id);if(w==null)return;
+        previewKeys.remove(w);failedPages.remove(w);
         if(videoOwner==w)exitVideo();
         if(findTarget==w)closeFind(false);
         content.removeView(w);w.stopLoading();w.destroy();
@@ -1016,11 +1142,36 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){
                 return request.isForMainFrame()&&!allowed(request.getUrl().toString());
             }
-            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){if(views.get(id)!=view)return;if(findTarget==view)closeFind(false);pageChanged(id,url);}
+            @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
+                if(views.get(id)!=view)return;
+                failedPages.remove(view);
+                String key=previewKeys.get(view);
+                if(key!=null&&!urlMatches(key,url)){previewKeys.remove(view);if(view==current())dismissPreview();}
+                if(findTarget==view)closeFind(false);pageChanged(id,url);
+            }
             @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view)pageChanged(id,url);}
-            @Override public void onPageFinished(WebView view,String url){if(views.get(id)!=view)return;pageChanged(id,url);if(!destroyed&&views.get(id)==view&&Objects.equals(url,view.getUrl()))rememberPage(view,url);}
-            @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){handler.cancel();}
+            @Override public void onPageFinished(WebView view,String url){
+                if(views.get(id)!=view)return;pageChanged(id,url);
+                if(!destroyed&&Objects.equals(url,view.getUrl())){
+                    rememberPage(view,url);
+                    if(view==current()&&!failedPages.contains(view)){
+                        String key=quickKey(url);
+                        if(key!=null)schedulePreviewCapture(view,key);
+                    }
+                }
+            }
+            @Override public void onPageCommitVisible(WebView view,String url){
+                if(views.get(id)==view&&view==current())dismissPreview();
+            }
+            @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError error){
+                if(request.isForMainFrame()){failedPages.add(view);if(view==current())dismissPreview();}
+            }
+            @Override public void onReceivedHttpError(WebView view,WebResourceRequest request,WebResourceResponse error){
+                if(request.isForMainFrame()){failedPages.add(view);if(view==current())dismissPreview();}
+            }
+            @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){failedPages.add(view);if(view==current())dismissPreview();handler.cancel();}
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                previewKeys.remove(view);failedPages.remove(view);if(view==current())dismissPreview();
                 if(videoOwner==view)exitVideo();
                 if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();}
                 content.removeView(view);views.remove(id);lastUrls.remove(id);lastTitles.remove(id);view.destroy();
@@ -1050,5 +1201,5 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();flushCookiesAsync();}
     @Override protected void onStop(){activityStopped=true;if(!isChangingConfigurations())suspendTimers();super.onStop();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();updateNav();}
-    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();dismissPreview();destroyed=true;previewWorker.shutdown();imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
 }
