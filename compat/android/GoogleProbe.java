@@ -99,10 +99,10 @@ public final class GoogleProbe extends Instrumentation{
         waitForIdleSync();
     }
     private void tapMenuItem(String title)throws Exception{
-        tapToolbar(0x1020107);tapText(title);
+        SystemClock.sleep(350);tapToolbar(0x1020107);tapText(title);
     }
     private void tapText(String title)throws Exception{
-        long deadline=SystemClock.elapsedRealtime()+5000;
+        long deadline=SystemClock.elapsedRealtime()+7000;long lastScroll=0;
         while(SystemClock.elapsedRealtime()<deadline){
             android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
             if(root!=null){
@@ -113,10 +113,24 @@ public final class GoogleProbe extends Instrumentation{
                         if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());return;}
                     }
                 }
+                long now=SystemClock.elapsedRealtime();
+                if(now-lastScroll>700){
+                    android.view.accessibility.AccessibilityNodeInfo list=scrollableNode(root);
+                    if(list!=null&&list.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_SCROLL_FORWARD))lastScroll=now;
+                }
             }
             SystemClock.sleep(150);
         }
         throw new Exception("Menu action not found: "+title);
+    }
+    private android.view.accessibility.AccessibilityNodeInfo scrollableNode(android.view.accessibility.AccessibilityNodeInfo node){
+        if(node==null)return null;
+        if(node.isScrollable()&&node.isVisibleToUser())return node;
+        for(int i=0;i<node.getChildCount();i++){
+            android.view.accessibility.AccessibilityNodeInfo result=scrollableNode(node.getChild(i));
+            if(result!=null)return result;
+        }
+        return null;
     }
     private void tapToolbar(int id)throws Exception{
         int[] location=new int[2];boolean[] enabled={false};
@@ -146,6 +160,58 @@ public final class GoogleProbe extends Instrumentation{
         float y=pos[1]+(float)rect.getDouble("y")*scale;
         if(scale<=0||x<=pos[0]||y<=pos[1]||x>=pos[0]+pos[2]||y>=pos[1]+pos[3])throw new Exception("Mapped tap outside WebView");
         touch(x,y,hold);
+    }
+    private void swipePage(float startX,float startY,float endX,float endY){
+        int[] pos=new int[4];
+        runOnMainSync(()->{web.getLocationOnScreen(pos);pos[2]=web.getWidth();pos[3]=web.getHeight();});
+        long down=SystemClock.uptimeMillis();
+        for(int step=0;step<=12;step++){
+            float fraction=step/12f;
+            float x=pos[0]+pos[2]*(startX+(endX-startX)*fraction);
+            float y=pos[1]+pos[3]*(startY+(endY-startY)*fraction);
+            int action=step==0?MotionEvent.ACTION_DOWN:step==12?MotionEvent.ACTION_UP:MotionEvent.ACTION_MOVE;
+            MotionEvent event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,x,y,0);
+            event.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+            try{sendPointerSync(event);}finally{event.recycle();}
+            if(step!=12)SystemClock.sleep(25);
+        }
+        waitForIdleSync();
+    }
+    private void awaitChrome(boolean visible,int viewportHeight,String cssHeight)throws Exception{
+        long deadline=SystemClock.elapsedRealtime()+4000;
+        while(SystemClock.elapsedRealtime()<deadline){
+            boolean[] shown={false};int[] height={0};
+            runOnMainSync(()->{
+                View bar=activity.findViewById(0x102010b);
+                shown[0]=bar.isShown();height[0]=web.getHeight();
+            });
+            if(height[0]!=viewportHeight)throw new Exception("Native WebView resized: "+height[0]+" vs "+viewportHeight);
+            if(shown[0]==visible){
+                SystemClock.sleep(250);
+                awaitValue("innerHeight",cssHeight);
+                awaitValue("window.resizeCount","0");
+                return;
+            }
+            SystemClock.sleep(80);
+        }
+        throw new Exception("Toolbar visibility did not become "+visible);
+    }
+    private void chromeAcceptance()throws Exception{
+        navigate(FIXTURE+"scroll.html");awaitValue("document.title","\"Rowser scroll\"");
+        awaitValue("document.readyState","\"complete\"");
+        SystemClock.sleep(500);
+        int[] height={0};runOnMainSync(()->height[0]=web.getHeight());
+        String cssHeight=evaluate("innerHeight");
+        evaluate("window.resizeCount=0;window.addEventListener('resize',()=>window.resizeCount++);true;");
+        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
+        swipePage(.5f,.25f,.5f,.68f);awaitChrome(true,height[0],cssHeight);
+        tapMenuItem("Адресная строка");tapText("Свайп влево или вправо: показать");
+        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
+        swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
+        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
+        swipePage(.75f,.45f,.25f,.45f);awaitChrome(true,height[0],cssHeight);
+        tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
+        System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
     private String history(){
         String[] result={""};
@@ -242,8 +308,9 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("Закладки");tapText("Rowser next\n"+FIXTURE+"next.html");
         awaitValue("document.title","\"Rowser next\"");
         tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+        chromeAcceptance();
         localPassed=true;
-        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find");
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find chrome");
     }
     // The test process exits at finish(); collect evidence while WebView is alive.
     private void capture(){

@@ -1,5 +1,9 @@
 package org.rowser.compat;
 import android.app.*;
+import android.animation.ValueAnimator;
+import android.animation.Animator;
+import android.animation.AnimatorListenerAdapter;
+import android.view.animation.DecelerateInterpolator;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -55,11 +59,12 @@ public final class MainActivity extends Activity {
     private WebView findTarget;
     private final Handler uiHandler=new Handler(Looper.getMainLooper());
     private Runnable pendingFind;
-    private LinearLayout root;
+    private FrameLayout root;
+    private LinearLayout chromeLayer;
+    private ValueAnimator chromeAnimation;
+    private float chromeFraction=1f;
     private boolean swipeReveal=false,chromeHidden=false,trackingGesture=false;
     private float touchX,touchY;
-    private int touchScroll;
-    private boolean touchCanScroll;
     private WebView touchView;
     private long touchStarted;
     private View videoView;
@@ -149,7 +154,9 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(PAPER);getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         WebView.setWebContentsDebuggingEnabled(false);
-        root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(PAPER);
+        root=new FrameLayout(this);root.setBackgroundColor(PAPER);
+        chromeLayer=new LinearLayout(this);chromeLayer.setOrientation(LinearLayout.VERTICAL);chromeLayer.setBackgroundColor(PAPER);
+        chromeLayer.setClickable(true);
         root.setFocusableInTouchMode(true);
         toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(4),0,dp(4),0);
         back=icon("back","Назад",()->{WebView w=current();if(w!=null&&w.canGoBack())w.goBack();});
@@ -180,13 +187,19 @@ public final class MainActivity extends Activity {
             if(focused)address.selectAll();
             go.setGlyph(focused?"go":"reload",focused?"Перейти":"Обновить");
         });
-        toolbar.setId(0x102010b);root.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(56)));
+        toolbar.setId(0x102010b);chromeLayer.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(56)));
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);
         progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
         progress.setProgressBackgroundTintList(ColorStateList.valueOf(FIELD));
-        root.addView(progress,new LinearLayout.LayoutParams(-1,dp(2)));
-        buildFindPanel(root);
-        content=new FrameLayout(this);root.addView(content,new LinearLayout.LayoutParams(-1,0,1));
+        progress.setVisibility(View.INVISIBLE);
+        chromeLayer.addView(progress,new LinearLayout.LayoutParams(-1,dp(2)));
+        buildFindPanel(chromeLayer);
+        // Keep the WebView's measured viewport constant. Both chrome and page are
+        // composited layers; translation does not request layout or resize the web page.
+        content=new FrameLayout(this);
+        root.addView(content,new FrameLayout.LayoutParams(-1,-1));
+        root.addView(chromeLayer,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+        positionChrome(1f);
         setContentView(root);root.requestFocus();
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
@@ -195,13 +208,48 @@ public final class MainActivity extends Activity {
         apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
     }
     private WebView current(){return views.get(active);}
+    private int chromeHeight(){
+        return dp(56)+dp(2)+(findPanel!=null&&findPanel.getVisibility()==View.VISIBLE?dp(50):0);
+    }
+    private void positionChrome(float fraction){
+        chromeFraction=Math.max(0f,Math.min(1f,fraction));
+        float offset=chromeHeight();
+        chromeLayer.setTranslationY((chromeFraction-1f)*offset);
+        content.setTranslationY(chromeFraction*offset);
+    }
+    private void cancelChromeAnimation(){
+        ValueAnimator old=chromeAnimation;chromeAnimation=null;if(old!=null)old.cancel();
+    }
+    private void settleChrome(){
+        cancelChromeAnimation();
+        if(videoView!=null){chromeLayer.setVisibility(View.INVISIBLE);content.setTranslationY(0);return;}
+        positionChrome(chromeHidden?0f:1f);
+        chromeLayer.setVisibility(chromeHidden?View.INVISIBLE:View.VISIBLE);
+        updateNav();
+    }
     private void setChromeHidden(boolean hide){
-        if(videoView!=null)return;
+        if(videoView!=null||destroyed)return;
         if(hide&&(address.hasFocus()||findTarget!=null))return;
         if(chromeHidden==hide)return;
-        chromeHidden=hide;
-        toolbar.setVisibility(hide?View.GONE:View.VISIBLE);
-        if(hide)progress.setVisibility(View.GONE);else updateNav();
+        chromeHidden=hide;cancelChromeAnimation();
+        chromeLayer.setVisibility(View.VISIBLE);
+        updateNav();
+        float target=hide?0f:1f;
+        if(Math.abs(target-chromeFraction)<0.001f){settleChrome();return;}
+        ValueAnimator animation=ValueAnimator.ofFloat(chromeFraction,target);
+        chromeAnimation=animation;
+        animation.setDuration(Math.max(80L,Math.round(180f*Math.abs(target-chromeFraction))));
+        animation.setInterpolator(new DecelerateInterpolator());
+        animation.addUpdateListener(a->positionChrome((Float)a.getAnimatedValue()));
+        animation.addListener(new AnimatorListenerAdapter(){
+            @Override public void onAnimationEnd(Animator a){
+                if(chromeAnimation!=a)return;
+                chromeAnimation=null;
+                positionChrome(target);
+                chromeLayer.setVisibility(chromeHidden?View.INVISIBLE:View.VISIBLE);
+            }
+        });
+        animation.start();
     }
     private void panelSettings(){
         new AlertDialog.Builder(this).setTitle("Адресная строка")
@@ -219,8 +267,7 @@ public final class MainActivity extends Activity {
                 int[] location=new int[2];page.getLocationOnScreen(location);
                 float x=event.getRawX(),y=event.getRawY();
                 if(x>=location[0]&&x<location[0]+page.getWidth()&&y>=location[1]&&y<location[1]+page.getHeight()){
-                    trackingGesture=true;touchView=page;touchX=x;touchY=y;touchScroll=page.getScrollY();
-                    touchCanScroll=page.canScrollVertically(1);touchStarted=event.getEventTime();
+                    trackingGesture=true;touchView=page;touchX=x;touchY=y;touchStarted=event.getEventTime();
                 }
             }
         }else if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_CANCEL){trackingGesture=false;touchView=null;}
@@ -232,7 +279,9 @@ public final class MainActivity extends Activity {
                 boolean horizontal=Math.abs(dx)>dp(64)&&Math.abs(dx)>Math.abs(dy)*1.5f;
                 boolean vertical=Math.abs(dy)>dp(40)&&Math.abs(dy)>Math.abs(dx)*1.5f;
                 if(horizontal&&swipeReveal&&chromeHidden)setChromeHidden(false);
-                else if(vertical&&dy<0&&(touchCanScroll||touchView.getScrollY()>touchScroll+dp(8)))setChromeHidden(true);
+                // Allow a deliberate upward swipe even at the bottom of a short page,
+                // so the last 58dp of the stable viewport can always be exposed.
+                else if(vertical&&dy<0)setChromeHidden(true);
                 else if(vertical&&dy>0&&!swipeReveal)setChromeHidden(false);
             }
             trackingGesture=false;touchView=null;
@@ -328,7 +377,7 @@ public final class MainActivity extends Activity {
     private void enterVideo(WebView owner,View view,WebChromeClient.CustomViewCallback callback){
         if(owner!=current()||videoView!=null||destroyed||view.getParent()!=null){callback.onCustomViewHidden();return;}
         closeFind(false);address.clearFocus();videoOwner=owner;videoView=view;videoCallback=callback;
-        toolbar.setVisibility(View.GONE);progress.setVisibility(View.GONE);
+        settleChrome();progress.setVisibility(View.INVISIBLE);
         view.setBackgroundColor(Color.BLACK);content.addView(view,new FrameLayout.LayoutParams(-1,-1));
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
     }
@@ -337,7 +386,7 @@ public final class MainActivity extends Activity {
         View view=videoView;WebChromeClient.CustomViewCallback callback=videoCallback;
         videoView=null;videoOwner=null;videoCallback=null;content.removeView(view);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
-        toolbar.setVisibility(chromeHidden?View.GONE:View.VISIBLE);updateNav();
+        settleChrome();
         if(callback!=null)callback.onCustomViewHidden();
     }
     private boolean allowed(String u){return u!=null&&nativeAllowed(u);}
@@ -431,7 +480,7 @@ public final class MainActivity extends Activity {
         if(findTarget==w){findInput.requestFocus();((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(findInput,InputMethodManager.SHOW_IMPLICIT);return;}
         closeFind(false);findTarget=w;
         w.setFindListener((ordinal,count,done)->{if(findTarget==w&&done)findStatus.setText(findInput.length()==0?"":(count==0?"0":(ordinal+1)+"/"+count));});
-        findPanel.setVisibility(View.VISIBLE);findInput.requestFocus();
+        findPanel.setVisibility(View.VISIBLE);chromeHidden=false;settleChrome();findInput.requestFocus();
         findInput.post(()->{if(findTarget==w)((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(findInput,InputMethodManager.SHOW_IMPLICIT);});
     }
     private void closeFind(boolean focusPage){
@@ -439,7 +488,7 @@ public final class MainActivity extends Activity {
         if(findTarget==null)return;
         WebView old=findTarget;findTarget=null;old.setFindListener(null);old.clearMatches();
         ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(findInput.getWindowToken(),0);
-        findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);
+        findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();
         if(focusPage&&current()!=null)current().requestFocus();
     }
     private void menu(){
@@ -447,21 +496,21 @@ public final class MainActivity extends Activity {
         Menu menu=popup.getMenu();
         WebView w=current();
         menu.add(0,1,0,"Вперёд").setEnabled(w!=null&&w.canGoForward());
-        menu.add(0,2,1,"Главная Google");
-        menu.add(0,3,2,"Новая вкладка");
-        menu.add(0,4,3,"Копировать адрес").setEnabled(!addressUrl.isEmpty());
-        menu.add(0,5,4,webOnly?"Обычный поиск Google":"Облегчённый Google (Веб)");
-        menu.add(0,6,5,"Очистить cookies и кэш");
-        menu.add(0,8,3,"Вставить и перейти");
-        menu.add(0,9,4,"Поделиться страницей").setEnabled(allowed(addressUrl));
-        menu.add(0,10,5,"Найти на странице").setEnabled(w!=null);
-        menu.add(0,11,6,"Вернуть закрытую вкладку").setEnabled(shownCount<6&&command("state",0,"").optBoolean("can_reopen"));
-        menu.add(0,12,7,entryIndex(bookmarks,addressUrl)>=0?"Удалить из закладок":"Добавить в закладки").setEnabled(allowed(addressUrl)&&addressUrl.length()<=2048);
-        menu.add(0,13,8,"Закладки");
-        menu.add(0,14,9,"История");
-        menu.add(0,15,10,"Загрузки");
-        menu.add(0,16,11,"Адресная строка");
-        menu.add(0,7,12,"О браузере");
+        menu.add(0,2,9,"Главная Google");
+        menu.add(0,3,1,"Новая вкладка");
+        menu.add(0,4,7,"Копировать адрес").setEnabled(!addressUrl.isEmpty());
+        menu.add(0,5,12,webOnly?"Обычный поиск Google":"Облегчённый Google (Веб)");
+        menu.add(0,6,14,"Очистить cookies и кэш");
+        menu.add(0,8,8,"Вставить и перейти");
+        menu.add(0,9,10,"Поделиться страницей").setEnabled(allowed(addressUrl));
+        menu.add(0,10,2,"Найти на странице").setEnabled(w!=null);
+        menu.add(0,11,11,"Вернуть закрытую вкладку").setEnabled(shownCount<6&&command("state",0,"").optBoolean("can_reopen"));
+        menu.add(0,12,3,entryIndex(bookmarks,addressUrl)>=0?"Удалить из закладок":"Добавить в закладки").setEnabled(allowed(addressUrl)&&addressUrl.length()<=2048);
+        menu.add(0,13,4,"Закладки");
+        menu.add(0,14,5,"История");
+        menu.add(0,15,6,"Загрузки");
+        menu.add(0,16,13,"Адресная строка");
+        menu.add(0,7,15,"О браузере");
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
@@ -479,7 +528,7 @@ public final class MainActivity extends Activity {
                 case 14:showLibrary(false);break;
                 case 15:showDownloads();break;
                 case 16:panelSettings();break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38.1").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
             }return true;
         });popup.show();
     }
@@ -555,7 +604,7 @@ public final class MainActivity extends Activity {
     }
     private void updateNav(){
         WebView w=current();back.setEnabled(w!=null&&w.canGoBack());
-        if(chromeHidden||videoView!=null){progress.setVisibility(View.GONE);return;}
+        if(chromeHidden||videoView!=null){progress.setVisibility(View.INVISIBLE);return;}
         if(w!=null){int n=w.getProgress();if(progress.getProgress()!=n)progress.setProgress(n);int visible=n<100?View.VISIBLE:View.INVISIBLE;if(progress.getVisibility()!=visible)progress.setVisibility(visible);}else progress.setVisibility(View.INVISIBLE);
     }
     private void pageChanged(int id,String url){
@@ -583,7 +632,7 @@ public final class MainActivity extends Activity {
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){handler.cancel();}
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
                 if(videoOwner==view)exitVideo();
-                if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);}
+                if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();}
                 content.removeView(view);views.remove(id);lastUrls.remove(id);lastTitles.remove(id);view.destroy();
                 if(!destroyed&&id==active){
                     // Wait for user interaction before recreating a crashed renderer.
@@ -607,7 +656,7 @@ public final class MainActivity extends Activity {
         return w;
     }
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(chromeHidden){setChromeHidden(false);return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}WebView w=current();if(w!=null&&w.canGoBack())w.goBack();else super.onBackPressed();}
-    @Override protected void onPause(){super.onPause();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
+    @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();}
-    @Override protected void onDestroy(){exitVideo();destroyed=true;closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onDestroy(){exitVideo();cancelChromeAnimation();destroyed=true;closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
 }
