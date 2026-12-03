@@ -316,6 +316,9 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.getElementById('version').textContent",updated);
         setQuickThroughDialog(url,false);
         navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        awaitValue("document.readyState","\"complete\"");
+        long normalDeadline=SystemClock.elapsedRealtime()+3000;
+        while(currentCacheMode()!=android.webkit.WebSettings.LOAD_DEFAULT&&SystemClock.elapsedRealtime()<normalDeadline)SystemClock.sleep(100);
         if(currentCacheMode()!=android.webkit.WebSettings.LOAD_DEFAULT)throw new Exception("Cache policy leaked to ordinary page");
         String miss=FIXTURE+"cache-probe.html?miss";
         setQuickThroughDialog(miss,true);recreateWebViewThroughExpress(miss);
@@ -324,7 +327,13 @@ public final class GoogleProbe extends Instrumentation{
             throw new Exception("Cache miss did not fall back to network");
         setQuickThroughDialog(miss,false);
         navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
-        cacheReport="ROWSER_CACHE_PASS stale="+first+" refreshed="+updated+" interactive=PASS recreated_webview=PASS cache_miss=PASS normal_policy=PASS";
+        String recentUrl=FIXTURE+"cache-probe.html?recent";
+        navigate(recentUrl);awaitValue("document.title","\"Rowser cache\"");awaitValue("document.readyState","\"complete\"");
+        String recentVersion=currentVersion();SystemClock.sleep(1000);
+        recreateWebViewThroughExpress(recentUrl);
+        awaitValue("document.title","\"Rowser cache\"");
+        awaitValue("document.getElementById('version').textContent",recentVersion);
+        cacheReport="ROWSER_CACHE_PASS recent=PASS stale="+first+" refreshed="+updated+" interactive=PASS recreated_webview=PASS cache_miss=PASS normal_policy=PASS";
         System.out.println(cacheReport);
     }
     private void imageAcceptance()throws Exception{
@@ -527,20 +536,39 @@ public final class GoogleProbe extends Instrumentation{
         if(!found)throw new Exception("Tab switcher did not open");
         sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         awaitValue("document.title","\"Rowser next\"");
-        // Test the new long-press action and lazy background tab with real gestures.
+        // Test the real long-press action: background navigation must finish before selection.
         navigate(FIXTURE+"index.html");awaitValue("document.title","\"Rowser fixture\"");
         pressElement("document.getElementById('next')",1000);
-        tapText("Открыть в фоновой вкладке");
+        tapText("Открыть в новой вкладке");
         awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
+        final WebView original=web;final WebView[] background={null};
         runOnMainSync(()->{
             android.view.View v=activity.findViewById(0x1020106);
             if(!"Вкладки: 2".contentEquals(v.getContentDescription()))throw new AssertionError("Background tab count");
             android.view.ViewGroup container=(android.view.ViewGroup)web.getParent();
-            if(container.getChildCount()!=1)throw new AssertionError("Background tab was loaded eagerly");
+            for(int i=0;i<container.getChildCount();i++){
+                View child=container.getChildAt(i);
+                if(child instanceof WebView&&child!=original)background[0]=(WebView)child;
+            }
+            if(background[0]==null||background[0].getVisibility()==View.VISIBLE)throw new AssertionError("No hidden background WebView");
         });
+        long backgroundDeadline=SystemClock.elapsedRealtime()+15000;boolean ready=false;
+        while(SystemClock.elapsedRealtime()<backgroundDeadline){
+            boolean[] loaded={false};
+            runOnMainSync(()->loaded[0]="Rowser next".equals(background[0].getTitle())&&background[0].getProgress()==100);
+            if(loaded[0]){ready=true;break;}SystemClock.sleep(200);
+        }
+        if(!ready)throw new Exception("Background navigation did not complete");
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
         tapToolbar(0x1020106);
-        tapText("127.0.0.1");
-        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        tapText("Rowser next");
+        runOnMainSync(()->{
+            web=activity.findViewById(0x1020103);
+            if(web!=background[0])throw new AssertionError("Preloaded WebView was not reused");
+            if(web.canGoBack())throw new AssertionError("New tab unexpectedly has history");
+            activity.onBackPressed();
+            if(activity.isFinishing()||activity.findViewById(0x1020103)!=web)throw new AssertionError("Back left the browser");
+        });
         awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
         awaitValue("document.readyState","\"complete\"");

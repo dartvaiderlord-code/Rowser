@@ -5,6 +5,28 @@ const HOME:&str="https://www.google.com/";
 const EXPRESS:&str="rowser://start";
 fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
 const MAX_TABS:usize=6;
+// Session-only bounded recent GET index. Chromium owns actual response storage.
+#[derive(Default)]
+struct RecentPages(std::collections::VecDeque<(String,std::time::Instant)>);
+impl RecentPages {
+    fn prune(&mut self,now:std::time::Instant){
+        self.0.retain(|(_,at)|now.saturating_duration_since(*at)<std::time::Duration::from_secs(90));
+    }
+    fn access(&mut self,op:i32,url:&str,now:std::time::Instant)->bool{
+        self.prune(now);
+        match op{
+            0=>self.0.iter().any(|(key,_)|key==url),
+            1 if allowed(url)=>{
+                self.0.retain(|(key,_)|key!=url);
+                if self.0.len()>=32{self.0.pop_front();}
+                self.0.push_back((url.to_owned(),now));true
+            },
+            2=>{self.0.clear();true},
+            3=>{self.0.retain(|(key,_)|key!=url);true},
+            _=>false
+        }
+    }
+}
 pub fn allowed(raw:&str)->bool{
     raw.len()<=8192&&Url::parse(raw).ok().is_some_and(|u|
         matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
@@ -147,6 +169,17 @@ mod android{
     use jni::{JNIEnv,objects::{JClass,JString},sys::{jboolean,jint,jstring}};
     use std::{sync::{Mutex,OnceLock},ptr};
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
+    static RECENT:OnceLock<Mutex<RecentPages>>=OnceLock::new();
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeRecent(
+        mut env:JNIEnv<'_>,_:JClass<'_>,op:jint,url:JString<'_>
+    )->jboolean{
+        let value:String=match env.get_string(&url){Ok(s)=>s.into(),Err(_)=>return 0};
+        match RECENT.get_or_init(||Mutex::new(RecentPages::default())).lock(){
+            Ok(mut recent)=>if recent.access(op,&value,std::time::Instant::now()){1}else{0},
+            Err(_)=>0
+        }
+    }
     // The hot navigation-policy path does not acquire the tab-state mutex or serialize JSON.
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeAllowed(
@@ -180,6 +213,20 @@ mod android{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn recent_cache_is_bounded_and_does_not_extend_on_read(){
+        let mut r=RecentPages::default();let now=std::time::Instant::now();
+        let url="https://example.com/a";
+        assert!(!r.access(0,url,now));
+        assert!(r.access(1,url,now));
+        assert!(r.access(0,url,now+std::time::Duration::from_secs(89)));
+        assert!(!r.access(0,url,now+std::time::Duration::from_secs(90)));
+        for i in 0..33{assert!(r.access(1,&format!("https://example.com/{i}"),now));}
+        assert_eq!(r.0.len(),32);
+        assert!(!r.access(0,"https://example.com/0",now));
+        assert!(r.access(3,"https://example.com/32",now));
+        assert!(!r.access(0,"https://example.com/32",now));
+        assert!(r.access(2,"",now));assert!(r.0.is_empty());
+    }
     #[test] fn google_query_and_url_policy(){
         let u=Url::parse(&target("Википедия & Rust +").unwrap()).unwrap();
         assert_eq!(u.host_str(),Some("www.google.com"));assert_eq!(u.path(),"/search");

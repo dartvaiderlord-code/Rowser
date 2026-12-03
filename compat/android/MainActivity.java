@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     static { System.loadLibrary("rowser_core"); }
     private static native String nativeCommand(String command,int id,String value);
     private static native boolean nativeAllowed(String value);
+    private static native boolean nativeRecent(int operation,String url);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
     private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
@@ -87,6 +88,9 @@ public final class MainActivity extends Activity {
     private JSONArray shortcuts;
     private final Set<String> quickSites=new LinkedHashSet<>();
     private final Map<WebView,String> cacheKeys=new IdentityHashMap<>();
+    private final Map<WebView,String> pendingGet=new IdentityHashMap<>();
+    private final Set<WebView> recentCacheViews=Collections.newSetFromMap(new IdentityHashMap<WebView,Boolean>());
+    private final Set<WebView> loadingInBackground=Collections.newSetFromMap(new IdentityHashMap<WebView,Boolean>());
     private boolean webEngineInitialized=false;
     private final Set<Integer> fromExpress=new HashSet<>();
     private volatile boolean adBlocking=true;
@@ -182,7 +186,7 @@ public final class MainActivity extends Activity {
         chromeLayer.setClickable(true);
         root.setFocusableInTouchMode(true);
         toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(4),0,dp(4),0);
-        back=icon("back","Назад",()->navigateBack(false));
+        back=icon("back","Назад",()->navigateBack());
         back.setId(0x1020104);
         toolbar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));
         LinearLayout field=new LinearLayout(this);field.setOrientation(LinearLayout.HORIZONTAL);field.setGravity(Gravity.CENTER_VERTICAL);field.setBackground(shape(FIELD,24));
@@ -257,11 +261,11 @@ public final class MainActivity extends Activity {
     }
     private WebView current(){return views.get(active);}
     private View gesturePage(){return expressView!=null?expressView:current();}
-    private void navigateBack(boolean exitIfEmpty){
+    private void navigateBack(){
         WebView page=current();
         if(page!=null&&page.canGoBack()){normalCache(page);page.goBack();return;}
         if(page!=null&&fromExpress.remove(active)){apply(command("express",0,""),true);return;}
-        if(exitIfEmpty)super.onBackPressed();
+        // At the beginning of history, stay in the browser.
     }
     // Only the exact page is eligible. YouTube may redirect its homepage between
     // www and m; allow that specific alias, never generic cross-site redirects.
@@ -283,7 +287,7 @@ public final class MainActivity extends Activity {
         if(!allowed(url)||url.length()>2048)return null;
         String old=quickKey(url);
         if(old!=null){
-            quickSites.remove(old);persistQuickSites();
+            quickSites.remove(old);persistQuickSites();nativeRecent(3,cacheAddress(old));
             for(WebView page:views.values())if(old.equals(cacheKeys.get(page)))normalCache(page);
             if(expressView!=null){removeExpress();showExpress();}
             return null;
@@ -301,11 +305,22 @@ public final class MainActivity extends Activity {
         WebSettings settings=page.getSettings();
         if(settings.getCacheMode()!=mode)settings.setCacheMode(mode);
     }
-    private void normalCache(WebView page){cacheKeys.remove(page);cacheMode(page,WebSettings.LOAD_DEFAULT);}
+    private void normalCache(WebView page){
+        cacheKeys.remove(page);recentCacheViews.remove(page);pendingGet.remove(page);
+        cacheMode(page,WebSettings.LOAD_DEFAULT);
+    }
     private void prepareCache(WebView page,String url){
+        normalCache(page);
         String key=quickKey(url);
-        if(key==null){normalCache(page);return;}
-        cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);
+        if(key!=null){cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);return;}
+        String address=cacheAddress(url);
+        if(address.isEmpty())return;
+        // Only a previously completed, normally loaded GET qualifies; Rust bounds
+        // the cache window. Cached visits do not renew it. No speculative requests.
+        if(!memorySaver&&nativeRecent(0,address)){
+            cacheKeys.put(page,url);recentCacheViews.add(page);
+            cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);
+        }else pendingGet.put(page,address);
     }
     private void reloadFresh(WebView page){
         // Native reload with standard cache validation, rather than carrying the
@@ -644,15 +659,30 @@ public final class MainActivity extends Activity {
     private void linkMenu(WebView source,String url){
         if(destroyed||source!=current()||!allowed(url))return;
         TextView preview=label(url,13,MUTED);preview.setMaxLines(3);preview.setEllipsize(TextUtils.TruncateAt.END);preview.setPadding(dp(24),dp(8),dp(24),dp(4));
-        String[] actions={"Открыть в новой вкладке","Открыть в фоновой вкладке","Копировать ссылку","Поделиться ссылкой"};
+        String[] actions={"Открыть в новой вкладке","Открыть и перейти","Копировать ссылку","Поделиться ссылкой"};
         new AlertDialog.Builder(this).setTitle("Ссылка").setView(preview).setItems(actions,(d,i)->{
             if(destroyed||source!=current())return;
-            if(i==0){apply(command("open_link",0,url),true);}
-            else if(i==1){
-                JSONObject state=command("open_background",0,url);
-                if(state.isNull("error")){apply(state,false);Toast.makeText(this,"Вкладка добавлена в фоне",Toast.LENGTH_SHORT).show();}
-            }else if(i==2){copyLink(url);}else if(i==3){shareLink(url);}
+            if(i==0){openBackground(url);}
+            else if(i==1){apply(command("open_link",0,url),true);}
+            else if(i==2){copyLink(url);}else if(i==3){shareLink(url);}
         }).setNegativeButton("Отмена",null).show();
+    }
+    private void openBackground(String url){
+        JSONObject state=command("open_background",0,url);
+        if(!state.isNull("error"))return;
+        JSONArray list=state.optJSONArray("tabs");if(list==null||list.length()==0)return;
+        JSONObject tab=list.optJSONObject(list.length()-1);if(tab==null)return;
+        int id=tab.optInt("id");String target=tab.optString("url");
+        if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
+        // Leave focus, scroll, chrome and active page untouched.
+        if(!memorySaver&&allowed(target)&&!views.containsKey(id)){
+            WebView page=createView(id);views.put(id,page);loadingInBackground.add(page);
+            page.setId(View.NO_ID);page.setVisibility(View.INVISIBLE);
+            content.addView(page,0,new FrameLayout.LayoutParams(-1,-1));
+            prepareCache(page,target);page.loadUrl(target);
+        }
+        sessionChanged();
+        Toast.makeText(this,memorySaver?"Вкладка добавлена (экономия памяти)":"Вкладка загружается в фоне",Toast.LENGTH_SHORT).show();
     }
     private void imageAction(WebView source,String url,boolean save){
         if(destroyed||source!=current()||!allowed(url))return;
@@ -691,7 +721,7 @@ public final class MainActivity extends Activity {
         if(destroyed||source!=current()||!allowed(image))return;
         TextView preview=label(image,13,MUTED);preview.setMaxLines(3);preview.setEllipsize(TextUtils.TruncateAt.END);preview.setPadding(dp(24),dp(8),dp(24),dp(4));
         boolean linked=allowed(link);
-        String[] actions=linked?new String[]{"Копировать изображение","Скачать изображение","Копировать адрес изображения","Открыть изображение в новой вкладке","Открыть ссылку в новой вкладке","Открыть ссылку в фоне","Копировать ссылку","Поделиться ссылкой"}:
+        String[] actions=linked?new String[]{"Копировать изображение","Скачать изображение","Копировать адрес изображения","Открыть изображение в новой вкладке","Открыть ссылку в новой вкладке","Открыть ссылку и перейти","Копировать ссылку","Поделиться ссылкой"}:
             new String[]{"Копировать изображение","Скачать изображение","Копировать адрес изображения","Открыть изображение в новой вкладке"};
         new AlertDialog.Builder(this).setTitle("Изображение").setView(preview).setItems(actions,(d,i)->{
             if(destroyed||source!=current())return;
@@ -699,9 +729,9 @@ public final class MainActivity extends Activity {
                 case 0:imageAction(source,image,false);break;
                 case 1:imageAction(source,image,true);break;
                 case 2:copyLink(image);break;
-                case 3:apply(command("open_link",0,image),true);break;
-                case 4:if(linked)apply(command("open_link",0,link),true);break;
-                case 5:if(linked)apply(command("open_background",0,link),false);break;
+                case 3:openBackground(image);break;
+                case 4:if(linked)openBackground(link);break;
+                case 5:if(linked)apply(command("open_link",0,link),true);break;
                 case 6:if(linked)copyLink(link);break;
                 case 7:if(linked)shareLink(link);break;
             }
@@ -790,6 +820,7 @@ public final class MainActivity extends Activity {
             }).setNegativeButton("Отмена",null).show();
     }
     private void setMemorySaver(boolean enabled){
+        if(enabled){nativeRecent(2,"");for(WebView w:views.values())if(recentCacheViews.contains(w))normalCache(w);}
         memorySaver=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("memory_saver",enabled).apply();
         enforceMemoryBudget();
     }
@@ -923,6 +954,7 @@ public final class MainActivity extends Activity {
         new AlertDialog.Builder(this).setTitle("Быстрое открытие · отключить страницу").setItems(urls,(d,i)->toggleQuick(urls[i])).setNegativeButton("Закрыть",null).show();
     }
     private void clearHttpCache(){
+        nativeRecent(2,"");
         for(WebView page:views.values())normalCache(page);
         WebView page=timerAnchor();
         if(page!=null){page.clearCache(true);return;}
@@ -932,7 +964,7 @@ public final class MainActivity extends Activity {
     }
     private void cacheSettings(){
         new AlertDialog.Builder(this).setTitle("Кэш и данные сайтов")
-            .setMessage("HTTP-кэш сохраняется между запусками автоматически. Для страниц с ⚡ используется приоритет кеша без автоматического обновления. Если ресурса нет, он загружается из сети. Кэш не гарантирует работу YouTube без интернета.")
+            .setMessage("HTTP-кэш сохраняется между запусками автоматически. В быстром режиме недавние GET-страницы используют кэш до 90 секунд после обычной загрузки (данные могут быть устаревшими). Для страниц с ⚡ используется приоритет кеша без автоматического обновления. Если ресурса нет, он загружается из сети. Кэш не гарантирует работу YouTube без интернета.")
             .setPositiveButton("Закрыть",null)
             .setNeutralButton("Очистить кэш",(d,i)->new AlertDialog.Builder(this).setMessage("Очистить HTTP-кэш? Cookies и история сохранятся.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(x,j)->{clearHttpCache();}).show())
             .setNegativeButton("Cookies и кэш",(d,i)->clearSiteData()).show();
@@ -956,7 +988,7 @@ public final class MainActivity extends Activity {
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rowser 0.44").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rowser 0.45").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1052,22 +1084,27 @@ public final class MainActivity extends Activity {
         for(Map.Entry<Integer,WebView> pair:views.entrySet()){
             WebView w=pair.getValue();boolean show=!isExpress&&pair.getKey()==active;
             w.setId(show?0x1020103:View.NO_ID);
-            if(show){if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();}
-            else if(w.getVisibility()!=View.GONE){w.onPause();w.setVisibility(View.GONE);}
+            if(show){loadingInBackground.remove(w);if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();}
+            else if(w.getVisibility()!=View.INVISIBLE){if(!loadingInBackground.contains(w))w.onPause();w.setVisibility(View.INVISIBLE);}
         }
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         if(address.hasFocus()){changingFocus=true;address.clearFocus();changingFocus=false;go.setGlyph("reload","Обновить");}
         if(changingPage&&swipeReveal){chromeHidden=true;settleChrome();}
         if(isExpress){showExpress();showAddress(EXPRESS);}
         else if((doLoad&&!state.isNull("load"))||created){
-            if(allowed(target)){showAddress(target);prepareCache(selected,target);selected.loadUrl(target);selected.requestFocus();}
+            if(allowed(target)){
+                showAddress(target);
+                // Reuse a live document if the exact address is already open.
+                if(created||!reuseTabs||!target.equals(selected.getUrl())||selected.getProgress()<100){prepareCache(selected,target);selected.loadUrl(target);}
+                selected.requestFocus();
+            }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
         enforceMemoryBudget();updateNav();sessionChanged();
     }
     private void releaseView(int id){
         lastUrls.remove(id);lastTitles.remove(id);
         WebView w=views.remove(id);if(w==null)return;
-        cacheKeys.remove(w);
+        cacheKeys.remove(w);pendingGet.remove(w);recentCacheViews.remove(w);loadingInBackground.remove(w);
         if(videoOwner==w)exitVideo();
         if(findTarget==w)closeFind(false);
         content.removeView(w);w.stopLoading();w.destroy();
@@ -1131,6 +1168,7 @@ public final class MainActivity extends Activity {
                 if(request.isRedirect()){
                     String key=cacheKeys.get(view);
                     if(key!=null&&!urlMatches(key,url))normalCache(view);
+                    if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
                 }else if("GET".equals(request.getMethod()))prepareCache(view,url);
                 else normalCache(view);
                 return false;
@@ -1139,12 +1177,17 @@ public final class MainActivity extends Activity {
                 if(views.get(id)!=view)return;
                 String key=cacheKeys.get(view);
                 if(key!=null&&!urlMatches(key,url))normalCache(view);
+                if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
                 if(findTarget==view)closeFind(false);pageChanged(id,url);
             }
             @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view)pageChanged(id,url);}
             @Override public void onPageFinished(WebView view,String url){
                 if(views.get(id)!=view)return;pageChanged(id,url);
                 if(!destroyed&&Objects.equals(url,view.getUrl())){
+                    String pending=pendingGet.remove(view);
+                    if(!memorySaver&&pending!=null&&pending.equals(cacheAddress(url)))nativeRecent(1,pending);
+                    if(recentCacheViews.contains(view))normalCache(view);
+                    if(loadingInBackground.remove(view)&&view!=current())view.onPause();
                     rememberPage(view,url);
                 }
             }
@@ -1156,7 +1199,7 @@ public final class MainActivity extends Activity {
             }
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){handler.cancel();}
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
-                cacheKeys.remove(view);
+                cacheKeys.remove(view);pendingGet.remove(view);recentCacheViews.remove(view);loadingInBackground.remove(view);
                 if(videoOwner==view)exitVideo();
                 if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();}
                 content.removeView(view);views.remove(id);lastUrls.remove(id);lastTitles.remove(id);view.destroy();
@@ -1181,7 +1224,7 @@ public final class MainActivity extends Activity {
         w.setDownloadListener((url,ua,disposition,mime,length)->{if(!destroyed&&w==current())download(url,ua,disposition,mime);});
         return w;
     }
-    @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack(true);}
+    @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();if(webEngineInitialized)flushCookiesAsync();}
     @Override protected void onStop(){activityStopped=true;if(!isChangingConfigurations())suspendTimers();super.onStop();}
