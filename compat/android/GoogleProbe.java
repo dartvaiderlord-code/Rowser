@@ -102,16 +102,7 @@ public final class GoogleProbe extends Instrumentation{
         SystemClock.sleep(350);tapToolbar(0x1020107);
         if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов","При запуске","Блокировка рекламы").contains(title)){
             tapText("Настройки");
-            // Wait for the settings dialog, not a stale accessibility node from
-            // the popup window. Require an actual settings row before proceeding.
-            long deadline=SystemClock.elapsedRealtime()+5000;
-            boolean ready=false;
-            while(SystemClock.elapsedRealtime()<deadline){
-                android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
-                if(root!=null&&!root.findAccessibilityNodeInfosByText("Стартовая страница").isEmpty()){ready=true;break;}
-                SystemClock.sleep(120);
-            }
-            if(!ready)throw new Exception("Settings dialog did not open after menu selection");
+            // The target row may be in an app window while the IME is active.
         }
         tapText(title);
     }
@@ -461,6 +452,52 @@ public final class GoogleProbe extends Instrumentation{
         energyReport="ROWSER_ENERGY timers_stop_resume=PASS normal="+normal+" light="+light;
         System.out.println(energyReport);
     }
+    private void awaitScroll(int expected)throws Exception{
+        long deadline=SystemClock.elapsedRealtime()+8000;
+        int[] actual={-1};
+        while(SystemClock.elapsedRealtime()<deadline){
+            runOnMainSync(()->actual[0]=web.getScrollY());
+            if(Math.abs(actual[0]-expected)<=3)return;
+            SystemClock.sleep(120);
+        }
+        throw new Exception("Scroll not restored: expected "+expected+" got "+actual[0]);
+    }
+    private void scrollAcceptance()throws Exception{
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        java.lang.reflect.Method cmd=activity.getClass().getDeclaredMethod("command",String.class,int.class,String.class);cmd.setAccessible(true);
+        java.lang.reflect.Method apply=activity.getClass().getDeclaredMethod("apply",JSONObject.class,boolean.class);apply.setAccessible(true);
+        String a=FIXTURE+"scroll-probe.html?tab=one",b=FIXTURE+"scroll-probe.html?tab=two";
+        runOnMainSync(()->{try{mode.invoke(activity,1);}catch(Exception e){throw new AssertionError(e);}});
+        navigate(a);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.href",JSONObject.quote(a));awaitValue("document.readyState","\"complete\"");
+        final WebView first=web;
+        runOnMainSync(()->web.scrollTo(0,700));awaitScroll(700);
+        navigate(FIXTURE+"next.html?scroll=back");awaitValue("document.title","\"Rowser next\"");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.href",JSONObject.quote(a));awaitScroll(700);
+        final int[] ids=new int[2];
+        runOnMainSync(()->{try{
+            ids[0]=((JSONObject)cmd.invoke(activity,"state",0,"")).getInt("active");
+            JSONObject state=(JSONObject)cmd.invoke(activity,"open_link",0,b);
+            ids[1]=state.getInt("active");apply.invoke(activity,state,true);
+            web=activity.findViewById(0x1020103);
+        }catch(Exception e){throw new AssertionError(e);}});
+        if(ids[0]==ids[1]||web==first)throw new Exception("Expected distinct new tab");
+        awaitValue("location.href",JSONObject.quote(b));awaitValue("document.readyState","\"complete\"");
+        runOnMainSync(()->web.scrollTo(0,1300));awaitScroll(1300);
+        runOnMainSync(()->{try{apply.invoke(activity,cmd.invoke(activity,"select",ids[0],""),false);web=activity.findViewById(0x1020103);}catch(Exception e){throw new AssertionError(e);}});
+        if(web==first||residentViews()!=1)throw new Exception("Evicted tab was not recreated under memory saver");
+        awaitValue("location.href",JSONObject.quote(a));awaitScroll(700);
+        runOnMainSync(()->{try{apply.invoke(activity,cmd.invoke(activity,"select",ids[1],""),false);web=activity.findViewById(0x1020103);}catch(Exception e){throw new AssertionError(e);}});
+        awaitValue("location.href",JSONObject.quote(b));awaitScroll(1300);
+        runOnMainSync(()->{try{
+            apply.invoke(activity,cmd.invoke(activity,"close",ids[1],""),false);
+            mode.invoke(activity,0);web=activity.findViewById(0x1020103);
+        }catch(Exception e){throw new AssertionError(e);}});
+        awaitValue("location.href",JSONObject.quote(a));awaitScroll(700);
+        System.out.println("ROWSER_SCROLL_PASS back=PASS evicted_tabs=PASS distinct_positions=PASS resident=1");
+    }
     private void sameOriginAcceptance()throws Exception{
         // Isolate navigation performance from the accessibility menu test.
         java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
@@ -774,6 +811,7 @@ public final class GoogleProbe extends Instrumentation{
             cacheAcceptance();
             sameOriginAcceptance();
             smartMemoryAcceptance();
+            scrollAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

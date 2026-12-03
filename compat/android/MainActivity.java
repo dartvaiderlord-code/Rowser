@@ -44,6 +44,7 @@ public final class MainActivity extends Activity {
     private static native int nativeMemoryBudget(int mode,int memoryClass,boolean lowRam,int available,int threshold,int pss,int total,boolean low);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
+    private final ScrollMemory scrollMemory=new ScrollMemory();
     private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
     private boolean webOnly=true;
     private int active=0;
@@ -291,7 +292,7 @@ public final class MainActivity extends Activity {
     private View gesturePage(){return expressView!=null?expressView:current();}
     private void navigateBack(){
         WebView page=current();
-        if(page!=null&&page.canGoBack()){normalCache(page);page.goBack();return;}
+        if(page!=null&&page.canGoBack()){navigateNativeHistory(page,-1);return;}
         if(restoreLive(false))return;
         if(page!=null&&fromExpress.remove(active)){apply(command("express",0,""),true);return;}
         // At the beginning of history, stay in the browser.
@@ -361,6 +362,7 @@ public final class MainActivity extends Activity {
     private void reloadFresh(WebView page){
         // Native reload with standard cache validation, rather than carrying the
         // cache-first override into the refresh. Cacheable new responses can be stored.
+        PageView tracked=(PageView)page;tracked.preparePosition(page.getUrl(),true);
         normalCache(page);page.reload();
     }
     private void ensureWebEngine(){
@@ -743,7 +745,7 @@ public final class MainActivity extends Activity {
             WebView page=createView(id);views.put(id,page);touchTab(id);loadingInBackground.add(page);
             page.setId(View.NO_ID);page.setVisibility(View.INVISIBLE);
             content.addView(page,0,new FrameLayout.LayoutParams(-1,-1));
-            prepareCache(page,target);page.loadUrl(target);
+            loadPositioned(page,target,true);
         }
         enforceMemoryBudget();scheduleMemorySample();sessionChanged();
         Toast.makeText(this,views.containsKey(id)?"Вкладка загружается в фоне":"Вкладка добавлена (экономия памяти)",Toast.LENGTH_SHORT).show();
@@ -911,6 +913,7 @@ public final class MainActivity extends Activity {
         cacheKeys.remove(w);pendingGet.remove(w);recentCacheViews.remove(w);loadingInBackground.remove(w);knownGet.remove(w);
         if(videoOwner==w)exitVideo();
         if(findTarget==w)closeFind(false);
+        ((PageView)w).savePosition();((PageView)w).cancelPosition();
         content.removeView(w);w.stopLoading();w.destroy();
     }
     private void evictSlot(LivePage slot){
@@ -939,6 +942,7 @@ public final class MainActivity extends Activity {
         String url=w.getUrl();
         if(!allowed(url)){disposePage(w);return null;}
         LivePage slot=new LivePage(id,url,null);
+        ((PageView)w).savePosition();
         if(speedMode&&liveBudget>1&&canPark(w)){
             w.clearFocus();w.setId(View.NO_ID);w.onPause();w.setVisibility(View.INVISIBLE);
             slot.view=w;parked.add(slot);
@@ -967,7 +971,7 @@ public final class MainActivity extends Activity {
         return null;
     }
     private void installLive(int id,WebView w){
-        views.put(id,w);touchTab(id);w.setId(0x1020103);w.setVisibility(View.VISIBLE);w.onResume();
+        views.put(id,w);touchTab(id);w.setId(0x1020103);w.setVisibility(View.VISIBLE);w.onResume();((PageView)w).resumePosition();
         String url=w.getUrl(),title=w.getTitle();
         if(allowed(url)&&nativeUpdateTab(id,0,url))lastUrls.put(id,url);
         if(title!=null&&nativeUpdateTab(id,1,title))lastTitles.put(id,title);
@@ -1264,7 +1268,7 @@ public final class MainActivity extends Activity {
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
                 case 12:memorySettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.50.1").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.51").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1292,7 +1296,7 @@ public final class MainActivity extends Activity {
         if(w!=null&&allowed(addressUrl)){menu.add(0,22,12,"Добавить на экспресс-панель");menu.add(0,23,13,quickKey(addressUrl)==null?"⚡ Быстрое открытие":"⚡ Отключить быстрое открытие");}
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
-                case 1:if(current()!=null&&current().canGoForward()){normalCache(current());current().goForward();}else restoreLive(true);break;
+                case 1:if(current()!=null&&current().canGoForward()){navigateNativeHistory(current(),1);}else restoreLive(true);break;
                 case 2:apply(command(reuseTabs?"home_reuse":"home",active,""),true);break;
                 case 24:navigateBack();break;
                 case 3:apply(command("new",0,""),true);break;
@@ -1352,6 +1356,7 @@ public final class MainActivity extends Activity {
             if(!ids.contains(id)){releaseView(id);lastUrls.remove(id);lastTitles.remove(id);}
         }
         for(Integer id:new ArrayList<>(liveHistory.keySet()))if(!ids.contains(id))forgetHistory(id);
+        scrollMemory.retainTabs(ids);
         int previous=active;boolean wasExpress=expressView!=null;active=state.optInt("active");
         fromExpress.retainAll(ids);
         String target=doLoad&&!state.isNull("load")?state.optString("load"):savedUrl(state,active);
@@ -1364,8 +1369,8 @@ public final class MainActivity extends Activity {
         for(Map.Entry<Integer,WebView> pair:views.entrySet()){
             WebView w=pair.getValue();boolean show=!isExpress&&pair.getKey()==active;
             w.setId(show?0x1020103:View.NO_ID);
-            if(show){loadingInBackground.remove(w);if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();}
-            else if(w.getVisibility()!=View.INVISIBLE){if(!loadingInBackground.contains(w))w.onPause();w.setVisibility(View.INVISIBLE);}
+            if(show){loadingInBackground.remove(w);if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();((PageView)w).resumePosition();}
+            else if(w.getVisibility()!=View.INVISIBLE){((PageView)w).savePosition();if(!loadingInBackground.contains(w))w.onPause();w.setVisibility(View.INVISIBLE);}
         }
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         if(address.hasFocus()){changingFocus=true;address.clearFocus();changingFocus=false;go.setGlyph("reload","Обновить");}
@@ -1375,7 +1380,7 @@ public final class MainActivity extends Activity {
             if(allowed(target)){
                 showAddress(target);
                 // Reuse a live document if the exact address is already open.
-                if(created||(!speedMode&&!liveNavigation&&!reuseTabs)||!target.equals(selected.getUrl())||(!speedMode&&selected.getProgress()<100)){prepareCache(selected,target);selected.loadUrl(target);}
+                if(created||(!speedMode&&!liveNavigation&&!reuseTabs)||!target.equals(selected.getUrl())||(!speedMode&&selected.getProgress()<100)){loadPositioned(selected,target,true);}
                 selected.requestFocus();
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
@@ -1415,9 +1420,102 @@ public final class MainActivity extends Activity {
         if(url!=null&&!url.equals(lastUrls.get(id))&&nativeUpdateTab(id,0,url)){lastUrls.put(id,url);sessionChanged();}
         if(id==active){if(url!=null&&url.equals(lastUrls.get(id))&&!url.equals(addressUrl))showAddress(url);updateNav();}
     }
+    private void loadPositioned(WebView page,String url,boolean restore){
+        ((PageView)page).preparePosition(url,restore);
+        prepareCache(page,url);page.loadUrl(url);
+    }
+    private void navigateNativeHistory(WebView page,int direction){
+        WebBackForwardList history=page.copyBackForwardList();
+        int index=history.getCurrentIndex()+direction;
+        if(index<0||index>=history.getSize())return;
+        String target=history.getItemAtIndex(index).getUrl();
+        PageView tracked=(PageView)page;
+        // Fragment and SPA history stay native where possible.
+        if(sameDocument(page.getUrl(),target)){tracked.savePosition();tracked.cancelPosition();}
+        else tracked.preparePosition(target,true);
+        normalCache(page);page.goBackOrForward(direction);
+    }
+    private final class PageView extends WebView {
+        final int tabId;
+        String displayedUrl,restoreUrl;
+        ScrollMemory.Point requestedPosition;
+        boolean positionLoading;
+        int savedX,savedY,positionGeneration;
+        Runnable positionRetry;
+        PageView(int tabId){super(MainActivity.this);this.tabId=tabId;}
+        void savePosition(){
+            if(displayedUrl!=null&&!positionLoading&&requestedPosition==null)
+                scrollMemory.put(tabId,displayedUrl,savedX,savedY);
+        }
+        void cancelPosition(){
+            positionGeneration++;
+            if(positionRetry!=null){removeCallbacks(positionRetry);positionRetry=null;}
+            requestedPosition=null;restoreUrl=null;
+        }
+        void preparePosition(String target,boolean restore){
+            savePosition();cancelPosition();
+            positionLoading=true;
+            restoreUrl=restore?target:null;
+            requestedPosition=restore?scrollMemory.get(tabId,target):null;
+        }
+        void positionStarted(String url){
+            savePosition();
+            if(!Objects.equals(restoreUrl,url))cancelPosition();
+            positionLoading=true;
+        }
+        void positionHistory(String url){
+            if(positionLoading)return;
+            if(Objects.equals(displayedUrl,url))return;
+            // History API/fragment changes do not replace the native WebView.
+            savePosition();cancelPosition();displayedUrl=url;
+            savedX=getScrollX();savedY=getScrollY();
+        }
+        void positionFinished(String url){
+            if(!Objects.equals(url,getUrl()))return;
+            // Do not write an outgoing page's coordinates to the incoming URL.
+            if(!Objects.equals(restoreUrl,url))cancelPosition();
+            displayedUrl=url;positionLoading=false;
+            savedX=getScrollX();savedY=getScrollY();
+            resumePosition();
+        }
+        void resumePosition(){
+            if(positionLoading||requestedPosition==null||positionRetry!=null||this!=current())return;
+            if(!Objects.equals(getUrl(),restoreUrl)){cancelPosition();return;}
+            final int token=positionGeneration;
+            positionRetry=()->restorePosition(token,0);
+            post(positionRetry);
+        }
+        void restorePosition(int token,int attempt){
+            positionRetry=null;
+            if(destroyed||token!=positionGeneration||requestedPosition==null)return;
+            if(this!=current()||positionLoading)return;
+            if(!Objects.equals(getUrl(),restoreUrl)){cancelPosition();return;}
+            ScrollMemory.Point point=requestedPosition;
+            int maxX=Math.max(0,computeHorizontalScrollRange()-computeHorizontalScrollExtent());
+            int maxY=Math.max(0,computeVerticalScrollRange()-computeVerticalScrollExtent());
+            scrollTo(Math.min(point.x,maxX),Math.min(point.y,maxY));
+            if((Math.abs((long)getScrollX()-point.x)<=2&&Math.abs((long)getScrollY()-point.y)<=2)||attempt>=3){
+                cancelPosition();savedX=getScrollX();savedY=getScrollY();savePosition();return;
+            }
+            // Bounded retry only while late layout/images may increase the extent.
+            positionRetry=()->restorePosition(token,attempt+1);
+            postDelayed(positionRetry,attempt==0?120:attempt==1?350:800);
+        }
+        @Override protected void onScrollChanged(int x,int y,int oldX,int oldY){
+            super.onScrollChanged(x,y,oldX,oldY);
+            // Hot path: two integer writes only; no JNI, disk I/O or allocation.
+            if(!positionLoading&&requestedPosition==null){savedX=x;savedY=y;}
+        }
+        @Override public boolean onTouchEvent(MotionEvent event){
+            if(event.getActionMasked()==MotionEvent.ACTION_DOWN&&requestedPosition!=null){
+                cancelPosition();savedX=getScrollX();savedY=getScrollY();
+            }
+            return super.onTouchEvent(event);
+        }
+    }
     private WebView createView(int id){
         ensureWebEngine();
-        WebView w=new WebView(this);w.setId(0x1020103);WebSettings s=w.getSettings();
+        WebView w=new PageView(id);w.setId(0x1020103);WebSettings s=w.getSettings();
         if(timersSuspended&&!activityStopped){w.resumeTimers();timersSuspended=false;}
         s.setCacheMode(WebSettings.LOAD_DEFAULT);applyImagePolicy(s);
         w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,!speedMode);
@@ -1468,19 +1566,26 @@ public final class MainActivity extends Activity {
                     String key=cacheKeys.get(view);
                     if(key!=null&&!urlMatches(key,url))normalCache(view);
                     if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
-                }else if("GET".equals(request.getMethod()))prepareCache(view,url);
+                }else if("GET".equals(request.getMethod())){
+                    // Native in-site navigation retains Chromium HTTP freshness and
+                    // request context. Cache-first is only for explicit quick sites
+                    // or reconstruction, not ordinary links to a previous URL.
+                    if(quickKey(url)!=null)prepareCache(view,url);
+                    else {normalCache(view);knownGet.put(view,url);String key=cacheAddress(url);if(!key.isEmpty())pendingGet.put(view,key);}
+                }
                 else {normalCache(view);knownGet.remove(view);}
                 return false;
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
                 if(views.get(id)!=view)return;
+                ((PageView)view).positionStarted(url);
                 if(!Objects.equals(url,knownGet.get(view)))knownGet.remove(view);
                 String key=cacheKeys.get(view);
                 if(key!=null&&!urlMatches(key,url))normalCache(view);
                 if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
                 if(findTarget==view)closeFind(false);pageChanged(id,url);
             }
-            @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view)pageChanged(id,url);}
+            @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view){((PageView)view).positionHistory(url);pageChanged(id,url);}}
             @Override public void onPageFinished(WebView view,String url){
                 if(views.get(id)!=view)return;pageChanged(id,url);
                 if(!destroyed&&Objects.equals(url,view.getUrl())){
@@ -1488,6 +1593,7 @@ public final class MainActivity extends Activity {
                     if(!memorySaver&&pending!=null&&pending.equals(cacheAddress(url)))nativeRecent(1,pending);
                     if(recentCacheViews.contains(view))normalCache(view);
                     if(loadingInBackground.remove(view)&&view!=current())view.onPause();
+                    ((PageView)view).positionFinished(url);
                     rememberPage(view,url);
                 }
             }
@@ -1505,6 +1611,7 @@ public final class MainActivity extends Activity {
                 boolean selected=views.get(id)==view;
                 if(selected){views.remove(id);tabRecency.remove(id);lastUrls.remove(id);lastTitles.remove(id);}
                 else for(Iterator<LivePage> it=parked.iterator();it.hasNext();){LivePage p=it.next();if(p.view==view){p.view=null;it.remove();break;}}
+                ((PageView)view).savePosition();((PageView)view).cancelPosition();
                 knownGet.remove(view);content.removeView(view);view.destroy();
                 if(!destroyed&&selected&&id==active){
                     // Wait for user interaction before recreating a crashed renderer.
@@ -1529,8 +1636,8 @@ public final class MainActivity extends Activity {
     }
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(expressSearch!=null&&expressSearch.hasFocus()){root.requestFocus();return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
-    @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();if(webEngineInitialized)flushCookiesAsync();}
+    @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null){((PageView)w).savePosition();w.onPause();}if(webEngineInitialized)flushCookiesAsync();}
     @Override protected void onStop(){activityStopped=true;cancelMemorySample();if(!isChangingConfigurations())suspendTimers();super.onStop();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();scheduleMemorySample();updateNav();}
-    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();super.onDestroy();}
+    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();scrollMemory.clear();super.onDestroy();}
 }

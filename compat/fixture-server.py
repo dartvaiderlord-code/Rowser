@@ -9,6 +9,16 @@ class Handler(SimpleHTTPRequestHandler):
     lock=threading.Lock()
     def do_GET(self):
         path=urlsplit(self.path).path
+        if path == '/scroll-probe.html':
+            body=('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+                  '<title>Rusty scroll probe</title><link rel="icon" href="data:,">'
+                  '<div style="height:6000px;background:linear-gradient(white,gray)">Scroll test</div>').encode()
+            self.send_response(200)
+            self.send_header('Content-Type','text/html; charset=utf-8')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers();self.wfile.write(body)
+            return
         if path == '/nav-probe.html':
             body=('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
                   '<title>Rusty navigation</title><link rel="icon" href="data:,">'
