@@ -5,6 +5,13 @@ const HOME:&str="https://www.google.com/";
 const EXPRESS:&str="rowser://start";
 fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
 const MAX_TABS:usize=6;
+// Additional live documents, not tabs. Bound Java/native renderer memory by device tier.
+fn live_budget(memory_class:i32,low_ram:bool)->i32 {
+    if low_ram || memory_class<192 { 3 }
+    else if memory_class<256 { 6 }
+    else if memory_class<512 { 10 }
+    else { 16 }
+}
 // Session-only bounded recent GET index. Chromium owns actual response storage.
 #[derive(Default)]
 struct RecentPages(std::collections::VecDeque<(String,std::time::Instant)>);
@@ -171,6 +178,10 @@ mod android{
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
     static RECENT:OnceLock<Mutex<RecentPages>>=OnceLock::new();
     #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeLiveBudget(
+        _:JNIEnv<'_>,_:JClass<'_>,memory_class:jint,low_ram:jboolean
+    )->jint { live_budget(memory_class,low_ram!=0) }
+    #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeRecent(
         mut env:JNIEnv<'_>,_:JClass<'_>,op:jint,url:JString<'_>
     )->jboolean{
@@ -213,6 +224,13 @@ mod android{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn live_budget_respects_device_tiers(){
+        assert_eq!(live_budget(128,false),3);
+        assert_eq!(live_budget(512,true),3);
+        assert_eq!(live_budget(192,false),6);
+        assert_eq!(live_budget(256,false),10);
+        assert_eq!(live_budget(512,false),16);
+    }
     #[test] fn recent_cache_is_bounded_and_does_not_extend_on_read(){
         let mut r=RecentPages::default();let now=std::time::Instant::now();
         let url="https://example.com/a";

@@ -449,6 +449,32 @@ public final class GoogleProbe extends Instrumentation{
         energyReport="ROWSER_ENERGY timers_stop_resume=PASS normal="+normal+" light="+light;
         System.out.println(energyReport);
     }
+    private void speedAcceptance()throws Exception{
+        tapMenuItem("Производительность");tapText("Скорость — сохранять вкладки и недавние страницы");tapText("Включить");
+        String a=FIXTURE+"index.html?live=1",b=FIXTURE+"next.html?live=1";
+        navigate(a);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("document.title","\"Rowser fixture\"");awaitValue("document.readyState","\"complete\"");
+        final WebView first=web;
+        evaluate("window.rowserLive='preserved';document.getElementById('q').value='live form';true");
+        navigate(b);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("document.title","\"Rowser next\"");awaitValue("document.readyState","\"complete\"");
+        final WebView second=web;
+        if(first==second)throw new Exception("Speed mode did not park first document");
+        evaluate("window.rowserLive='second';true");
+        tapToolbar(0x1020104);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=first)throw new Exception("Back did not restore live WebView");
+        awaitValue("window.rowserLive","\"preserved\"");awaitValue("document.getElementById('q').value","\"live form\"");
+        tapMenuItem("Вперёд");runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=second)throw new Exception("Forward did not restore live WebView");
+        awaitValue("window.rowserLive","\"second\"");
+        navigate(a);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=first)throw new Exception("Recent address did not reuse live document");
+        awaitValue("window.rowserLive","\"preserved\"");
+        tapMenuItem("Производительность");tapText("Быстрый режим — сохранять загруженные вкладки");
+        runOnMainSync(()->{if(activity.findViewById(0x1020103)!=first)throw new AssertionError("Mode switch replaced current document");});
+        if(residentViews()>2)throw new Exception("Leaving speed mode did not release parked pages");
+        System.out.println("ROWSER_SPEED_PASS live_back_forward_address form_state");
+    }
     private void performanceAcceptance()throws Exception{
         // At least the two previously exercised tabs exist. Compare retained WebViews,
         // not an asserted RAM reduction (Chromium may share renderer processes).
@@ -593,6 +619,7 @@ public final class GoogleProbe extends Instrumentation{
         chromeAcceptance();
         imageAcceptance();
         performanceAcceptance();
+        speedAcceptance();
         localPassed=true;
         System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find chrome images performance");
     }
