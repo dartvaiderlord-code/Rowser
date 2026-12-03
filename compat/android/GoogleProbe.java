@@ -30,21 +30,24 @@ public final class GoogleProbe extends Instrumentation{
     private void navigate(String input){
         runOnMainSync(()->{
             EditText address=activity.findViewById(0x1020101);
-            address.setText(input);activity.findViewById(0x1020102).performClick();
+            address.requestFocus();address.setText(input);activity.findViewById(0x1020102).performClick();
         });
     }
     // Search all anchors in the rendered document, not the first 500 links.
     // Accept only a real, visible (possibly below the fold) HTTPS anchor for the requested domain.
     // Shared resolver for discovery AND click selection. Google currently serves /goto.
-    private static final String LINK_RESOLVER="function resultUrl(link){let u=new URL(link.href,location.href);if(u.hostname==='www.google.com'&&u.protocol==='https:'&&(u.pathname==='/url'||u.pathname==='/goto')){const dest=u.searchParams.get('url')||u.searchParams.get('q');if(!dest)return null;u=new URL(dest);}return u.protocol==='https:'?u:null;}";
+    private static final String LINK_RESOLVER="function resultUrl(link){let u=new URL(link.href,location.href);if(u.hostname==='www.google.com'&&u.protocol==='https:'&&(u.pathname==='/url'||u.pathname==='/goto')){const dest=u.searchParams.get('url')||u.searchParams.get('q');if(!dest)return null;try{u=new URL(dest);}catch(e){return null;}}return u.protocol==='https:'?u:null;}";
     private String findLinkScript(String expected){
-        return "(function(){"+LINK_RESOLVER+"const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',external=0,hidden=0;"+
+        return "(function(){"+LINK_RESOLVER+"const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',anchor='',external=0,hidden=0;"+
           "const hosts=new Set(),samples=[];let errors=0;for(const link of a){try{let u=new URL(link.href,location.href);if(samples.length<40)samples.push({host:u.hostname,path:u.pathname.slice(0,100),label:(link.innerText||'').trim().slice(0,80),params:Array.from(u.searchParams.keys()).slice(0,10)});"+
-          "u=resultUrl(link);if(!u)continue;const host=u.hostname;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
+          "const raw=u;u=resultUrl(link);let host=u?u.hostname:'';"+
+          "if(!u&&raw.protocol==='https:'&&raw.hostname==='www.google.com'&&raw.pathname==='/goto'&&raw.searchParams.has('url')){"+
+          "for(const line of (link.innerText||'').split('\\n')){try{const citation=new URL(line.trim().split(/\\s/)[0]);if(citation.protocol==='https:'&&(citation.hostname===want||citation.hostname.endsWith('.'+want))){u=citation;host=u.hostname;break;}}catch(e){}}}"+
+          "if(!u)continue;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
           "if(host!==want&&!host.endsWith('.'+want))continue;const r=link.getBoundingClientRect();const style=getComputedStyle(link);"+
           "if(r.width<=0||r.height<=0||style.visibility==='hidden'||style.display==='none'){hidden++;continue;}"+
-          "if(!link.innerText.trim()&&!link.getAttribute('aria-label')&&!link.querySelector('img[alt]'))continue;match=u.href;break;"+
-          "}catch(e){errors++;}}return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.length,external:external,hosts:Array.from(hosts),hidden: hidden,errors:errors,samples:samples,destination:match,text:document.body?document.body.innerText.slice(0,700):''});})()";
+          "if(!link.innerText.trim()&&!link.getAttribute('aria-label')&&!link.querySelector('img[alt]'))continue;match=u.href;anchor=raw.href;break;"+
+          "}catch(e){errors++;}}return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.length,external:external,hosts:Array.from(hosts),hidden: hidden,errors:errors,samples:samples,destination:match,anchor:anchor,text:document.body?document.body.innerText.slice(0,700):''});})()";
     }
     private JSONObject waitFor(String expected,boolean search)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+45000;
@@ -93,6 +96,24 @@ public final class GoogleProbe extends Instrumentation{
         try{sendPointerSync(press);SystemClock.sleep(60);sendPointerSync(release);}
         finally{press.recycle();release.recycle();}
         waitForIdleSync();
+    }
+    private void tapMenuItem(String title)throws Exception{
+        tapToolbar(0x1020107);
+        long deadline=SystemClock.elapsedRealtime()+5000;
+        while(SystemClock.elapsedRealtime()<deadline){
+            android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(root!=null){
+                java.util.List<android.view.accessibility.AccessibilityNodeInfo> nodes=root.findAccessibilityNodeInfosByText(title);
+                for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
+                    if(title.contentEquals(n.getText()==null?"":n.getText())&&n.isEnabled()&&n.isVisibleToUser()){
+                        android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
+                        if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());return;}
+                    }
+                }
+            }
+            SystemClock.sleep(150);
+        }
+        throw new Exception("Menu action not found: "+title);
     }
     private void tapToolbar(int id)throws Exception{
         int[] location=new int[2];boolean[] enabled={false};
@@ -146,9 +167,11 @@ public final class GoogleProbe extends Instrumentation{
         JSONObject direct=json(findLinkScript("example.com"));
         JSONObject redirected=json(findLinkScript("rust-lang.org"));
         JSONObject gotoResult=json(findLinkScript("wikipedia.org"));
+        JSONObject opaque=json(findLinkScript("mit.edu"));
         if(!"https://example.com/".equals(direct.optString("destination"))||
            !"https://www.rust-lang.org/".equals(redirected.optString("destination"))||
            !"https://ru.wikipedia.org/wiki/Википедия".equals(java.net.URLDecoder.decode(gotoResult.optString("destination"),"UTF-8"))||
+           !"https://web.mit.edu/".equals(opaque.optString("destination"))||!opaque.optString("anchor").contains("/goto?url=opaque-token")||
            !json(findLinkScript("not-a-result.invalid")).optString("destination").isEmpty())
             throw new Exception("Result detector regression: "+direct+" / "+redirected);
         tapElement("document.getElementById('next')");
@@ -159,7 +182,7 @@ public final class GoogleProbe extends Instrumentation{
         tapToolbar(0x1020104);
         awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
         awaitValue("document.title","\"Rowser fixture\"");
-        tapToolbar(0x1020105);
+        tapMenuItem("Вперёд");
         awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
         tapToolbar(0x1020104);
@@ -170,8 +193,19 @@ public final class GoogleProbe extends Instrumentation{
         tapElement("document.getElementById('go')");
         awaitValue("new URLSearchParams(location.search).get('q')","\"Википедия & Rust +\"");
         awaitValue("document.title","\"Rowser next\"");
+        // Verify the tab switcher is accessible and dismissing it leaves the page intact.
+        tapToolbar(0x1020106);
+        boolean found=false;
+        for(int i=0;i<20;i++){
+            android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+            if(root!=null&&!root.findAccessibilityNodeInfosByText("Вкладки · 1").isEmpty()){found=true;break;}
+            SystemClock.sleep(150);
+        }
+        if(!found)throw new Exception("Tab switcher did not open");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+        awaitValue("document.title","\"Rowser next\"");
         localPassed=true;
-        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form");
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs");
     }
     // The test process exits at finish(); collect evidence while WebView is alive.
     private void capture(){
@@ -199,8 +233,8 @@ public final class GoogleProbe extends Instrumentation{
                 if(!"14".equals(searchUri.getQueryParameter("udm")))
                     throw new Exception("Google Web search filter not retained: "+searchUri);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
-                String needle=JSONObject.quote(result.getString("destination"));
-                String expression="(function(){"+LINK_RESOLVER+"return Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=resultUrl(x);let r=x.getBoundingClientRect();return u&&u.href==="+needle+"&&r.width>0&&r.height>0;}catch(e){return false}});})()";
+                String needle=JSONObject.quote(result.getString("anchor"));
+                String expression="Array.from(document.querySelectorAll('a[href]')).find(x=>{let r=x.getBoundingClientRect();return x.href==="+needle+"&&r.width>0&&r.height>0})";
                 tapElement(expression);
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
