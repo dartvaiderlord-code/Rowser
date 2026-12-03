@@ -99,11 +99,16 @@ public final class GoogleProbe extends Instrumentation{
         waitForIdleSync();
     }
     private void tapMenuItem(String title)throws Exception{
-        SystemClock.sleep(350);tapToolbar(0x1020107);
-        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов","При запуске","Блокировка рекламы").contains(title)){
-            tapText("Настройки");
-            // The target row may be in an app window while the IME is active.
-        }
+        SystemClock.sleep(350);revealToolbarIfNeeded();tapToolbar(0x1020107);
+        String category=null;
+        if(java.util.Arrays.asList("Адресная строка","Вкладки и быстрый доступ").contains(title))category="Навигация";
+        else if(java.util.Arrays.asList("Стартовая страница","Поисковик по умолчанию","При запуске").contains(title))category="Главная и поиск";
+        else if(java.util.Arrays.asList("Производительность","Аккумулятор и загрузка").contains(title))category="Производительность";
+        else if(java.util.Arrays.asList("Кэш и данные сайтов","Блокировка рекламы").contains(title))category="Конфиденциальность";
+        else if(java.util.Arrays.asList("Кэш отдельных сайтов","Быстрое открытие").contains(title))category="Кэш и данные";
+        else if(java.util.Arrays.asList("Оперативная память","Диагностика загрузки").contains(title))category="Диагностика";
+        if(category!=null){tapText("Настройки");tapText(category);}
+        else if(java.util.Arrays.asList("Показать изображения","Найти на странице","Добавить в закладки","Удалить из закладок","Копировать адрес","Поделиться страницей","Вставить и перейти").contains(title))tapText("Действия со страницей");
         tapText(title);
     }
     private void tapText(String title)throws Exception{
@@ -161,7 +166,9 @@ public final class GoogleProbe extends Instrumentation{
         });
         if(!shown[0]&&bounds[2]>100&&bounds[3]>160){
             int x=bounds[0]+bounds[2]/2,y=bounds[1]+bounds[3]/3;
-            shellCommand("input swipe "+x+" "+y+" "+x+" "+(y+bounds[3]/3)+" 250");
+            boolean swipe=activity.getPreferences(android.content.Context.MODE_PRIVATE).getBoolean("swipe_reveal",false);
+            if(swipe)shellCommand("input swipe "+(bounds[0]+bounds[2]/4)+" "+y+" "+(bounds[0]+bounds[2]*3/4)+" "+y+" 250");
+            else shellCommand("input swipe "+x+" "+y+" "+x+" "+(y+bounds[3]/3)+" 250");
             SystemClock.sleep(400);
         }
     }
@@ -435,6 +442,20 @@ public final class GoogleProbe extends Instrumentation{
             if(suspendedTimers()==expected)return;SystemClock.sleep(120);
         }
         throw new Exception("Timer lifecycle did not reach suspended="+expected);
+    }
+    private void comfortAcceptance()throws Exception{
+        java.lang.reflect.Method theme=activity.getClass().getDeclaredMethod("applyTheme",int.class);theme.setAccessible(true);
+        navigate(FIXTURE+"next.html?comfort");runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.search","\"?comfort\"");awaitValue("document.readyState","\"complete\"");
+        final WebView original=web;evaluate("window.comfortMarker=53;true");
+        android.content.SharedPreferences prefs=activity.getPreferences(android.content.Context.MODE_PRIVATE);
+        for(int choice:new int[]{2,3,1,0}){
+            runOnMainSync(()->{try{theme.invoke(activity,choice);}catch(Exception e){throw new AssertionError(e);}});
+            if(prefs.getInt("theme_mode",-1)!=choice)throw new Exception("Theme preference not saved");
+            runOnMainSync(()->{if(activity.findViewById(0x1020103)!=original)throw new AssertionError("Theme recreated WebView");});
+            awaitValue("window.comfortMarker","53");
+        }
+        extraReport+="ROWSER_COMFORT_PASS theme_preferences=PASS retained_renderer=PASS page_state=PASS\n";
     }
     private void settingsAcceptance()throws Exception{
         tapMenuItem("Стартовая страница");tapText("Экспресс-панель");
@@ -845,6 +866,7 @@ public final class GoogleProbe extends Instrumentation{
             sameOriginAcceptance();
             smartMemoryAcceptance();
             scrollAcceptance();
+            comfortAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();
