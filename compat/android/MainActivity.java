@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
     private final LinkedHashSet<Integer> tabRecency=new LinkedHashSet<>();
     // No thread is started until a page is opened or diagnostics are requested.
     private final java.util.concurrent.ExecutorService memoryWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
-    private final Runnable memoryTick=()->{memorySampleScheduled=false;if(!activityStopped&&!destroyed&&residentCount()>0)sampleMemory(null);};
+    private final Runnable memoryTick=this::runMemoryTick;
     // WebViews must be owned by Android's UI thread; Rust determines the RAM budget.
     private static final class LivePage {
         final int tab; final String url; WebView view;
@@ -1038,6 +1038,10 @@ public final class MainActivity extends Activity {
         if(!speedMode)evictParked(0);
         trimResidents(memorySaver?1:liveBudget);
     }
+    private void runMemoryTick(){
+        memorySampleScheduled=false;
+        if(!activityStopped&&!destroyed&&residentCount()>0)sampleMemory(null);
+    }
     private void cancelMemorySample(){
         uiHandler.removeCallbacks(memoryTick);memorySampleScheduled=false;
     }
@@ -1260,7 +1264,7 @@ public final class MainActivity extends Activity {
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
                 case 12:memorySettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.50").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.50.1").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
