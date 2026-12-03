@@ -259,7 +259,7 @@ public final class MainActivity extends Activity {
     private View gesturePage(){return expressView!=null?expressView:current();}
     private void navigateBack(boolean exitIfEmpty){
         WebView page=current();
-        if(page!=null&&page.canGoBack()){page.goBack();return;}
+        if(page!=null&&page.canGoBack()){normalCache(page);page.goBack();return;}
         if(page!=null&&fromExpress.remove(active)){apply(command("express",0,""),true);return;}
         if(exitIfEmpty)super.onBackPressed();
     }
@@ -279,17 +279,17 @@ public final class MainActivity extends Activity {
         return null;
     }
     private void persistQuickSites(){getPreferences(MODE_PRIVATE).edit().putStringSet("quick_sites",new HashSet<>(quickSites)).apply();}
-    private void toggleQuick(String url){
-        if(!allowed(url)||url.length()>2048)return;
+    private AlertDialog toggleQuick(String url){
+        if(!allowed(url)||url.length()>2048)return null;
         String old=quickKey(url);
         if(old!=null){
             quickSites.remove(old);persistQuickSites();
             for(WebView page:views.values())if(old.equals(cacheKeys.get(page)))normalCache(page);
             if(expressView!=null){removeExpress();showExpress();}
-            return;
+            return null;
         }
-        if(quickSites.size()>=6){Toast.makeText(this,"Не более шести страниц с быстрым открытием",Toast.LENGTH_SHORT).show();return;}
-        new AlertDialog.Builder(this).setTitle("⚡ Быстрое открытие")
+        if(quickSites.size()>=6){Toast.makeText(this,"Не более шести страниц с быстрым открытием",Toast.LENGTH_SHORT).show();return null;}
+        return new AlertDialog.Builder(this).setTitle("⚡ Быстрое открытие")
             .setMessage("При следующем открытии использовать ранее кешированные ресурсы, даже если срок их свежести истёк? Если ресурса нет в кеше, он загрузится из сети. Содержимое может быть устаревшим. Обновить страницу можно вручную.")
             .setNegativeButton("Отмена",null).setPositiveButton("Включить",(d,i)->{
                 quickSites.add(url);persistQuickSites();
@@ -308,7 +308,9 @@ public final class MainActivity extends Activity {
         cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);
     }
     private void reloadFresh(WebView page){
-        cacheKeys.remove(page);cacheMode(page,WebSettings.LOAD_NO_CACHE);page.reload();
+        // Native reload with standard cache validation, rather than carrying the
+        // cache-first override into the refresh. Cacheable new responses can be stored.
+        normalCache(page);page.reload();
     }
     private void ensureWebEngine(){
         if(webEngineInitialized)return;
@@ -981,7 +983,7 @@ public final class MainActivity extends Activity {
         if(w!=null&&allowed(addressUrl)){menu.add(0,22,12,"Добавить на экспресс-панель");menu.add(0,23,13,quickKey(addressUrl)==null?"⚡ Быстрое открытие":"⚡ Отключить быстрое открытие");}
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
-                case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
+                case 1:if(current()!=null&&current().canGoForward()){normalCache(current());current().goForward();}break;
                 case 2:apply(command(reuseTabs?"home_reuse":"home",active,""),true);break;
                 case 3:apply(command("new",0,""),true);break;
                 case 4:copyLink(addressUrl);break;
@@ -1144,7 +1146,6 @@ public final class MainActivity extends Activity {
                 if(views.get(id)!=view)return;pageChanged(id,url);
                 if(!destroyed&&Objects.equals(url,view.getUrl())){
                     rememberPage(view,url);
-                    if(view.getSettings().getCacheMode()==WebSettings.LOAD_NO_CACHE)normalCache(view);
                 }
             }
             @Override public void onReceivedError(WebView view,WebResourceRequest request,WebResourceError error){

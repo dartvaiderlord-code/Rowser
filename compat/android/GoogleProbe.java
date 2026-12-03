@@ -240,31 +240,92 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
+    private String startupReport="",cacheReport="";
+    // Use the real native confirmation dialog and its registered positive
+    // action, without relying on unreliable accessibility text matching.
+    private void setQuickThroughDialog(String url,boolean enabled)throws Exception{
+        java.lang.reflect.Method method=activity.getClass().getDeclaredMethod("toggleQuick",String.class);
+        method.setAccessible(true);
+        AlertDialog[] dialog={null};
+        runOnMainSync(()->{
+            try{dialog[0]=(AlertDialog)method.invoke(activity,url);}
+            catch(ReflectiveOperationException e){throw new AssertionError(e);}
+        });
+        if(enabled){
+            if(dialog[0]==null)throw new Exception("Quick mode did not show confirmation");
+            runOnMainSync(()->{
+                android.widget.Button button=dialog[0].getButton(AlertDialog.BUTTON_POSITIVE);
+                if(!dialog[0].isShowing()||button==null||!button.performClick())throw new AssertionError("Quick confirmation click failed");
+            });
+            waitForIdleSync();
+        }else if(dialog[0]!=null)throw new Exception("Quick mode did not turn off");
+        if(activity.getPreferences(Context.MODE_PRIVATE).getStringSet("quick_sites",java.util.Collections.emptySet()).contains(url)!=enabled)
+            throw new Exception("Quick preference not persisted");
+    }
+    private void recreateWebViewThroughExpress(String next)throws Exception{
+        java.lang.reflect.Method command=activity.getClass().getDeclaredMethod("command",String.class,int.class,String.class);
+        java.lang.reflect.Method apply=activity.getClass().getDeclaredMethod("apply",JSONObject.class,boolean.class);
+        command.setAccessible(true);apply.setAccessible(true);
+        WebView previous=web;
+        runOnMainSync(()->{
+            try{apply.invoke(activity,command.invoke(activity,"express",0,""),true);}
+            catch(ReflectiveOperationException e){throw new AssertionError(e);}
+        });
+        awaitVisible(0x102010c);
+        runOnMainSync(()->{if(activity.findViewById(0x1020103)!=null||previous.getParent()!=null)throw new AssertionError("Old WebView still attached");});
+        navigate(next);awaitVisible(0x1020103);
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web==previous)throw new Exception("Expected a newly created WebView");
+    }
+    private int currentCacheMode(){
+        int[] mode={-99};runOnMainSync(()->mode[0]=web.getSettings().getCacheMode());return mode[0];
+    }
+    private String currentVersion()throws Exception{
+        return evaluate("document.getElementById('version').textContent");
+    }
     private void cacheAcceptance()throws Exception{
         String url=FIXTURE+"cache-probe.html?stale";
         navigate(url);awaitValue("document.title","\"Rowser cache\"");
         awaitValue("document.readyState","\"complete\"");
-        String first=evaluate("document.getElementById('version').textContent");
-        tapMenuItem("⚡ Быстрое открытие");tapText("Включить");
-        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
-        navigate(url);awaitValue("document.title","\"Rowser cache\"");
+        String first=currentVersion();
+        if(first==null||!first.matches("\"[0-9]+\""))throw new Exception("Invalid fixture version: "+first);
+        setQuickThroughDialog(url,true);
+        // The server has max-age=0; wait so the cached response is stale.
+        SystemClock.sleep(1200);
+        recreateWebViewThroughExpress(url);
+        awaitValue("document.title","\"Rowser cache\"");
+        awaitValue("document.readyState","\"complete\"");
         awaitValue("document.getElementById('version').textContent",first);
-        int[] mode={-99};runOnMainSync(()->mode[0]=web.getSettings().getCacheMode());
-        if(mode[0]!=android.webkit.WebSettings.LOAD_CACHE_ELSE_NETWORK)throw new Exception("Cache-first mode not applied");
+        if(currentCacheMode()!=android.webkit.WebSettings.LOAD_CACHE_ELSE_NETWORK)throw new Exception("Cache-first mode not applied");
         tapElement("document.getElementById('action')");awaitValue("document.getElementById('action').textContent","\"clicked\"");
-        // This is a live cached document, not a screenshot. Manual refresh must fetch a new version.
-        tapToolbar(0x1020102);
+        // Stay on the cached version: no scheduled refresh or screenshot overlay.
+        SystemClock.sleep(1800);awaitValue("document.getElementById('version').textContent",first);
+        awaitValue("document.getElementById('action').textContent","\"clicked\"");
+        runOnMainSync(()->{
+            EditText address=activity.findViewById(0x1020101);address.clearFocus();web.requestFocus();
+            activity.findViewById(0x1020102).performClick();
+        });
         long deadline=SystemClock.elapsedRealtime()+12000;String updated=first;
         while(SystemClock.elapsedRealtime()<deadline){
             SystemClock.sleep(300);
-            try{updated=evaluate("document.getElementById('version').textContent");if(!first.equals(updated)&&updated.matches("\"[0-9]+\""))break;}catch(Exception ignored){}
+            try{updated=currentVersion();if(!first.equals(updated)&&updated.matches("\"[0-9]+\""))break;}catch(Exception ignored){}
         }
         if(first.equals(updated)||!updated.matches("\"[0-9]+\""))throw new Exception("Manual refresh did not retrieve a fresh version");
-        tapMenuItem("⚡ Отключить быстрое открытие");
+        awaitValue("document.readyState","\"complete\"");
+        recreateWebViewThroughExpress(url);awaitValue("document.title","\"Rowser cache\"");
+        awaitValue("document.getElementById('version').textContent",updated);
+        setQuickThroughDialog(url,false);
         navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
-        runOnMainSync(()->mode[0]=web.getSettings().getCacheMode());
-        if(mode[0]!=android.webkit.WebSettings.LOAD_DEFAULT)throw new Exception("Cache policy leaked to ordinary page");
-        System.out.println("ROWSER_CACHE_PASS interactive stale HTML, manual refresh, normal navigation");
+        if(currentCacheMode()!=android.webkit.WebSettings.LOAD_DEFAULT)throw new Exception("Cache policy leaked to ordinary page");
+        String miss=FIXTURE+"cache-probe.html?miss";
+        setQuickThroughDialog(miss,true);recreateWebViewThroughExpress(miss);
+        awaitValue("document.title","\"Rowser cache\"");awaitValue("document.readyState","\"complete\"");
+        if(currentCacheMode()!=android.webkit.WebSettings.LOAD_CACHE_ELSE_NETWORK||!currentVersion().matches("\"[0-9]+\""))
+            throw new Exception("Cache miss did not fall back to network");
+        setQuickThroughDialog(miss,false);
+        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        cacheReport="ROWSER_CACHE_PASS stale="+first+" refreshed="+updated+" interactive=PASS recreated_webview=PASS cache_miss=PASS normal_policy=PASS";
+        System.out.println(cacheReport);
     }
     private void imageAcceptance()throws Exception{
         navigate(FIXTURE+"images.html");awaitValue("document.title","\"Rowser images\"");
@@ -539,7 +600,7 @@ public final class GoogleProbe extends Instrumentation{
                 catch(IllegalAccessException e){throw new AssertionError(e);}
             });
             if(!cold[0])throw new Exception("Express startup eagerly initialized web engine or find UI");
-            System.out.println("ROWSER_STARTUP_PASS native express only, activity_visible_ms="+elapsed);
+            startupReport="ROWSER_STARTUP_PASS native express only, activity_visible_ms="+elapsed;System.out.println(startupReport);
             prefs.edit().putInt("startup_mode",0).apply();
             navigate(FIXTURE+"next.html");
             awaitVisible(0x1020103);
@@ -561,12 +622,12 @@ public final class GoogleProbe extends Instrumentation{
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){
             String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
-            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
         }
     }
 }
