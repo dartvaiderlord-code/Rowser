@@ -171,7 +171,10 @@ public final class MainActivity extends Activity {
     }
     private void applyWebAppearance(WebView page){
         // Framework support begins at API 33. No CSS injection, reload or renderer recreation.
-        if(Build.VERSION.SDK_INT>=33)page.getSettings().setAlgorithmicDarkeningAllowed(webThemeMode==2&&darkUi);
+        if(Build.VERSION.SDK_INT>=33){
+            // Some OEM WebView providers may not implement the framework API yet.
+            try{page.getSettings().setAlgorithmicDarkeningAllowed(webThemeMode==2&&darkUi);}catch(UnsupportedOperationException ignored){}
+        }
         if(Build.VERSION.SDK_INT>=29)page.setForceDarkAllowed(false);
     }
     private void applyTheme(int mode){
@@ -211,7 +214,8 @@ public final class MainActivity extends Activity {
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){
         super.onConfigurationChanged(configuration);
-        if(themeMode==0&&root!=null)applyTheme(0);
+        boolean night=(configuration.uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;
+        if(themeMode==0&&root!=null&&night!=darkUi)applyTheme(0);
     }
     private int dp(int value){return Math.round(value*getResources().getDisplayMetrics().density);}
     private GradientDrawable shape(int color,int radius){
@@ -1403,7 +1407,7 @@ public final class MainActivity extends Activity {
     private void openCategory(int category){
         int[] ids=CATEGORY_ITEMS[category];String[] labels=new String[ids.length];
         for(int i=0;i<ids.length;i++)labels[i]=settingName(ids[i]);
-        dialogBuilder().setTitle(CATEGORY_NAMES[category]).setItems(labels,(d,i)->openSetting(ids[i]))
+        dialogBuilder().setTitle("Раздел · "+CATEGORY_NAMES[category]).setItems(labels,(d,i)->openSetting(ids[i]))
             .setNeutralButton("К категориям",(d,i)->settings()).setNegativeButton("Закрыть",null).show();
     }
     private void settingsRow(LinearLayout rows,String title,String subtitle,Runnable action){
