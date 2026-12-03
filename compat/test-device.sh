@@ -17,6 +17,8 @@ set +e
 timeout 240 adb shell am instrument -w org.rowser.compat.test/.GoogleProbe | tee device-report/result.txt
 STATUS=$PIPESTATUS
 adb logcat -d > device-report/logcat.txt
+adb shell dumpsys meminfo org.rowser.compat > device-report/meminfo.txt || true
+adb shell dumpsys meminfo > device-report/system-meminfo.txt || true
 adb shell screencap -p /sdcard/rowser.png && adb pull /sdcard/rowser.png device-report/screenshot.png
 set -e
 test "$STATUS" -eq 0

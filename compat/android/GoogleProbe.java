@@ -25,33 +25,38 @@ public final class GoogleProbe extends Instrumentation{
             address.setText(input);activity.findViewById(0x1020102).performClick();
         });
     }
+    // Search all anchors in the rendered document, not the first 500 links.
+    // Accept only a real, visible (possibly below the fold) HTTPS anchor for the requested domain.
+    private String findLinkScript(String expected){
+        return "(function(){const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',external=0,hidden=0;"+
+          "const hosts=new Set();for(const link of a){try{let u=new URL(link.href,location.href);"+
+          "if(u.hostname==='www.google.com'&&u.pathname==='/url'){const dest=u.searchParams.get('q')||u.searchParams.get('url');if(!dest)continue;u=new URL(dest);}"+
+          "if(u.protocol!=='https:')continue;const host=u.hostname;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
+          "if(host!==want&&!host.endsWith('.'+want))continue;const r=link.getBoundingClientRect();const style=getComputedStyle(link);"+
+          "if(r.width<=0||r.height<=0||style.visibility==='hidden'||style.display==='none'){hidden++;continue;}"+
+          "if(!link.innerText.trim()&&!link.getAttribute('aria-label')&&!link.querySelector('img[alt]'))continue;match=u.href;break;"+
+          "}catch(e){}}return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.length,external:external,hosts:Array.from(hosts),hidden: hidden,destination:match,text:document.body?document.body.innerText.slice(0,700):''});})()";
+    }
     private JSONObject waitFor(String expected,boolean search)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+45000;
-        JSONObject last=new JSONObject();
+        JSONObject last=new JSONObject();int iteration=0;
         while(SystemClock.elapsedRealtime()<deadline){
-            SystemClock.sleep(1200);
+            SystemClock.sleep(900);iteration++;
             try{
-                last=json("(function(){var a=Array.from(document.querySelectorAll('a[href]')).filter(x=>x.getBoundingClientRect().width>0).map(x=>x.href);return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.slice(0,500),text:document.body?document.body.innerText.slice(0,500):''});})()");
-                if(!"complete".equals(last.optString("ready")))continue;
-                JSONArray links=last.optJSONArray("links");
+                last=json(findLinkScript(expected));
+                android.net.Uri u=android.net.Uri.parse(last.optString("url"));String host=u.getHost();
+                // Dynamic Google pages may have long-lived loading resources. Don't require readyState=complete.
                 if(search){
-                    android.net.Uri u=android.net.Uri.parse(last.optString("url"));
-                    if(!"www.google.com".equals(u.getHost())||!"/search".equals(u.getPath())||links==null)continue;
-                    for(int i=0;i<links.length();i++){
-                        android.net.Uri link=android.net.Uri.parse(links.optString(i));String host=link.getHost();String dest=links.optString(i);
-                        if("www.google.com".equals(host)&&"/url".equals(link.getPath())){
-                            String q=link.getQueryParameter("q");if(q==null)q=link.getQueryParameter("url");
-                            if(q!=null){dest=q;host=android.net.Uri.parse(q).getHost();}
-                        }
-                        if(host!=null&&(host.equals(expected)||host.endsWith("."+expected))){last.put("destination",dest);return last;}
+                    if("www.google.com".equals(host)&&"/search".equals(u.getPath())&&!last.optString("destination").isEmpty())return last;
+                    if("www.google.com".equals(host)&&"/search".equals(u.getPath())&&iteration%3==0){
+                        evaluate("window.scrollBy(0,Math.max(300,innerHeight*0.85)); true;");
                     }
-                }else{
-                    String host=android.net.Uri.parse(last.optString("url")).getHost();
-                    if(host!=null&&(host.equals(expected)||host.endsWith("."+expected))&&!last.optString("text").trim().isEmpty())return last;
-                }
-            }catch(Exception ignored){}
+                }else if(host!=null&&(host.equals(expected)||host.endsWith("."+expected))
+                        &&!last.optString("text").trim().isEmpty()&&!"loading".equals(last.optString("ready")))return last;
+                if(iteration%5==0)System.out.println("ROWSER_DEVICE polling "+last);
+            }catch(Exception e){if(iteration%5==0)System.out.println("ROWSER_DEVICE probe error "+e);}
         }
-        throw new Exception("Expected "+expected+"; last URL="+last.optString("url")+" title="+last.optString("title"));
+        throw new Exception("Expected "+expected+"; last DOM="+last);
     }
     @Override public void onStart(){
         Bundle out=new Bundle();
@@ -69,7 +74,7 @@ public final class GoogleProbe extends Instrumentation{
                 navigate(pair[0]);JSONObject result=waitFor(pair[1],true);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
                 String needle=JSONObject.quote(result.getString("destination"));
-                String clicked=evaluate("(function(){let d="+needle+";let a=Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);return x.href===d||((u.pathname==='/url')&&(u.searchParams.get('q')===d||u.searchParams.get('url')===d));}catch(e){return false}});if(!a)return false;a.click();return true;})()");
+                String clicked=evaluate("(function(){let d="+needle+";let a=Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);if(u.hostname==='www.google.com'&&u.pathname==='/url'){let q=u.searchParams.get('q')||u.searchParams.get('url');if(q)u=new URL(q);}let r=x.getBoundingClientRect();return u.href===d&&r.width>0&&r.height>0;}catch(e){return false}});if(!a)return false;a.scrollIntoView({block:'center'});a.click();return true;})()");
                 if(!"true".equals(clicked))throw new Exception("Result link missing during click");
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));

@@ -14,7 +14,11 @@ import java.util.*;
 public final class MainActivity extends Activity {
     static { System.loadLibrary("rowser_core"); }
     private static native String nativeCommand(String command,int id,String value);
+    private static native boolean nativeAllowed(String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
+    private final Map<Integer,Button> tabButtons=new HashMap<>();
+    private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
+    private boolean webOnly=false;
     private int active=0;
     private LinearLayout tabs;
     private FrameLayout content;
@@ -64,25 +68,26 @@ public final class MainActivity extends Activity {
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);
         root.addView(progress,new LinearLayout.LayoutParams(-1,dp(3)));
         content=new FrameLayout(this);root.addView(content,new LinearLayout.LayoutParams(-1,0,1));
-        setContentView(root);CookieManager.getInstance().setAcceptCookie(true);
+        setContentView(root);webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",false);CookieManager.getInstance().setAcceptCookie(true);
         apply(command("reset",0,""),true);
     }
     private WebView current(){return views.get(active);}
-    private boolean allowed(String u){return command("allow",0,u).optBoolean("allowed");}
+    private boolean allowed(String u){return u!=null&&nativeAllowed(u);}
     private void navigate(){
-        JSONObject state=command("navigate",active,address.getText().toString());
+        JSONObject state=command(webOnly?"navigate_web":"navigate",active,address.getText().toString());
         if(!state.isNull("error"))return;
         ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);
         address.clearFocus();apply(state,true);
     }
     private void menu(){
-        String[] items={"Главная Google","Новая вкладка","Закрыть вкладку","Очистить cookies и кэш","О браузере"};
+        String[] items={"Главная Google","Новая вкладка","Закрыть вкладку","Очистить cookies и кэш",webOnly?"Обычный поиск Google":"Облегчённый Google (Веб)","О браузере"};
         new AlertDialog.Builder(this).setItems(items,(d,i)->{
             if(i==0){apply(command("navigate",active,"https://www.google.com/"),true);}
             else if(i==1){apply(command("new",0,""),true);}
             else if(i==2){apply(command("close",active,""),false);}
             else if(i==3){new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->CookieManager.getInstance().flush());for(WebView w:views.values())w.clearCache(true);}).show();}
-            else{new AlertDialog.Builder(this).setTitle("Rowser 0.33").setMessage("Управление браузером: Rust. Веб-движок: Android System WebView (Chromium). Google — стандартный поиск.").setPositiveButton("OK",null).show();}
+            else if(i==4){webOnly=!webOnly;getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();}
+            else{new AlertDialog.Builder(this).setTitle("Rowser 0.34").setMessage("Управление браузером: Rust. Веб-движок: Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();}
         }).show();
     }
     private String savedUrl(JSONObject state,int id){
@@ -95,16 +100,17 @@ public final class MainActivity extends Activity {
         Set<Integer> ids=new HashSet<>();
         for(int i=0;i<list.length();i++){JSONObject t=list.optJSONObject(i);if(t!=null)ids.add(t.optInt("id"));}
         for(Integer id:new ArrayList<>(views.keySet())){
-            if(!ids.contains(id)){WebView w=views.remove(id);content.removeView(w);w.stopLoading();w.destroy();}
+            if(!ids.contains(id)){releaseView(id);lastUrls.remove(id);lastTitles.remove(id);}
         }
-        active=state.optInt("active");
+        int previous=active;active=state.optInt("active");
         WebView selected=current();boolean created=selected==null;
         if(created){selected=createView(active);views.put(active,selected);content.addView(selected,new FrameLayout.LayoutParams(-1,-1));}
         for(Map.Entry<Integer,WebView> pair:views.entrySet()){
             WebView w=pair.getValue();boolean show=pair.getKey()==active;
-            w.setVisibility(show?View.VISIBLE:View.GONE);if(show)w.onResume();else w.onPause();
+            if(show){if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();}
+            else if(w.getVisibility()!=View.GONE){w.onPause();w.setVisibility(View.GONE);}
         }
-        renderTabs(state);
+        if(previous!=active||created||tabButtons.size()!=list.length())renderTabs(state);
         if((doLoad&&!state.isNull("load"))||created){
             String url=doLoad&&!state.isNull("load")?state.optString("load"):savedUrl(state,active);
             if(allowed(url)){address.setText(url);selected.loadUrl(url);selected.requestFocus();}
@@ -112,16 +118,34 @@ public final class MainActivity extends Activity {
         updateNav();
     }
     private void renderTabs(JSONObject state){
-        JSONArray list=state.optJSONArray("tabs");if(list==null)return;tabs.removeAllViews();
+        JSONArray list=state.optJSONArray("tabs");if(list==null)return;tabs.removeAllViews();tabButtons.clear();
         for(int i=0;i<list.length();i++){
             JSONObject t=list.optJSONObject(i);if(t==null)continue;int id=t.optInt("id");
-            String title=t.optString("title","Вкладка");if(title.isEmpty())title="Вкладка";
-            if(title.length()>22)title=title.substring(0,22)+"…";
-            Button tab=button((id==active?"● ":"")+title,"Вкладка "+(i+1),()->apply(command("select",id,""),false));
-            tab.setSingleLine(true);tabs.addView(tab,new LinearLayout.LayoutParams(dp(124),dp(44)));
+            String title=t.optString("title","Вкладка");
+            Button tab=button(tabLabel(id,title),"Вкладка "+(i+1),()->apply(command("select",id,""),false));
+            tab.setSingleLine(true);tabButtons.put(id,tab);tabs.addView(tab,new LinearLayout.LayoutParams(dp(124),dp(44)));
             if(id==active&&list.length()>1)tabs.addView(button("×","Закрыть вкладку",()->apply(command("close",id,""),false)),new LinearLayout.LayoutParams(dp(34),dp(44)));
         }
         tabs.addView(button("+","Новая вкладка",()->apply(command("new",0,""),true)),new LinearLayout.LayoutParams(dp(44),dp(44)));
+    }
+    private String tabLabel(int id,String title){
+        if(title==null||title.isEmpty())title="Вкладка";
+        if(title.codePointCount(0,title.length())>22)title=title.substring(0,title.offsetByCodePoints(0,22))+"…";
+        return (id==active?"● ":"")+title;
+    }
+    private void releaseView(int id){
+        lastUrls.remove(id);lastTitles.remove(id);
+        WebView w=views.remove(id);if(w==null)return;
+        content.removeView(w);w.stopLoading();w.destroy();
+    }
+    @Override public void onTrimMemory(int level){
+        super.onTrimMemory(level);
+        // Keep the active page intact. On severe pressure, retain background tab metadata
+        // in Rust and restore the URL when selected. In-page state/history may be lost.
+        if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+           ||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND){
+            for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);
+        }
     }
     private void updateNav(){
         WebView w=current();back.setEnabled(w!=null&&w.canGoBack());forward.setEnabled(w!=null&&w.canGoForward());
@@ -129,10 +153,12 @@ public final class MainActivity extends Activity {
     }
     private void pageChanged(int id,String url){
         if(destroyed||!views.containsKey(id))return;
-        command("url",id,url);if(id==active){if(!address.hasFocus())address.setText(url);updateNav();}
+        if(url!=null&&!url.equals(lastUrls.get(id))&&allowed(url)){lastUrls.put(id,url);command("url",id,url);}
+        if(id==active){if(!address.hasFocus()&&url!=null&&!url.contentEquals(address.getText()))address.setText(url);updateNav();}
     }
     private WebView createView(int id){
         WebView w=new WebView(this);w.setId(0x1020103);WebSettings s=w.getSettings();
+        w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,true);
         s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setUseWideViewPort(true);s.setLoadWithOverviewMode(true);
         s.setBuiltInZoomControls(true);s.setDisplayZoomControls(false);s.setAllowFileAccess(false);s.setAllowContentAccess(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);s.setSafeBrowsingEnabled(true);
@@ -148,7 +174,7 @@ public final class MainActivity extends Activity {
             @Override public void onPageFinished(WebView view,String url){pageChanged(id,url);}
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){handler.cancel();}
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
-                content.removeView(view);views.remove(id);view.destroy();
+                content.removeView(view);views.remove(id);lastUrls.remove(id);lastTitles.remove(id);view.destroy();
                 if(!destroyed&&id==active){
                     // Wait for user interaction before recreating a crashed renderer.
                     Toast.makeText(MainActivity.this,"Веб-движок остановлен. Выберите вкладку снова.",Toast.LENGTH_LONG).show();
@@ -158,7 +184,11 @@ public final class MainActivity extends Activity {
         });
         w.setWebChromeClient(new WebChromeClient(){
             @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&id==active)updateNav();}
-            @Override public void onReceivedTitle(WebView view,String title){if(!destroyed&&views.containsKey(id))renderTabs(command("title",id,title));}
+            @Override public void onReceivedTitle(WebView view,String title){
+                if(destroyed||!views.containsKey(id)||title==null||title.equals(lastTitles.get(id)))return;
+                lastTitles.put(id,title);command("title",id,title);
+                Button tab=tabButtons.get(id);if(tab!=null)tab.setText(tabLabel(id,title));
+            }
             @Override public void onPermissionRequest(PermissionRequest request){request.deny();}
         });
         w.setDownloadListener((url,ua,disposition,mime,length)->Toast.makeText(this,"Загрузка файлов пока не поддерживается",Toast.LENGTH_SHORT).show());

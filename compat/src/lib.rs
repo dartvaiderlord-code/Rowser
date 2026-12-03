@@ -7,7 +7,8 @@ pub fn allowed(raw:&str)->bool{
     raw.len()<=8192&&Url::parse(raw).ok().is_some_and(|u|
         matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
 }
-pub fn target(raw:&str)->Result<String,&'static str>{
+pub fn target(raw:&str)->Result<String,&'static str>{target_mode(raw,false)}
+fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{
     let s=raw.trim();
     if s.is_empty(){return Ok(HOME.into())}
     if s.len()>8192||s.chars().any(|c|c.is_control()){return Err("Недопустимый адрес")}
@@ -20,7 +21,7 @@ pub fn target(raw:&str)->Result<String,&'static str>{
         if allowed(&candidate){return Ok(Url::parse(&candidate).map_err(|_|"Неверный адрес")?.to_string())}
     }
     let mut u=Url::parse("https://www.google.com/search").map_err(|_|"Ошибка адреса Google")?;
-    u.query_pairs_mut().append_pair("q",s);Ok(u.to_string())
+    u.query_pairs_mut().append_pair("q",s);if web_only{u.query_pairs_mut().append_pair("udm","14");}Ok(u.to_string())
 }
 #[derive(Clone,Serialize)]
 struct Tab{id:i32,url:String,title:String}
@@ -52,7 +53,7 @@ impl Browser{
                     if self.active==id{self.active=self.tabs[i.min(self.tabs.len()-1)].id;}
                 }
             },
-            "navigate"=>match target(value){
+            "navigate"|"navigate_web"=>match target_mode(value,cmd=="navigate_web"){
                 Ok(url)=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}load=Some(url);},
                 Err(e)=>return self.reply(None,Some(e.into()),false)
             },
@@ -68,9 +69,16 @@ impl Browser{
 #[cfg(target_os="android")]
 mod android{
     use super::*;
-    use jni::{JNIEnv,objects::{JClass,JString},sys::{jint,jstring}};
+    use jni::{JNIEnv,objects::{JClass,JString},sys::{jboolean,jint,jstring}};
     use std::{sync::{Mutex,OnceLock},ptr};
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
+    // The hot navigation-policy path does not acquire the tab-state mutex or serialize JSON.
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeAllowed(
+        mut env:JNIEnv<'_>,_:JClass<'_>,value:JString<'_>
+    )->jboolean{
+        match env.get_string(&value){Ok(s)=>{let value:String=s.into();if allowed(&value){1}else{0}},Err(_)=>0}
+    }
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeCommand(
         mut env:JNIEnv<'_>,_:JClass<'_>,cmd:JString<'_>,id:jint,value:JString<'_>
@@ -96,6 +104,13 @@ mod tests{
         assert!(!allowed("javascript:alert(1)"));assert!(!allowed("file:///data/local"));
         assert!(!allowed("https://example.com@evil.example/"));
         assert!(allowed("https://example.com/"));assert!(allowed("http://example.com/"));
+    }
+    #[test] fn lightweight_search_is_still_google(){
+        let u=Url::parse(&target_mode("Википедия",true).unwrap()).unwrap();
+        assert_eq!(u.host_str(),Some("www.google.com"));
+        assert_eq!(u.query_pairs().find(|(k,_)|k=="udm").unwrap().1,"14");
+        assert_eq!(u.query_pairs().find(|(k,_)|k=="q").unwrap().1,"Википедия");
+        assert_eq!(target_mode("https://example.com/",true).unwrap(),"https://example.com/");
     }
     #[test] fn tabs_are_isolated_and_bounded(){
         let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();
