@@ -224,17 +224,24 @@ public final class GoogleProbe extends Instrumentation{
         runOnMainSync(()->web=activity.findViewById(0x1020103));
         awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
+        awaitValue("document.readyState","\"complete\"");
+        awaitValue("document.body.innerText.includes('navigation')","true");
         tapMenuItem("Найти на странице");
-        runOnMainSync(()->((EditText)activity.findViewById(0x1020108)).setText("navigation"));
+        tapToolbar(0x1020108);sendStringSync("navigation");
         boolean matched=false;
-        for(int i=0;i<30;i++){
+        String lastStatus="";
+        for(int i=0;i<60;i++){
             SystemClock.sleep(250);String[] status={""};
             runOnMainSync(()->status[0]=((android.widget.TextView)activity.findViewById(0x1020109)).getText().toString());
-            if("1/1".equals(status[0])){matched=true;break;}
+            lastStatus=status[0];if("1/1".equals(lastStatus)){matched=true;break;}
         }
-        if(!matched)throw new Exception("Find in page did not report match");
+        if(!matched)throw new Exception("Find in page did not report match; status="+lastStatus);
         // Close search via its actual visible button; keyboard may consume system Back.
         tapToolbar(0x102010a);
+        tapMenuItem("Добавить в закладки");
+        tapMenuItem("Закладки");tapText("Rowser next\n"+FIXTURE+"next.html");
+        awaitValue("document.title","\"Rowser next\"");
+        tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         localPassed=true;
         System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find");
     }

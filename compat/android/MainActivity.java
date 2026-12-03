@@ -4,6 +4,8 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
+import android.os.Environment;
+import android.os.Build;
 import android.content.Intent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -53,6 +55,20 @@ public final class MainActivity extends Activity {
     private WebView findTarget;
     private final Handler uiHandler=new Handler(Looper.getMainLooper());
     private Runnable pendingFind;
+    private LinearLayout root;
+    private boolean swipeReveal=false,chromeHidden=false,trackingGesture=false;
+    private float touchX,touchY;
+    private int touchScroll;
+    private boolean touchCanScroll;
+    private WebView touchView;
+    private long touchStarted;
+    private View videoView;
+    private WebChromeClient.CustomViewCallback videoCallback;
+    private WebView videoOwner;
+    private JSONArray bookmarks=new JSONArray(),historyEntries=new JSONArray();
+    private boolean savePending=false;
+    private final Runnable saveTask=()->{savePending=false;saveLocal();};
+    private static final int BOOKMARK_LIMIT=100,HISTORY_LIMIT=120;
     private JSONObject command(String name,int id,String value){
         try {
             String result=nativeCommand(name,id,value==null?"":value);
@@ -133,7 +149,7 @@ public final class MainActivity extends Activity {
         getWindow().setStatusBarColor(PAPER);getWindow().setNavigationBarColor(PAPER);
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
         WebView.setWebContentsDebuggingEnabled(false);
-        LinearLayout root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(PAPER);
+        root=new LinearLayout(this);root.setOrientation(LinearLayout.VERTICAL);root.setBackgroundColor(PAPER);
         root.setFocusableInTouchMode(true);
         toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(4),0,dp(4),0);
         back=icon("back","Назад",()->{WebView w=current();if(w!=null&&w.canGoBack())w.goBack();});
@@ -164,7 +180,7 @@ public final class MainActivity extends Activity {
             if(focused)address.selectAll();
             go.setGlyph(focused?"go":"reload",focused?"Перейти":"Обновить");
         });
-        root.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(56)));
+        toolbar.setId(0x102010b);root.addView(toolbar,new LinearLayout.LayoutParams(-1,dp(56)));
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);
         progress.setProgressTintList(ColorStateList.valueOf(ACCENT));
         progress.setProgressBackgroundTintList(ColorStateList.valueOf(FIELD));
@@ -172,10 +188,158 @@ public final class MainActivity extends Activity {
         buildFindPanel(root);
         content=new FrameLayout(this);root.addView(content,new LinearLayout.LayoutParams(-1,0,1));
         setContentView(root);root.requestFocus();
-        webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);CookieManager.getInstance().setAcceptCookie(true);
-        apply(command("reset",0,""),true);
+        webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
+        swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
+        bookmarks=readEntries("bookmarks",BOOKMARK_LIMIT);historyEntries=readEntries("history",HISTORY_LIMIT);
+        CookieManager.getInstance().setAcceptCookie(true);
+        apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
     }
     private WebView current(){return views.get(active);}
+    private void setChromeHidden(boolean hide){
+        if(videoView!=null)return;
+        if(hide&&(address.hasFocus()||findTarget!=null))return;
+        if(chromeHidden==hide)return;
+        chromeHidden=hide;
+        toolbar.setVisibility(hide?View.GONE:View.VISIBLE);
+        if(hide)progress.setVisibility(View.GONE);else updateNav();
+    }
+    private void panelSettings(){
+        new AlertDialog.Builder(this).setTitle("Адресная строка")
+            .setSingleChoiceItems(new String[]{"Прокрутка: вниз скрыть, вверх показать","Свайп влево или вправо: показать"},swipeReveal?1:0,(d,i)->{
+                swipeReveal=i==1;getPreferences(MODE_PRIVATE).edit().putBoolean("swipe_reveal",swipeReveal).apply();
+                setChromeHidden(false);d.dismiss();
+                if(swipeReveal)Toast.makeText(this,"Прокрутите вниз, затем свайпните вбок для вызова панели",Toast.LENGTH_LONG).show();
+            }).setNegativeButton("Отмена",null).show();
+    }
+    @Override public boolean dispatchTouchEvent(MotionEvent event){
+        int action=event.getActionMasked();
+        if(action==MotionEvent.ACTION_DOWN){
+            trackingGesture=false;WebView page=current();
+            if(videoView==null&&page!=null&&findTarget==null&&!address.hasFocus()){
+                int[] location=new int[2];page.getLocationOnScreen(location);
+                float x=event.getRawX(),y=event.getRawY();
+                if(x>=location[0]&&x<location[0]+page.getWidth()&&y>=location[1]&&y<location[1]+page.getHeight()){
+                    trackingGesture=true;touchView=page;touchX=x;touchY=y;touchScroll=page.getScrollY();
+                    touchCanScroll=page.canScrollVertically(1);touchStarted=event.getEventTime();
+                }
+            }
+        }else if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_CANCEL){trackingGesture=false;touchView=null;}
+        boolean handled=super.dispatchTouchEvent(event);
+        if(action==MotionEvent.ACTION_UP){
+            if(trackingGesture&&touchView==current()&&videoView==null&&findTarget==null
+                    &&event.getEventTime()-touchStarted<900){
+                float dx=event.getRawX()-touchX,dy=event.getRawY()-touchY;
+                boolean horizontal=Math.abs(dx)>dp(64)&&Math.abs(dx)>Math.abs(dy)*1.5f;
+                boolean vertical=Math.abs(dy)>dp(40)&&Math.abs(dy)>Math.abs(dx)*1.5f;
+                if(horizontal&&swipeReveal&&chromeHidden)setChromeHidden(false);
+                else if(vertical&&dy<0&&(touchCanScroll||touchView.getScrollY()>touchScroll+dp(8)))setChromeHidden(true);
+                else if(vertical&&dy>0&&!swipeReveal)setChromeHidden(false);
+            }
+            trackingGesture=false;touchView=null;
+        }
+        return handled;
+    }
+    private JSONArray readEntries(String key,int max){
+        JSONArray result=new JSONArray();
+        try{
+            String raw=getPreferences(MODE_PRIVATE).getString(key,"[]");
+            if(raw.length()>600000)return result;
+            JSONArray input=new JSONArray(raw);
+            for(int i=0;i<input.length()&&result.length()<max;i++){
+                JSONObject entry=input.optJSONObject(i);if(entry==null)continue;
+                String url=entry.optString("url");if(url.length()<=2048&&allowed(url))result.put(entry);
+            }
+        }catch(JSONException ignored){}
+        return result;
+    }
+    private void queueSave(){
+        if(destroyed||savePending)return;savePending=true;uiHandler.postDelayed(saveTask,700);
+    }
+    private void saveLocal(){
+        if(root==null)return;
+        JSONObject state=command("state",0,"");
+        getPreferences(MODE_PRIVATE).edit().putString("session",state.toString())
+            .putString("bookmarks",bookmarks.toString()).putString("history",historyEntries.toString()).apply();
+    }
+    private JSONObject entry(String url,String title){
+        JSONObject item=new JSONObject();
+        try{item.put("url",url);item.put("title",title==null||title.isEmpty()?url:title.substring(0,Math.min(title.length(),240)));item.put("time",System.currentTimeMillis());}catch(JSONException ignored){}
+        return item;
+    }
+    private int entryIndex(JSONArray entries,String url){
+        for(int i=0;i<entries.length();i++){JSONObject item=entries.optJSONObject(i);if(item!=null&&url.equals(item.optString("url")))return i;}return -1;
+    }
+    private JSONArray prepend(JSONArray entries,JSONObject item,int limit){
+        JSONArray next=new JSONArray();next.put(item);String url=item.optString("url");
+        for(int i=0;i<entries.length()&&next.length()<limit;i++){
+            JSONObject old=entries.optJSONObject(i);if(old!=null&&!url.equals(old.optString("url")))next.put(old);
+        }return next;
+    }
+    private void rememberPage(WebView page,String url){
+        if(!allowed(url)||url.length()>2048)return;
+        historyEntries=prepend(historyEntries,entry(url,page.getTitle()),HISTORY_LIMIT);queueSave();
+    }
+    private void toggleBookmark(){
+        if(!allowed(addressUrl)||addressUrl.length()>2048)return;
+        int old=entryIndex(bookmarks,addressUrl);
+        if(old>=0){bookmarks.remove(old);Toast.makeText(this,"Закладка удалена",Toast.LENGTH_SHORT).show();}
+        else{bookmarks=prepend(bookmarks,entry(addressUrl,current()==null?"":current().getTitle()),BOOKMARK_LIMIT);Toast.makeText(this,"Закладка сохранена",Toast.LENGTH_SHORT).show();}
+        queueSave();
+    }
+    private void showLibrary(boolean stars){
+        JSONArray entries=stars?bookmarks:historyEntries;
+        String[] items=new String[entries.length()];
+        for(int i=0;i<items.length;i++){
+            JSONObject item=entries.optJSONObject(i);String url=item.optString("url");
+            items[i]=item.optString("title",url)+"\n"+url;
+        }
+        AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(stars?"Закладки":"История").setNegativeButton("Закрыть",null);
+        if(items.length==0){builder.setMessage("Пока пусто").show();return;}
+        builder.setItems(items,(d,i)->apply(command("navigate",active,entries.optJSONObject(i).optString("url")),true));
+        builder.setNeutralButton(stars?"Удалить закладку":"Очистить историю",(d,i)->{
+            if(stars)new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);queueSave();showLibrary(true);}).setNegativeButton("Отмена",null).show();
+            else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();queueSave();}).show();
+        });builder.show();
+    }
+    private void download(String url,String ua,String disposition,String mime){
+        if(!allowed(url)){Toast.makeText(this,"Этот формат загрузки не поддерживается",Toast.LENGTH_SHORT).show();return;}
+        if(Build.VERSION.SDK_INT<29){Toast.makeText(this,"Загрузка в общую папку доступна с Android 10",Toast.LENGTH_LONG).show();return;}
+        String guessed=URLUtil.guessFileName(url,disposition,mime).replaceAll("[\\\\/\\p{Cntrl}]","_");
+        if(guessed.length()>120)guessed=guessed.substring(0,120);
+        final String filename=guessed.isEmpty()||guessed.equals(".")||guessed.equals("..")?"download":guessed;
+        new AlertDialog.Builder(this).setTitle("Скачать файл?").setMessage(filename+"\n"+Uri.parse(url).getHost())
+            .setNegativeButton("Отмена",null).setPositiveButton("Скачать",(d,i)->{
+                try{
+                    DownloadManager.Request request=new DownloadManager.Request(Uri.parse(url));
+                    request.setTitle(filename).setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                    if(mime!=null&&!mime.isEmpty())request.setMimeType(mime);
+                    if(ua!=null&&!ua.isEmpty())request.addRequestHeader("User-Agent",ua);
+                    // Do not forward browser cookies or authorization across download redirects.
+                    request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS,System.currentTimeMillis()+"-"+filename);
+                    ((DownloadManager)getSystemService(DOWNLOAD_SERVICE)).enqueue(request);
+                    Toast.makeText(this,"Загрузка началась",Toast.LENGTH_SHORT).show();
+                }catch(RuntimeException e){Toast.makeText(this,"Не удалось начать загрузку",Toast.LENGTH_LONG).show();}
+            }).show();
+    }
+    private void showDownloads(){
+        try{startActivity(new Intent(DownloadManager.ACTION_VIEW_DOWNLOADS));}
+        catch(android.content.ActivityNotFoundException e){Toast.makeText(this,"Системный менеджер загрузок недоступен",Toast.LENGTH_SHORT).show();}
+    }
+    private void enterVideo(WebView owner,View view,WebChromeClient.CustomViewCallback callback){
+        if(owner!=current()||videoView!=null||destroyed||view.getParent()!=null){callback.onCustomViewHidden();return;}
+        closeFind(false);address.clearFocus();videoOwner=owner;videoView=view;videoCallback=callback;
+        toolbar.setVisibility(View.GONE);progress.setVisibility(View.GONE);
+        view.setBackgroundColor(Color.BLACK);content.addView(view,new FrameLayout.LayoutParams(-1,-1));
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN|View.SYSTEM_UI_FLAG_HIDE_NAVIGATION|View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+    }
+    private void exitVideo(){
+        if(videoView==null)return;
+        View view=videoView;WebChromeClient.CustomViewCallback callback=videoCallback;
+        videoView=null;videoOwner=null;videoCallback=null;content.removeView(view);
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR|View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR);
+        toolbar.setVisibility(chromeHidden?View.GONE:View.VISIBLE);updateNav();
+        if(callback!=null)callback.onCustomViewHidden();
+    }
     private boolean allowed(String u){return u!=null&&nativeAllowed(u);}
     private void navigate(){
         JSONObject state=command(webOnly?"navigate_web":"navigate",active,address.getText().toString());
@@ -292,7 +456,12 @@ public final class MainActivity extends Activity {
         menu.add(0,9,4,"Поделиться страницей").setEnabled(allowed(addressUrl));
         menu.add(0,10,5,"Найти на странице").setEnabled(w!=null);
         menu.add(0,11,6,"Вернуть закрытую вкладку").setEnabled(shownCount<6&&command("state",0,"").optBoolean("can_reopen"));
-        menu.add(0,7,10,"О браузере");
+        menu.add(0,12,7,entryIndex(bookmarks,addressUrl)>=0?"Удалить из закладок":"Добавить в закладки").setEnabled(allowed(addressUrl)&&addressUrl.length()<=2048);
+        menu.add(0,13,8,"Закладки");
+        menu.add(0,14,9,"История");
+        menu.add(0,15,10,"Загрузки");
+        menu.add(0,16,11,"Адресная строка");
+        menu.add(0,7,12,"О браузере");
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
@@ -305,7 +474,12 @@ public final class MainActivity extends Activity {
                 case 9:shareLink(addressUrl);break;
                 case 10:openFind();break;
                 case 11:apply(command("reopen",0,""),true);break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.37").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 12:toggleBookmark();break;
+                case 13:showLibrary(true);break;
+                case 14:showLibrary(false);break;
+                case 15:showDownloads();break;
+                case 16:panelSettings();break;
+                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
             }return true;
         });popup.show();
     }
@@ -340,7 +514,7 @@ public final class MainActivity extends Activity {
     private void apply(JSONObject state,boolean doLoad){
         if(!state.isNull("error"))return;
         JSONArray list=state.optJSONArray("tabs");if(list==null)return;
-        if(doLoad||state.optInt("active")!=active)closeFind(false);
+        if(doLoad||state.optInt("active")!=active){exitVideo();closeFind(false);setChromeHidden(false);}
         Set<Integer> ids=new HashSet<>();
         for(int i=0;i<list.length();i++){JSONObject t=list.optJSONObject(i);if(t!=null)ids.add(t.optInt("id"));}
         for(Integer id:new ArrayList<>(views.keySet())){
@@ -361,11 +535,12 @@ public final class MainActivity extends Activity {
             String url=doLoad&&!state.isNull("load")?state.optString("load"):savedUrl(state,active);
             if(allowed(url)){showAddress(url);selected.loadUrl(url);selected.requestFocus();}
         }else{showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
-        updateNav();
+        updateNav();queueSave();
     }
     private void releaseView(int id){
         lastUrls.remove(id);lastTitles.remove(id);
         WebView w=views.remove(id);if(w==null)return;
+        if(videoOwner==w)exitVideo();
         if(findTarget==w)closeFind(false);
         content.removeView(w);w.stopLoading();w.destroy();
     }
@@ -380,11 +555,12 @@ public final class MainActivity extends Activity {
     }
     private void updateNav(){
         WebView w=current();back.setEnabled(w!=null&&w.canGoBack());
+        if(chromeHidden||videoView!=null){progress.setVisibility(View.GONE);return;}
         if(w!=null){int n=w.getProgress();if(progress.getProgress()!=n)progress.setProgress(n);int visible=n<100?View.VISIBLE:View.INVISIBLE;if(progress.getVisibility()!=visible)progress.setVisibility(visible);}else progress.setVisibility(View.INVISIBLE);
     }
     private void pageChanged(int id,String url){
         if(destroyed||!views.containsKey(id))return;
-        if(url!=null&&!url.equals(lastUrls.get(id))&&allowed(url)){lastUrls.put(id,url);command("url",id,url);}
+        if(url!=null&&!url.equals(lastUrls.get(id))&&allowed(url)){lastUrls.put(id,url);command("url",id,url);queueSave();}
         if(id==active){if(url!=null&&allowed(url))showAddress(url);updateNav();}
     }
     private WebView createView(int id){
@@ -403,9 +579,10 @@ public final class MainActivity extends Activity {
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){if(findTarget==view)closeFind(false);pageChanged(id,url);}
             @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){pageChanged(id,url);}
-            @Override public void onPageFinished(WebView view,String url){pageChanged(id,url);}
+            @Override public void onPageFinished(WebView view,String url){pageChanged(id,url);if(!destroyed&&views.get(id)==view&&Objects.equals(url,view.getUrl()))rememberPage(view,url);}
             @Override public void onReceivedSslError(WebView view,SslErrorHandler handler,SslError error){handler.cancel();}
             @Override public boolean onRenderProcessGone(WebView view,RenderProcessGoneDetail detail){
+                if(videoOwner==view)exitVideo();
                 if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);}
                 content.removeView(view);views.remove(id);lastUrls.remove(id);lastTitles.remove(id);view.destroy();
                 if(!destroyed&&id==active){
@@ -419,16 +596,18 @@ public final class MainActivity extends Activity {
             @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&id==active)updateNav();}
             @Override public void onReceivedTitle(WebView view,String title){
                 if(destroyed||!views.containsKey(id)||title==null||title.equals(lastTitles.get(id)))return;
-                lastTitles.put(id,title);command("title",id,title);
+                lastTitles.put(id,title);command("title",id,title);queueSave();
                 // Titles are read from Rust only when the tab list is opened.
             }
+            @Override public void onShowCustomView(View view,CustomViewCallback callback){enterVideo(w,view,callback);}
+            @Override public void onHideCustomView(){if(videoOwner==w)exitVideo();}
             @Override public void onPermissionRequest(PermissionRequest request){request.deny();}
         });
-        w.setDownloadListener((url,ua,disposition,mime,length)->Toast.makeText(this,"Загрузка файлов пока не поддерживается",Toast.LENGTH_SHORT).show());
+        w.setDownloadListener((url,ua,disposition,mime,length)->{if(!destroyed&&w==current())download(url,ua,disposition,mime);});
         return w;
     }
-    @Override public void onBackPressed(){if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}WebView w=current();if(w!=null&&w.canGoBack())w.goBack();else super.onBackPressed();}
-    @Override protected void onPause(){super.onPause();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
+    @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(chromeHidden){setChromeHidden(false);return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}WebView w=current();if(w!=null&&w.canGoBack())w.goBack();else super.onBackPressed();}
+    @Override protected void onPause(){super.onPause();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();}
-    @Override protected void onDestroy(){destroyed=true;closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onDestroy(){exitVideo();destroyed=true;closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
 }

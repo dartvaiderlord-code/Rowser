@@ -1,5 +1,5 @@
 //! Native browser controller. Android WebView handles web standards.
-use serde::Serialize;
+use serde::{Serialize,Deserialize};
 use url::Url;
 const HOME:&str="https://www.google.com/";
 const MAX_TABS:usize=6;
@@ -23,10 +23,12 @@ fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{
     let mut u=Url::parse("https://www.google.com/search").map_err(|_|"Ошибка адреса Google")?;
     u.query_pairs_mut().append_pair("q",s);if web_only{u.query_pairs_mut().append_pair("udm","14");}Ok(u.to_string())
 }
-#[derive(Clone,Serialize)]
+#[derive(Clone,Serialize,Deserialize)]
 struct Tab{id:i32,url:String,title:String}
 #[derive(Serialize)]
 struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool,can_reopen:bool}
+#[derive(Deserialize)]
+struct Session{tabs:Vec<Tab>,active:i32}
 struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>}
 impl Default for Browser{
     fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2,closed:None}}
@@ -35,10 +37,21 @@ impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
         Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some()}
     }
+    fn restore(&mut self,value:&str)->bool{
+        if value.len()>128*1024{return false}
+        let Ok(session)=serde_json::from_str::<Session>(value)else{return false};
+        if session.tabs.is_empty()||session.tabs.len()>MAX_TABS{return false}
+        let mut ids=std::collections::HashSet::new();
+        if session.tabs.iter().any(|t|t.id<=0||t.id>=i32::MAX-1||!ids.insert(t.id)||!allowed(&t.url)||t.title.chars().count()>120)
+            ||!ids.contains(&session.active){return false}
+        self.next=ids.iter().max().copied().unwrap_or(1)+1;
+        self.tabs=session.tabs;self.active=session.active;self.closed=None;true
+    }
     fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
         let mut load=None;
         match cmd{
             "reset"=>{*self=Self::default();load=Some(HOME.into());},
+            "restore"=>{if !self.restore(value){*self=Self::default();}},
             "new"|"open_link"|"open_background"|"reopen"=>{
                 if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
                 let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
@@ -124,6 +137,16 @@ mod tests{
         assert_eq!(u.query_pairs().find(|(k,_)|k=="udm").unwrap().1,"14");
         assert_eq!(u.query_pairs().find(|(k,_)|k=="q").unwrap().1,"Википедия");
         assert_eq!(target_mode("https://example.com/",true).unwrap(),"https://example.com/");
+    }
+    #[test] fn restore_session_is_bounded_and_validated(){
+        let mut b=Browser::default();
+        b.command("open_background",0,"https://example.com/");b.command("select",2,"");
+        let saved=serde_json::to_string(&b.command("state",0,"")).unwrap();
+        let mut restored=Browser::default();
+        assert!(restored.restore(&saved));assert_eq!(restored.active,2);assert_eq!(restored.tabs.len(),2);
+        assert_eq!(restored.command("new",0,"").active,3);
+        for bad in [r#"{"active":1,"tabs":[]}"#,r#"{"active":2,"tabs":[{"id":1,"url":"https://example.com/","title":"x"}]}"#,r#"{"active":1,"tabs":[{"id":1,"url":"file:///data","title":"x"}]}"#,r#"{"active":1,"tabs":[{"id":1,"url":"https://example.com/","title":"x"},{"id":1,"url":"https://example.org/","title":"y"}]}"#]{assert!(!restored.restore(bad));}
+        assert_eq!(restored.tabs.len(),3);
     }
     #[test] fn link_tabs_and_reopen(){
         let mut b=Browser::default();
