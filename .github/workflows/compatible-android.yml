@@ -1,5 +1,5 @@
 name: Rowser Compatible Android
-run-name: Rowser Compatible 0.34 - ${{ github.ref_name }}
+run-name: Rowser Compatible 0.35 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -34,7 +34,7 @@ jobs:
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-compatible-0.34-android-arm64
+          name: rowser-compatible-0.35-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
       - name: Build emulator APK
@@ -44,7 +44,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Device acceptance (actual WebView and Google)
+      - name: Device acceptance (mandatory local tests, live Google status)
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

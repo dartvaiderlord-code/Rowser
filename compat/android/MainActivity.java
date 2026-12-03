@@ -87,7 +87,7 @@ public final class MainActivity extends Activity {
             else if(i==2){apply(command("close",active,""),false);}
             else if(i==3){new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->CookieManager.getInstance().flush());for(WebView w:views.values())w.clearCache(true);}).show();}
             else if(i==4){webOnly=!webOnly;getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();}
-            else{new AlertDialog.Builder(this).setTitle("Rowser 0.34").setMessage("Управление браузером: Rust. Веб-движок: Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();}
+            else{new AlertDialog.Builder(this).setTitle("Rowser 0.35").setMessage("Управление браузером: Rust. Веб-движок: Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();}
         }).show();
     }
     private String savedUrl(JSONObject state,int id){

@@ -9,6 +9,10 @@ import org.json.*;
 
 public final class GoogleProbe extends Instrumentation{
     @Override public void onCreate(Bundle args){super.onCreate(args);start();}
+    private static final String FIXTURE="http://127.0.0.1:8765/";
+    private static final class GoogleBlocked extends Exception{
+        GoogleBlocked(String reason){super(reason);}
+    }
     private Activity activity;
     private WebView web;
     private String evaluate(String js)throws Exception{
@@ -45,6 +49,9 @@ public final class GoogleProbe extends Instrumentation{
             try{
                 last=json(findLinkScript(expected));
                 android.net.Uri u=android.net.Uri.parse(last.optString("url"));String host=u.getHost();
+                if(search&&"www.google.com".equals(host)&&u.getPath()!=null&&u.getPath().startsWith("/sorry/"))
+                    throw new GoogleBlocked("Google unusual traffic challenge");
+                if(search&&"consent.google.com".equals(host))throw new GoogleBlocked("Google consent interaction required");
                 // Dynamic Google pages may have long-lived loading resources. Don't require readyState=complete.
                 if(search){
                     if("www.google.com".equals(host)&&"/search".equals(u.getPath())&&!last.optString("destination").isEmpty())return last;
@@ -54,9 +61,33 @@ public final class GoogleProbe extends Instrumentation{
                 }else if(host!=null&&(host.equals(expected)||host.endsWith("."+expected))
                         &&!last.optString("text").trim().isEmpty()&&!"loading".equals(last.optString("ready")))return last;
                 if(iteration%5==0)System.out.println("ROWSER_DEVICE polling "+last);
-            }catch(Exception e){if(iteration%5==0)System.out.println("ROWSER_DEVICE probe error "+e);}
+            }catch(GoogleBlocked e){throw e;}catch(Exception e){if(iteration%5==0)System.out.println("ROWSER_DEVICE probe error "+e);}
         }
         throw new Exception("Expected "+expected+"; last DOM="+last);
+    }
+    private void awaitValue(String js,String expected)throws Exception{
+        long deadline=SystemClock.elapsedRealtime()+15000;
+        String last="";
+        while(SystemClock.elapsedRealtime()<deadline){
+            SystemClock.sleep(300);
+            try{last=evaluate(js);if(expected.equals(last))return;}catch(Exception ignored){}
+        }
+        throw new Exception("Local fixture mismatch, expected "+expected+" got "+last);
+    }
+    private void localAcceptance()throws Exception{
+        navigate(FIXTURE+"index.html");
+        awaitValue("document.getElementById('r')?.textContent","\"2,4,6\"");
+        awaitValue("getComputedStyle(document.getElementById('r')).color","\"rgb(12, 34, 56)\"");
+        awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");
+        if(!"true".equals(evaluate("(function(){document.getElementById('next').click();return true;})()")))throw new Exception("Local link click failed");
+        awaitValue("document.title","\"Rowser next\"");
+        runOnMainSync(()->web.goBack());
+        awaitValue("document.title","\"Rowser fixture\"");
+        awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");
+        evaluate("(function(){document.getElementById('q').value='Википедия & Rust +';document.getElementById('go').click();return true;})()");
+        awaitValue("new URLSearchParams(location.search).get('q')","\"Википедия & Rust +\"");
+        awaitValue("document.title","\"Rowser next\"");
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back form");
     }
     @Override public void onStart(){
         Bundle out=new Bundle();
@@ -65,11 +96,7 @@ public final class GoogleProbe extends Instrumentation{
             activity=startActivitySync(i);waitForIdleSync();
             runOnMainSync(()->web=activity.findViewById(0x1020103));
             if(web==null)throw new Exception("WebView missing");
-            runOnMainSync(()->web.loadDataWithBaseURL("https://rowser-test.invalid/","<html><body><p id='r'>old</p><script>document.getElementById('r').textContent=[1,2,3].map(x=>x*2).join(',');</script></body></html>","text/html","UTF-8",null));
-            boolean ok=false;
-            for(int n=0;n<15;n++){SystemClock.sleep(400);if("\"2,4,6\"".equals(evaluate("document.getElementById('r')?.textContent"))){ok=true;break;}}
-            if(!ok)throw new Exception("Local WebView JavaScript test failed");
-            System.out.println("ROWSER_DEVICE local_js=PASS");
+            localAcceptance();
             for(String[] pair:new String[][]{{"rust programming language","rust-lang.org"},{"Википедия","wikipedia.org"}}){
                 navigate(pair[0]);JSONObject result=waitFor(pair[1],true);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
@@ -80,6 +107,8 @@ public final class GoogleProbe extends Instrumentation{
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
             out.putString("stream","\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+        }catch(GoogleBlocked e){
+            out.putString("stream","\nROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){out.putString("stream","\nROWSER_DEVICE_FAIL: "+e+"\n");finish(Activity.RESULT_CANCELED,out);}
     }
 }
