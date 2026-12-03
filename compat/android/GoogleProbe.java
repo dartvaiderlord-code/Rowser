@@ -295,14 +295,16 @@ public final class GoogleProbe extends Instrumentation{
         // Same local fixture, unique image URLs: never count a warm-cache image as a saving.
         navigate(FIXTURE+"speed.html?normal");awaitValue("document.title","\"Rowser speed\"");
         awaitValue("document.getElementById('photo').naturalWidth","256");
+        awaitValue("document.getElementById('embedded').naturalWidth","16");
         awaitValue("document.readyState","\"complete\"");
         String normal=evaluate("JSON.stringify({load:Math.round(performance.getEntriesByType('navigation')[0].loadEventEnd),imageBytes:performance.getEntriesByType('resource').filter(r=>r.name.includes('speed-image.png')).reduce((n,r)=>n+r.transferSize,0)})");
-        tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Ускоренная загрузка без сетевых картинок");tapText("Применить");tapText("Включить");
-        boolean[] blocked={false};runOnMainSync(()->blocked[0]=web.getSettings().getBlockNetworkImage());
+        tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Без изображений (экономия трафика)");tapText("Применить");tapText("Включить");
+        boolean[] blocked={false};runOnMainSync(()->blocked[0]=web.getSettings().getBlockNetworkImage()&&!web.getSettings().getLoadsImagesAutomatically());
         if(!blocked[0])throw new Exception("Light loading not applied");
         navigate(FIXTURE+"speed.html?light");awaitValue("location.search","\"?light\"");
         awaitValue("document.title","\"Rowser speed\"");awaitValue("document.readyState","\"complete\"");
         awaitValue("document.getElementById('photo').naturalWidth","0");
+        awaitValue("document.getElementById('embedded').naturalWidth","0");
         awaitValue("document.getElementById('js').textContent","\"ready\"");
         String light=evaluate("JSON.stringify({load:Math.round(performance.getEntriesByType('navigation')[0].loadEventEnd),imageBytes:performance.getEntriesByType('resource').filter(r=>r.name.includes('speed-image.png')).reduce((n,r)=>n+r.transferSize,0)})");
         // Exercise real activity stop/start instead of manually calling lifecycle callbacks.
@@ -313,6 +315,7 @@ public final class GoogleProbe extends Instrumentation{
         evaluate("window.resumedTick=0;setTimeout(()=>window.resumedTick=1,100);true;");
         awaitValue("window.resumedTick","1");
         tapMenuItem("Показать изображения");awaitValue("document.getElementById('photo').naturalWidth","256");
+        awaitValue("document.getElementById('embedded').naturalWidth","16");
         tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Применить");
         energyReport="ROWSER_ENERGY timers_stop_resume=PASS normal="+normal+" light="+light;
         System.out.println(energyReport);

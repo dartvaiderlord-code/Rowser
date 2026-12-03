@@ -626,12 +626,23 @@ public final class MainActivity extends Activity {
         batterySaver=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("battery_saver",enabled).apply();
         if(enabled)suspendTimers();else resumeTimers();
     }
+    private void applyImagePolicy(WebSettings settings){
+        // Block both network and embedded image resources in the explicit no-images
+        // mode. Blocking only network images allows inline placeholders to flash
+        // before a site replaces their src with a blocked remote URL.
+        if(lightLoading){
+            settings.setBlockNetworkImage(true);
+            settings.setLoadsImagesAutomatically(false);
+        }else{
+            settings.setLoadsImagesAutomatically(true);
+            settings.setBlockNetworkImage(false);
+        }
+    }
     private void setLightLoading(boolean enabled){
+        if(lightLoading==enabled)return;
         lightLoading=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("light_loading",enabled).apply();
-        // Keep JS, CSS, fonts, TLS, cache validation and local images enabled.
-        // WebView resumes outstanding network-image loads when unblocked.
-        for(WebView w:views.values())w.getSettings().setBlockNetworkImage(enabled);
-        Toast.makeText(this,enabled?"Сетевые изображения отключены для следующих загрузок":"Загрузка изображений включена",Toast.LENGTH_SHORT).show();
+        for(WebView w:views.values())applyImagePolicy(w.getSettings());
+        Toast.makeText(this,enabled?"Режим без изображений: действует на следующие загрузки":"Загрузка изображений включена",Toast.LENGTH_SHORT).show();
     }
     private static void flushCookiesAsync(){
         if(!cookieFlushQueued.compareAndSet(false,true))return;
@@ -644,10 +655,18 @@ public final class MainActivity extends Activity {
         }catch(java.util.concurrent.RejectedExecutionException e){cookieFlushQueued.set(false);}
     }
     private void energySettings(){
-        final boolean[] choices={batterySaver,lightLoading};
+        LinearLayout options=new LinearLayout(this);options.setOrientation(LinearLayout.VERTICAL);
+        options.setPadding(dp(20),dp(8),dp(20),dp(8));
+        CheckBox battery=new CheckBox(this);battery.setText("Экономия аккумулятора в фоне");battery.setChecked(batterySaver);
+        battery.setTextColor(INK);battery.setMinHeight(dp(48));options.addView(battery,new LinearLayout.LayoutParams(-1,-2));
+        CheckBox images=new CheckBox(this);images.setText("Без изображений (экономия трафика)");images.setChecked(lightLoading);
+        images.setTextColor(INK);images.setMinHeight(dp(48));options.addView(images,new LinearLayout.LayoutParams(-1,-2));
+        TextView note=label("В этом режиме не загружаются обычные картинки и встроенные миниатюры. Вернуть их можно через меню «Показать изображения».",13,MUTED);
+        note.setPadding(dp(8),dp(4),dp(8),dp(8));options.addView(note);
         new AlertDialog.Builder(this).setTitle("Аккумулятор и загрузка")
-            .setMultiChoiceItems(new String[]{"Экономия аккумулятора в фоне","Ускоренная загрузка без сетевых картинок"},choices,(d,i,checked)->choices[i]=checked)
+            .setView(options)
             .setPositiveButton("Применить",(d,i)->{
+                final boolean[] choices={battery.isChecked(),images.isChecked()};
                 if(choices[0]&&!batterySaver){
                     new AlertDialog.Builder(this).setTitle("Экономия аккумулятора")
                         .setMessage("При сворачивании браузера таймеры всех сайтов будут приостановлены. Фоновые веб-приложения и воспроизведение могут работать иначе. При возвращении таймеры возобновятся.")
@@ -792,7 +811,7 @@ public final class MainActivity extends Activity {
     private WebView createView(int id){
         WebView w=new WebView(this);w.setId(0x1020103);WebSettings s=w.getSettings();
         if(timersSuspended&&!activityStopped){w.resumeTimers();timersSuspended=false;}
-        s.setCacheMode(WebSettings.LOAD_DEFAULT);s.setLoadsImagesAutomatically(true);s.setBlockNetworkImage(lightLoading);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);applyImagePolicy(s);
         w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,true);
         w.setOnLongClickListener(v->longPressLink(w));
         s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setUseWideViewPort(true);s.setLoadWithOverviewMode(true);
