@@ -1180,7 +1180,7 @@ public final class MainActivity extends Activity {
         menu.add(0,14,5,"История");
         menu.add(0,15,6,"Загрузки");
         if(lightLoading)menu.add(0,19,1,"Показать изображения");
-        menu.add(0,20,30,"Настройки");
+        menu.add(0,20,0,"Настройки");
         menu.add(0,21,2,"Экспресс-панель");
         if(w!=null&&allowed(addressUrl)){menu.add(0,22,12,"Добавить на экспресс-панель");menu.add(0,23,13,quickKey(addressUrl)==null?"⚡ Быстрое открытие":"⚡ Отключить быстрое открытие");}
         popup.setOnMenuItemClickListener(item->{
@@ -1199,7 +1199,7 @@ public final class MainActivity extends Activity {
                 case 14:showLibrary(false);break;
                 case 15:showDownloads();break;
                 case 19:setLightLoading(false);break;
-                case 20:settings();break;
+                case 20:popup.dismiss();uiHandler.post(()->{if(!destroyed&&!isFinishing())settings();});break;
                 case 21:apply(command("express",0,""),true);break;
                 case 22:editShortcut(-1);break;
                 case 23:toggleQuick(addressUrl);break;

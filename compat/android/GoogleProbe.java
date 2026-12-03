@@ -100,7 +100,19 @@ public final class GoogleProbe extends Instrumentation{
     }
     private void tapMenuItem(String title)throws Exception{
         SystemClock.sleep(350);tapToolbar(0x1020107);
-        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов","При запуске","Блокировка рекламы").contains(title))tapText("Настройки");
+        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов","При запуске","Блокировка рекламы").contains(title)){
+            tapText("Настройки");
+            // Wait for the settings dialog, not a stale accessibility node from
+            // the popup window. Require an actual settings row before proceeding.
+            long deadline=SystemClock.elapsedRealtime()+5000;
+            boolean ready=false;
+            while(SystemClock.elapsedRealtime()<deadline){
+                android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
+                if(root!=null&&!root.findAccessibilityNodeInfosByText("Стартовая страница").isEmpty()){ready=true;break;}
+                SystemClock.sleep(120);
+            }
+            if(!ready)throw new Exception("Settings dialog did not open after menu selection");
+        }
         tapText(title);
     }
     private void tapText(String title)throws Exception{
@@ -119,7 +131,7 @@ public final class GoogleProbe extends Instrumentation{
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
                     if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
                         android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
-                        if(rect.width()>0&&rect.height()>0){if(n.isClickable()&&n.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)){waitForIdleSync();SystemClock.sleep(300);return;}touch(rect.centerX(),rect.centerY());SystemClock.sleep(300);return;}
+                        if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());SystemClock.sleep(300);return;}
                     }
                 }
                 long now=SystemClock.elapsedRealtime();
