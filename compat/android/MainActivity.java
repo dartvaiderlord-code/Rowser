@@ -41,7 +41,7 @@ public final class MainActivity extends Activity {
     private static native boolean nativeAllowed(String value);
     private static native int nativeNavigationPolicy(String current,String target);
     private static native boolean nativeRecent(int operation,String url);
-    private static native int nativeLiveBudget(int memoryClass,boolean lowRam);
+    private static native int nativeMemoryBudget(int mode,int memoryClass,boolean lowRam,int available,int threshold,int pss,int total,boolean low);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
     private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
@@ -79,7 +79,16 @@ public final class MainActivity extends Activity {
     private JSONArray bookmarks=new JSONArray(),historyEntries=new JSONArray();
     private boolean savePending=false,sessionDirty=false,historyDirty=false,bookmarksDirty=false;
     private boolean memorySaver=false,batterySaver=false,lightLoading=false,speedMode=false;
-    private int liveBudget=4;
+    private int liveBudget=3,memoryClass=128,availableMiB=-1,thresholdMiB=0,totalMiB=0,appPssMiB=0;
+    private boolean lowRamDevice=false,systemLowMemory=false,memorySampleRunning=false;
+    private int recoverySamples=0;
+    private long pressureUntil=0;
+    private int pressureCap=Integer.MAX_VALUE;
+    private ActivityManager memoryManager;
+    private final LinkedHashSet<Integer> tabRecency=new LinkedHashSet<>();
+    // No thread is started until a page is opened or diagnostics are requested.
+    private final java.util.concurrent.ExecutorService memoryWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private final Runnable memoryTick=()->sampleMemory(null);
     // WebViews must be owned by Android's UI thread; Rust determines the RAM budget.
     private static final class LivePage {
         final int tab; final String url; WebView view;
@@ -257,8 +266,9 @@ public final class MainActivity extends Activity {
         }
         int mode=getPreferences(MODE_PRIVATE).getInt("performance_mode",getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false)?1:0);
         memorySaver=mode==1;speedMode=mode==2;
-        ActivityManager manager=(ActivityManager)getSystemService(ACTIVITY_SERVICE);
-        liveBudget=nativeLiveBudget(manager.getMemoryClass(),manager.isLowRamDevice());
+        memoryManager=(ActivityManager)getSystemService(ACTIVITY_SERVICE);
+        if(memoryManager!=null){memoryClass=memoryManager.getMemoryClass();lowRamDevice=memoryManager.isLowRamDevice();}
+        liveBudget=desiredBudget();
         batterySaver=getPreferences(MODE_PRIVATE).getBoolean("battery_saver",false);
         lightLoading=getPreferences(MODE_PRIVATE).getBoolean("light_loading",false);
         // Defer reading and validating the saved library until first use.
@@ -728,14 +738,15 @@ public final class MainActivity extends Activity {
         int id=tab.optInt("id");String target=tab.optString("url");
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         // Leave focus, scroll, chrome and active page untouched.
-        if(!memorySaver&&allowed(target)&&!views.containsKey(id)){
-            WebView page=createView(id);views.put(id,page);loadingInBackground.add(page);
+        if(!memorySaver&&liveBudget>1&&allowed(target)&&!views.containsKey(id)){
+            trimResidents(liveBudget-1);
+            WebView page=createView(id);views.put(id,page);touchTab(id);loadingInBackground.add(page);
             page.setId(View.NO_ID);page.setVisibility(View.INVISIBLE);
             content.addView(page,0,new FrameLayout.LayoutParams(-1,-1));
             prepareCache(page,target);page.loadUrl(target);
         }
-        sessionChanged();
-        Toast.makeText(this,memorySaver?"Вкладка добавлена (экономия памяти)":"Вкладка загружается в фоне",Toast.LENGTH_SHORT).show();
+        enforceMemoryBudget();scheduleMemorySample();sessionChanged();
+        Toast.makeText(this,views.containsKey(id)?"Вкладка загружается в фоне":"Вкладка добавлена (экономия памяти)",Toast.LENGTH_SHORT).show();
     }
     private void imageAction(WebView source,String url,boolean save){
         if(destroyed||source!=current()||!allowed(url))return;
@@ -871,7 +882,7 @@ public final class MainActivity extends Activity {
                         .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->setPerformanceMode(1)).show();
                 }else if(i==2&&!speedMode){
                     new AlertDialog.Builder(this).setTitle("Скорость")
-                        .setMessage("Хранить до "+liveBudget+" дополнительных живых страниц без ограничения по времени, пока хватает памяти. Сохранённые документы открываются без перезагрузки. Новые ссылки внутри одного сайта используют текущий WebView для ускорения; возврат зависит от истории Chromium. Расход ОЗУ может вырасти; при нехватке памяти старые страницы выгружаются.")
+                        .setMessage("Общий лимит живых страниц автоматически меняется по доступной памяти. Сейчас: "+liveBudget+" (включая активную и фоновые вкладки). Сохранённые документы открываются без перезагрузки. Новые ссылки внутри одного сайта используют текущий WebView для ускорения; возврат зависит от истории Chromium. Расход ОЗУ может вырасти; при нехватке памяти старые страницы выгружаются.")
                         .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->setPerformanceMode(2)).show();
                 }else setPerformanceMode(i);
             }).setNegativeButton("Отмена",null).show();
@@ -882,7 +893,7 @@ public final class MainActivity extends Activity {
         if(memorySaver){nativeRecent(2,"");for(WebView w:views.values())if(recentCacheViews.contains(w))normalCache(w);}
         for(WebView w:views.values())w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,!speedMode);
         getPreferences(MODE_PRIVATE).edit().putInt("performance_mode",mode).putBoolean("memory_saver",memorySaver).apply();
-        enforceMemoryBudget();updateNav();
+        recoverySamples=0;liveBudget=desiredBudget();enforceMemoryBudget();scheduleMemorySample();updateNav();
     }
     private LiveHistory liveHistory(int id){return liveHistory.computeIfAbsent(id,key->new LiveHistory());}
     private boolean hasLive(boolean forward){
@@ -919,10 +930,10 @@ public final class MainActivity extends Activity {
         if(slot==null)return;
         stack.addLast(slot);
         if(stack.size()>120)stack.removeFirst();
-        evictParked(speedMode?liveBudget:0);
+        evictParked(speedMode?Math.max(0,liveBudget-1):0);
     }
     private LivePage detachCurrent(int id){
-        WebView w=views.remove(id);
+        WebView w=views.remove(id);tabRecency.remove(id);
         lastUrls.remove(id);lastTitles.remove(id);
         if(w==null)return expressView!=null&&id==active?new LivePage(id,EXPRESS,null):null;
         String url=w.getUrl();
@@ -956,7 +967,7 @@ public final class MainActivity extends Activity {
         return null;
     }
     private void installLive(int id,WebView w){
-        views.put(id,w);w.setId(0x1020103);w.setVisibility(View.VISIBLE);w.onResume();
+        views.put(id,w);touchTab(id);w.setId(0x1020103);w.setVisibility(View.VISIBLE);w.onResume();
         String url=w.getUrl(),title=w.getTitle();
         if(allowed(url)&&nativeUpdateTab(id,0,url))lastUrls.put(id,url);
         if(title!=null&&nativeUpdateTab(id,1,title))lastTitles.put(id,title);
@@ -1003,10 +1014,84 @@ public final class MainActivity extends Activity {
         if(reused!=null)installLive(id,reused);
         return true;
     }
+    private int performanceMode(){return memorySaver?1:speedMode?2:0;}
+    private int desiredBudget(){
+        int cap=nativeMemoryBudget(performanceMode(),memoryClass,lowRamDevice,availableMiB,thresholdMiB,appPssMiB,totalMiB,systemLowMemory);
+        if(android.os.SystemClock.elapsedRealtime()<pressureUntil)cap=Math.min(cap,pressureCap);
+        return Math.max(1,cap);
+    }
+    private void touchTab(int id){tabRecency.remove(id);tabRecency.add(id);}
+    private int residentCount(){return views.size()+parked.size();}
+    private void trimResidents(int cap){
+        // Evict old hidden history first, then the least recently used background
+        // tab. The selected WebView is never destroyed by memory policy.
+        while(residentCount()>cap&&!parked.isEmpty())evictSlot(parked.iterator().next());
+        while(residentCount()>cap){
+            Integer victim=null;
+            for(Integer id:tabRecency)if(id!=active&&views.containsKey(id)){victim=id;break;}
+            if(victim==null)for(Integer id:views.keySet())if(id!=active){victim=id;break;}
+            if(victim==null)break;
+            releaseView(victim);
+        }
+    }
     private void enforceMemoryBudget(){
-        if(!memorySaver)return;
-        // Never evict the current page; saved Rust tab metadata remains intact.
-        for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);
+        if(!speedMode)evictParked(0);
+        trimResidents(memorySaver?1:liveBudget);
+    }
+    private void scheduleMemorySample(){
+        uiHandler.removeCallbacks(memoryTick);
+        if(!destroyed&&!activityStopped&&residentCount()>0&&!memorySampleRunning)
+            uiHandler.postDelayed(memoryTick,12000);
+    }
+    private static int toMiB(long bytes){return (int)Math.min(Integer.MAX_VALUE,Math.max(0,bytes/(1024L*1024L)));}
+    private void applyMemorySample(int available,int threshold,int pss,int total,boolean low){
+        availableMiB=available;thresholdMiB=threshold;appPssMiB=pss;totalMiB=total;systemLowMemory=low;
+        int target=desiredBudget();
+        if(target<liveBudget){liveBudget=target;recoverySamples=0;}
+        else if(target>liveBudget){
+            // Two consecutive healthy samples before raising the cap; no eager reload.
+            if(++recoverySamples>=2){liveBudget=Math.min(target,liveBudget+1);recoverySamples=0;}
+        }else recoverySamples=0;
+        enforceMemoryBudget();
+    }
+    private void sampleMemory(TextView diagnostics){
+        if(destroyed)return;
+        if(diagnostics!=null)diagnostics.setText(memoryDescription());
+        if(memorySampleRunning||memoryManager==null)return;
+        memorySampleRunning=true;
+        uiHandler.removeCallbacks(memoryTick);
+        memoryWorker.execute(()->{
+            ActivityManager.MemoryInfo info=new ActivityManager.MemoryInfo();
+            int available=-1,threshold=0,total=0,pss=0;boolean low=false;
+            try{
+                memoryManager.getMemoryInfo(info);
+                available=toMiB(info.availMem);threshold=toMiB(info.threshold);total=toMiB(info.totalMem);low=info.lowMemory;
+                pss=(int)Math.min(Integer.MAX_VALUE,Math.max(0,android.os.Debug.getPss()/1024L));
+            }catch(RuntimeException ignored){}
+            final int a=available,t=threshold,p=pss,all=total;final boolean l=low;
+            uiHandler.post(()->{
+                memorySampleRunning=false;
+                if(destroyed)return;
+                applyMemorySample(a,t,p,all,l);
+                if(diagnostics!=null&&diagnostics.isAttachedToWindow())diagnostics.setText(memoryDescription());
+                scheduleMemorySample();
+            });
+        });
+    }
+    private String memoryDescription(){
+        return "Процесс Rusty (PSS): "+(availableMiB<0?"—":appPssMiB+" МиБ")
+            +"\nСвободная память системы: "+(availableMiB<0?"—":availableMiB+" / "+totalMiB+" МиБ")
+            +"\nЖивых WebView: "+residentCount()+" / "+liveBudget
+            +"\nФоновые вкладки: "+(views.size()-(current()==null?0:1))
+            +"\nСохранённые документы: "+parked.size()
+            +"\n\nPSS относится к основному процессу. Изолированные процессы Chromium не входят в этот показатель; свободная память системы учитывает их косвенно.";
+    }
+    private void memorySettings(){
+        TextView stats=label(memoryDescription(),15,INK);stats.setPadding(dp(20),dp(12),dp(20),dp(12));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Оперативная память").setView(stats)
+            .setNeutralButton("Обновить",null).setPositiveButton("Закрыть",null).create();
+        dialog.show();dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v->sampleMemory(stats));
+        sampleMemory(stats);
     }
     private WebView timerAnchor(){
         WebView w=current();return w!=null?w:views.isEmpty()?null:views.values().iterator().next();
@@ -1063,8 +1148,9 @@ public final class MainActivity extends Activity {
         images.setTextColor(INK);images.setMinHeight(dp(48));options.addView(images,new LinearLayout.LayoutParams(-1,-2));
         TextView note=label("В этом режиме не загружаются обычные картинки и встроенные миниатюры. Вернуть их можно через меню «Показать изображения».",13,MUTED);
         note.setPadding(dp(8),dp(4),dp(8),dp(8));options.addView(note);
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(false);scroll.addView(options);
         new AlertDialog.Builder(this).setTitle("Аккумулятор и загрузка")
-            .setView(options)
+            .setView(scroll)
             .setPositiveButton("Применить",(d,i)->{
                 final boolean[] choices={battery.isChecked(),images.isChecked()};
                 if(choices[0]&&!batterySaver){
@@ -1154,7 +1240,7 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Удалить",(x,y)->{ensureWebEngine();CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());clearHttpCache();}).show();
     }
     private void settings(){
-        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере"};
+        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память"};
         new AlertDialog.Builder(this).setTitle("Настройки").setItems(names,(d,i)->{
             switch(i){
                 case 0:homeSettings();break;
@@ -1168,7 +1254,8 @@ public final class MainActivity extends Activity {
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.49").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 12:memorySettings();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.50").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1283,28 +1370,27 @@ public final class MainActivity extends Activity {
                 selected.requestFocus();
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
-        enforceMemoryBudget();updateNav();sessionChanged();
+        if(current()!=null)touchTab(active);
+        enforceMemoryBudget();scheduleMemorySample();updateNav();sessionChanged();
     }
     private void releaseView(int id){
         lastUrls.remove(id);lastTitles.remove(id);
-        WebView w=views.remove(id);if(w==null)return;
+        WebView w=views.remove(id);tabRecency.remove(id);if(w==null)return;
         disposePage(w);
+    }
+    private void limitForPressure(int cap){
+        pressureCap=Math.min(liveBudget,Math.max(1,cap));pressureUntil=android.os.SystemClock.elapsedRealtime()+30000;
+        recoverySamples=0;liveBudget=pressureCap;enforceMemoryBudget();
     }
     @Override public void onTrimMemory(int level){
         super.onTrimMemory(level);
-        // Keep the active page intact. On severe pressure, retain background tab metadata
-        // in Rust and restore the URL when selected. In-page state/history may be lost.
-        if(speedMode){
-            if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)evictParked(0);
-            else if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE)evictParked(Math.min(parked.size(),Math.max(2,liveBudget/2)));
-            if(level!=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL&&level<android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)return;
-        }
-        if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
-           ||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND){
-            for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);
-        }
+        // UI_HIDDEN (20) alone is not a low-memory signal.
+        if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
+            limitForPressure(1);
+        else if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+            limitForPressure(Math.max(1,liveBudget/2));
     }
-    @Override public void onLowMemory(){super.onLowMemory();evictParked(0);for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);}
+    @Override public void onLowMemory(){super.onLowMemory();limitForPressure(1);}
     private void updateNav(){
         WebView w=current();
         updateProgress(w==null?100:w.getProgress());
@@ -1408,7 +1494,7 @@ public final class MainActivity extends Activity {
                 if(videoOwner==view)exitVideo();
                 if(findTarget==view){findTarget=null;if(pendingFind!=null){uiHandler.removeCallbacks(pendingFind);pendingFind=null;}findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();}
                 boolean selected=views.get(id)==view;
-                if(selected){views.remove(id);lastUrls.remove(id);lastTitles.remove(id);}
+                if(selected){views.remove(id);tabRecency.remove(id);lastUrls.remove(id);lastTitles.remove(id);}
                 else for(Iterator<LivePage> it=parked.iterator();it.hasNext();){LivePage p=it.next();if(p.view==view){p.view=null;it.remove();break;}}
                 knownGet.remove(view);content.removeView(view);view.destroy();
                 if(!destroyed&&selected&&id==active){
@@ -1435,7 +1521,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(expressSearch!=null&&expressSearch.hasFocus()){root.requestFocus();return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();if(webEngineInitialized)flushCookiesAsync();}
-    @Override protected void onStop(){activityStopped=true;if(!isChangingConfigurations())suspendTimers();super.onStop();}
-    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();updateNav();}
-    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onStop(){activityStopped=true;uiHandler.removeCallbacks(memoryTick);if(!isChangingConfigurations())suspendTimers();super.onStop();}
+    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();scheduleMemorySample();updateNav();}
+    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();super.onDestroy();}
 }

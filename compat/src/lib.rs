@@ -5,12 +5,26 @@ const HOME:&str="https://www.google.com/";
 const EXPRESS:&str="rowser://start";
 fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
 const MAX_TABS:usize=6;
-// Additional live documents, not tabs. Bound Java/native renderer memory by device tier.
-fn live_budget(memory_class:i32,low_ram:bool)->i32 {
-    if low_ram || memory_class<192 { 6 }
-    else if memory_class<256 { 12 }
-    else if memory_class<512 { 18 }
-    else { 24 }
+// Total resident WebViews, including the foreground, not extra documents.
+// Android's heap class is only a conservative device tier, not renderer RAM.
+fn memory_budget(mode:i32,memory_class:i32,low_ram:bool,available_mib:i32,threshold_mib:i32,pss_mib:i32,total_mib:i32,low:bool)->i32 {
+    if mode==1 || low {return 1}
+    let ceiling=if low_ram || memory_class<192 {4}
+        else if memory_class<256 {5}
+        else if memory_class<512 {6}
+        else {8};
+    let ceiling=if mode==2 {ceiling} else {ceiling.min(3)};
+    if available_mib<0 {return ceiling.min(3)}
+    let reserve=threshold_mib.max(128);
+    let headroom=available_mib.saturating_sub(reserve);
+    if headroom<96 {return 1}
+    let per_view=if low_ram {128} else {96};
+    let by_available=1+headroom/per_view;
+    let soft_pss=(total_mib.max(1024)/12).clamp(160,384);
+    let by_pss=if pss_mib>soft_pss.saturating_mul(2) {2}
+        else if pss_mib>soft_pss {3}
+        else {ceiling};
+    ceiling.min(by_available).min(by_pss).max(1)
 }
 // Session-only bounded recent GET index. Chromium owns actual response storage.
 #[derive(Default)]
@@ -189,9 +203,10 @@ mod android{
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
     static RECENT:OnceLock<Mutex<RecentPages>>=OnceLock::new();
     #[no_mangle]
-    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeLiveBudget(
-        _:JNIEnv<'_>,_:JClass<'_>,memory_class:jint,low_ram:jboolean
-    )->jint { live_budget(memory_class,low_ram!=0) }
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeMemoryBudget(
+        _:JNIEnv<'_>,_:JClass<'_>,mode:jint,memory_class:jint,low_ram:jboolean,
+        available:jint,threshold:jint,pss:jint,total:jint,low:jboolean
+    )->jint { memory_budget(mode,memory_class,low_ram!=0,available,threshold,pss,total,low!=0) }
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeRecent(
         mut env:JNIEnv<'_>,_:JClass<'_>,op:jint,url:JString<'_>
@@ -255,12 +270,24 @@ mod tests{
         assert_eq!(navigation_policy("","https://example.com/b"),1);
         assert_eq!(navigation_policy("http://[::1]:8765/a","http://[::1]:8765/b"),2);
     }
-    #[test] fn live_budget_respects_device_tiers(){
-        assert_eq!(live_budget(128,false),6);
-        assert_eq!(live_budget(512,true),6);
-        assert_eq!(live_budget(192,false),12);
-        assert_eq!(live_budget(256,false),18);
-        assert_eq!(live_budget(512,false),24);
+    #[test] fn memory_budget_respects_device_tiers(){
+        assert_eq!(memory_budget(2,128,false,4096,256,100,8192,false),4);
+        assert_eq!(memory_budget(2,512,true,4096,256,100,8192,false),4);
+        assert_eq!(memory_budget(2,192,false,4096,256,100,8192,false),5);
+        assert_eq!(memory_budget(2,256,false,4096,256,100,8192,false),6);
+        assert_eq!(memory_budget(2,512,false,4096,256,100,8192,false),8);
+        assert_eq!(memory_budget(0,512,false,4096,256,100,8192,false),3);
+        assert_eq!(memory_budget(1,512,false,4096,256,100,8192,false),1);
+    }
+    #[test] fn memory_budget_pressure_and_recovery(){
+        assert_eq!(memory_budget(2,512,false,-1,0,0,8192,false),3);
+        assert_eq!(memory_budget(2,512,false,300,256,100,8192,false),1);
+        assert_eq!(memory_budget(2,512,false,450,256,100,8192,false),3);
+        assert_eq!(memory_budget(2,512,false,4096,256,100,8192,true),1);
+        assert_eq!(memory_budget(2,512,false,4096,256,400,4096,false),3);
+        assert_eq!(memory_budget(2,512,false,4096,256,900,4096,false),2);
+        assert_eq!(memory_budget(2,512,false,4096,256,100,8192,false),8);
+        assert_eq!(memory_budget(2,512,false,i32::MIN,i32::MAX,i32::MAX,0,false),3);
     }
     #[test] fn recent_cache_is_bounded_and_does_not_extend_on_read(){
         let mut r=RecentPages::default();let now=std::time::Instant::now();

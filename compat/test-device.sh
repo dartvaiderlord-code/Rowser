@@ -61,6 +61,6 @@ if grep -q '^Google: BLOCKED' device-report/google-status.txt; then
 fi
 if [ -n "$GITHUB_STEP_SUMMARY" ]; then
   cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
-  grep -E '^ROWSER_(PERF|ENERGY|STARTUP_PASS|CACHE_PASS) ' device-report/result.txt >> "$GITHUB_STEP_SUMMARY" || true
+  grep -E '^ROWSER_(PERF|ENERGY|STARTUP_PASS|CACHE_PASS|SMART_MEMORY_PASS|SAME_ORIGIN_PASS) ' device-report/result.txt >> "$GITHUB_STEP_SUMMARY" || true
 fi
 exit "$RESULT"

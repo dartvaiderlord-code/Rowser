@@ -129,7 +129,7 @@ public final class GoogleProbe extends Instrumentation{
             for(android.view.accessibility.AccessibilityNodeInfo root:roots){
                 java.util.List<android.view.accessibility.AccessibilityNodeInfo> nodes=root.findAccessibilityNodeInfosByText(title);
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
-                    if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
+                    if((title.equalsIgnoreCase(n.getText()==null?"":n.getText().toString())||title.equalsIgnoreCase(n.getContentDescription()==null?"":n.getContentDescription().toString()))&&n.isEnabled()&&n.isVisibleToUser()){
                         android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
                         if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());SystemClock.sleep(300);return;}
                     }
@@ -491,6 +491,36 @@ public final class GoogleProbe extends Instrumentation{
             runOnMainSync(()->{try{mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
         }
     }
+    private void smartMemoryAcceptance()throws Exception{
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        java.lang.reflect.Method sample=activity.getClass().getDeclaredMethod("applyMemorySample",int.class,int.class,int.class,int.class,boolean.class);sample.setAccessible(true);
+        java.lang.reflect.Field budget=activity.getClass().getDeclaredField("liveBudget");budget.setAccessible(true);
+        runOnMainSync(()->{try{
+            mode.invoke(activity,2);
+            sample.invoke(activity,4096,128,100,8192,false);
+            sample.invoke(activity,4096,128,100,8192,false);
+        }catch(Exception e){throw new AssertionError(e);}});
+        for(int i=0;i<5;i++){
+            String url=FIXTURE+"next.html?smart="+i;
+            navigate(url);runOnMainSync(()->web=activity.findViewById(0x1020103));
+            awaitValue("location.href",JSONObject.quote(url));awaitValue("document.readyState","\"complete\"");
+        }
+        final WebView foreground=web;
+        evaluate("window.memoryMarker=42;true");
+        long before=android.os.Debug.getPss();
+        int resident=residentViews(),cap=budget.getInt(activity);
+        if(resident>cap||resident<1)throw new Exception("Resident cap violated: "+resident+"/"+cap);
+        runOnMainSync(()->{try{sample.invoke(activity,140,128,100,8192,true);}catch(Exception e){throw new AssertionError(e);}});
+        if(residentViews()!=1||budget.getInt(activity)!=1)throw new Exception("Pressure did not reduce resident views to one");
+        runOnMainSync(()->{if(activity.findViewById(0x1020103)!=foreground)throw new AssertionError("Foreground evicted");});
+        awaitValue("window.memoryMarker","42");
+        runOnMainSync(()->{try{sample.invoke(activity,4096,128,100,8192,false);}catch(Exception e){throw new AssertionError(e);}});
+        if(budget.getInt(activity)!=1)throw new Exception("Budget grew without hysteresis");
+        runOnMainSync(()->{try{sample.invoke(activity,4096,128,100,8192,false);}catch(Exception e){throw new AssertionError(e);}});
+        if(budget.getInt(activity)!=2||residentViews()!=1)throw new Exception("Budget recovery eagerly loaded pages or failed");
+        System.out.println("ROWSER_SMART_MEMORY_PASS resident_before="+resident+" cap_before="+cap+" resident_after=1 main_pss_kib_before="+before+" main_pss_kib_after="+android.os.Debug.getPss());
+        runOnMainSync(()->{try{mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
+    }
     private void speedAcceptance()throws Exception{
         tapMenuItem("Производительность");tapText("Скорость — сохранять вкладки и недавние страницы");tapText("Включить");
         String a=FIXTURE+"index.html?live=1",b=FIXTURE+"next.html?live=1";
@@ -743,6 +773,7 @@ public final class GoogleProbe extends Instrumentation{
             System.out.println("ROWSER_EXPRESS_SEARCH_PASS native input button IME launcher branding");
             cacheAcceptance();
             sameOriginAcceptance();
+            smartMemoryAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();
