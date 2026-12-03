@@ -80,7 +80,7 @@ public final class MainActivity extends Activity {
     private boolean savePending=false,sessionDirty=false,historyDirty=false,bookmarksDirty=false;
     private boolean memorySaver=false,batterySaver=false,lightLoading=false,speedMode=false;
     private int liveBudget=3,memoryClass=128,availableMiB=-1,thresholdMiB=0,totalMiB=0,appPssMiB=0;
-    private boolean lowRamDevice=false,systemLowMemory=false,memorySampleRunning=false;
+    private boolean lowRamDevice=false,systemLowMemory=false,memorySampleRunning=false,memorySampleScheduled=false;
     private int recoverySamples=0;
     private long pressureUntil=0;
     private int pressureCap=Integer.MAX_VALUE;
@@ -88,7 +88,7 @@ public final class MainActivity extends Activity {
     private final LinkedHashSet<Integer> tabRecency=new LinkedHashSet<>();
     // No thread is started until a page is opened or diagnostics are requested.
     private final java.util.concurrent.ExecutorService memoryWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
-    private final Runnable memoryTick=()->sampleMemory(null);
+    private final Runnable memoryTick=()->{memorySampleScheduled=false;if(!activityStopped&&!destroyed&&residentCount()>0)sampleMemory(null);};
     // WebViews must be owned by Android's UI thread; Rust determines the RAM budget.
     private static final class LivePage {
         final int tab; final String url; WebView view;
@@ -939,7 +939,7 @@ public final class MainActivity extends Activity {
         String url=w.getUrl();
         if(!allowed(url)){disposePage(w);return null;}
         LivePage slot=new LivePage(id,url,null);
-        if(speedMode&&canPark(w)){
+        if(speedMode&&liveBudget>1&&canPark(w)){
             w.clearFocus();w.setId(View.NO_ID);w.onPause();w.setVisibility(View.INVISIBLE);
             slot.view=w;parked.add(slot);
         }else disposePage(w);
@@ -996,7 +996,7 @@ public final class MainActivity extends Activity {
     }
     private boolean startLiveNavigation(int id,String target,boolean wasExpress){
         LiveHistory old=liveHistory.get(id);WebView w=views.get(id);
-        if(!speedMode){
+        if(!speedMode||liveBudget<=1){
             if(old!=null)discardForward(old);
             return false;
         }
@@ -1038,10 +1038,15 @@ public final class MainActivity extends Activity {
         if(!speedMode)evictParked(0);
         trimResidents(memorySaver?1:liveBudget);
     }
+    private void cancelMemorySample(){
+        uiHandler.removeCallbacks(memoryTick);memorySampleScheduled=false;
+    }
     private void scheduleMemorySample(){
-        uiHandler.removeCallbacks(memoryTick);
-        if(!destroyed&&!activityStopped&&residentCount()>0&&!memorySampleRunning)
-            uiHandler.postDelayed(memoryTick,12000);
+        if(destroyed||activityStopped||residentCount()==0){cancelMemorySample();return;}
+        if(!memorySampleRunning&&!memorySampleScheduled){
+            memorySampleScheduled=true;
+            uiHandler.postDelayed(memoryTick,availableMiB<0?2000:12000);
+        }
     }
     private static int toMiB(long bytes){return (int)Math.min(Integer.MAX_VALUE,Math.max(0,bytes/(1024L*1024L)));}
     private void applyMemorySample(int available,int threshold,int pss,int total,boolean low){
@@ -1059,7 +1064,7 @@ public final class MainActivity extends Activity {
         if(diagnostics!=null)diagnostics.setText(memoryDescription());
         if(memorySampleRunning||memoryManager==null)return;
         memorySampleRunning=true;
-        uiHandler.removeCallbacks(memoryTick);
+        cancelMemorySample();
         memoryWorker.execute(()->{
             ActivityManager.MemoryInfo info=new ActivityManager.MemoryInfo();
             int available=-1,threshold=0,total=0,pss=0;boolean low=false;
@@ -1387,7 +1392,7 @@ public final class MainActivity extends Activity {
         // UI_HIDDEN (20) alone is not a low-memory signal.
         if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)
             limitForPressure(1);
-        else if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
+        else if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
             limitForPressure(Math.max(1,liveBudget/2));
     }
     @Override public void onLowMemory(){super.onLowMemory();limitForPressure(1);}
@@ -1447,7 +1452,7 @@ public final class MainActivity extends Activity {
                     // Retained exact documents and explicit cross-origin user
                     // navigation may still use the live pool in Speed mode.
                     boolean newDocument=!sameDocument(currentUrl,url);
-                    if(speedMode&&"GET".equals(request.getMethod())&&canPark(view)&&newDocument
+                    if(speedMode&&liveBudget>1&&"GET".equals(request.getMethod())&&canPark(view)&&newDocument
                         &&request.hasGesture()&&(hasParkedAddress(id,url)||policy==1)){
                         apply(command("navigate",id,url),true);return true;
                     }
@@ -1521,7 +1526,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(expressSearch!=null&&expressSearch.hasFocus()){root.requestFocus();return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();if(webEngineInitialized)flushCookiesAsync();}
-    @Override protected void onStop(){activityStopped=true;uiHandler.removeCallbacks(memoryTick);if(!isChangingConfigurations())suspendTimers();super.onStop();}
+    @Override protected void onStop(){activityStopped=true;cancelMemorySample();if(!isChangingConfigurations())suspendTimers();super.onStop();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();scheduleMemorySample();updateNav();}
     @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();super.onDestroy();}
 }
