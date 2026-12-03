@@ -461,6 +461,36 @@ public final class GoogleProbe extends Instrumentation{
         energyReport="ROWSER_ENERGY timers_stop_resume=PASS normal="+normal+" light="+light;
         System.out.println(energyReport);
     }
+    private void sameOriginAcceptance()throws Exception{
+        // Isolate navigation performance from the accessibility menu test.
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        String firstUrl=FIXTURE+"nav-probe.html?step=1",secondUrl=FIXTURE+"nav-probe.html?step=2";
+        navigate(firstUrl);awaitValue("location.href",JSONObject.quote(firstUrl));awaitValue("document.readyState","\"complete\"");
+        final WebView first=web;
+        String version=evaluate("window.sharedAssetVersion");
+        if(version==null||!version.matches("[0-9]+"))throw new Exception("Shared asset not loaded: "+version);
+        evaluate("sessionStorage.setItem('nav-probe','preserved');true");
+        runOnMainSync(()->{try{mode.invoke(activity,2);}catch(Exception e){throw new AssertionError(e);}});
+        try{
+            long start=SystemClock.elapsedRealtime();
+            tapElement("document.getElementById('next')");
+            runOnMainSync(()->web=activity.findViewById(0x1020103));
+            if(web!=first)throw new Exception("Same-origin click replaced the renderer");
+            awaitValue("location.href",JSONObject.quote(secondUrl));awaitValue("document.readyState","\"complete\"");
+            long elapsed=SystemClock.elapsedRealtime()-start;
+            awaitValue("sessionStorage.getItem('nav-probe')","\"preserved\"");
+            awaitValue("document.referrer",JSONObject.quote(firstUrl));
+            awaitValue("window.sharedAssetVersion",version);
+            String timing=evaluate("JSON.stringify({navigation:performance.getEntriesByType('navigation')[0]?.domContentLoadedEventEnd,asset:performance.getEntriesByType('resource').find(r=>r.name.endsWith('nav-shared.js'))?.transferSize})");
+            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+            runOnMainSync(()->web=activity.findViewById(0x1020103));
+            if(web!=first)throw new Exception("Same-origin Back replaced renderer");
+            awaitValue("location.href",JSONObject.quote(firstUrl));
+            System.out.println("ROWSER_SAME_ORIGIN_PASS renderer=PASS session=PASS referrer=PASS shared_cache=PASS wait_ms="+elapsed+" timings="+timing);
+        }finally{
+            runOnMainSync(()->{try{mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
+        }
+    }
     private void speedAcceptance()throws Exception{
         tapMenuItem("Производительность");tapText("Скорость — сохранять вкладки и недавние страницы");tapText("Включить");
         String a=FIXTURE+"index.html?live=1",b=FIXTURE+"next.html?live=1";
@@ -712,6 +742,7 @@ public final class GoogleProbe extends Instrumentation{
             awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html?express=ime"));
             System.out.println("ROWSER_EXPRESS_SEARCH_PASS native input button IME launcher branding");
             cacheAcceptance();
+            sameOriginAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

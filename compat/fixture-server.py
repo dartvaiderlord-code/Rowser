@@ -5,8 +5,31 @@ from pathlib import Path
 import threading
 class Handler(SimpleHTTPRequestHandler):
     count=0
+    asset_count=0
     lock=threading.Lock()
     def do_GET(self):
+        path=urlsplit(self.path).path
+        if path == '/nav-probe.html':
+            body=('<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+                  '<title>Rusty navigation</title><link rel="icon" href="data:,">'
+                  '<script src="/nav-shared.js"></script><a id="next" style="display:inline-block;padding:20px" href="/nav-probe.html?step=2">Next page</a>').encode()
+            self.send_response(200)
+            self.send_header('Content-Type','text/html; charset=utf-8')
+            self.send_header('Cache-Control','no-store')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers();self.wfile.write(body)
+            return
+        if path == '/nav-shared.js':
+            with self.lock:
+                Handler.asset_count += 1
+                version = Handler.asset_count
+            body=('window.sharedAssetVersion='+str(version)+';').encode()
+            self.send_response(200)
+            self.send_header('Content-Type','application/javascript')
+            self.send_header('Cache-Control','public, max-age=3600')
+            self.send_header('Content-Length',str(len(body)))
+            self.end_headers();self.wfile.write(body)
+            return
         if urlsplit(self.path).path == '/cache-probe.html':
             with self.lock:
                 Handler.count += 1

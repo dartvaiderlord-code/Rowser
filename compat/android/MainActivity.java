@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     static { System.loadLibrary("rowser_core"); }
     private static native String nativeCommand(String command,int id,String value);
     private static native boolean nativeAllowed(String value);
+    private static native int nativeNavigationPolicy(String current,String target);
     private static native boolean nativeRecent(int operation,String url);
     private static native int nativeLiveBudget(int memoryClass,boolean lowRam);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
@@ -296,7 +297,10 @@ public final class MainActivity extends Activity {
             (u.getEncodedQuery()==null?"":"?"+u.getEncodedQuery())+(u.getEncodedFragment()==null?"":"#"+u.getEncodedFragment());
     }
     private String quickKey(String url){
-        String address=cacheAddress(url);if(address.isEmpty())return null;
+        return quickKeyForAddress(cacheAddress(url));
+    }
+    private String quickKeyForAddress(String address){
+        if(address.isEmpty())return null;
         for(String saved:quickSites)if(address.equals(cacheAddress(saved)))return saved;
         return null;
     }
@@ -328,18 +332,21 @@ public final class MainActivity extends Activity {
         cacheMode(page,WebSettings.LOAD_DEFAULT);
     }
     private void prepareCache(WebView page,String url){
-        normalCache(page);
-        if(allowed(url))knownGet.put(page,url);else knownGet.remove(page);
-        String key=quickKey(url);
-        if(key!=null){cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);return;}
+        // Compute one final cache mode instead of resetting and then changing it
+        // again. Keep the native HTTP cache and its freshness rules for new URLs.
+        cacheKeys.remove(page);recentCacheViews.remove(page);pendingGet.remove(page);
         String address=cacheAddress(url);
-        if(address.isEmpty())return;
-        // Only a previously completed, normally loaded GET qualifies; Rust bounds
-        // the cache window. Cached visits do not renew it. No speculative requests.
+        if(address.isEmpty()){knownGet.remove(page);cacheMode(page,WebSettings.LOAD_DEFAULT);return;}
+        knownGet.put(page,url);
+        String key=quickKeyForAddress(address);
+        if(key!=null){cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);return;}
         if(!memorySaver&&nativeRecent(0,address)){
             cacheKeys.put(page,url);recentCacheViews.add(page);
             cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);
-        }else pendingGet.put(page,address);
+        }else{
+            pendingGet.put(page,address);
+            cacheMode(page,WebSettings.LOAD_DEFAULT);
+        }
     }
     private void reloadFresh(WebView page){
         // Native reload with standard cache validation, rather than carrying the
@@ -864,7 +871,7 @@ public final class MainActivity extends Activity {
                         .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->setPerformanceMode(1)).show();
                 }else if(i==2&&!speedMode){
                     new AlertDialog.Builder(this).setTitle("Скорость")
-                        .setMessage("Хранить до "+liveBudget+" дополнительных живых страниц без ограничения по времени, пока хватает памяти. Возврат сохраняет состояние страницы. Расход ОЗУ может вырасти; при нехватке памяти старые страницы выгружаются.")
+                        .setMessage("Хранить до "+liveBudget+" дополнительных живых страниц без ограничения по времени, пока хватает памяти. Сохранённые документы открываются без перезагрузки. Новые ссылки внутри одного сайта используют текущий WebView для ускорения; возврат зависит от истории Chromium. Расход ОЗУ может вырасти; при нехватке памяти старые страницы выгружаются.")
                         .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->setPerformanceMode(2)).show();
                 }else setPerformanceMode(i);
             }).setNegativeButton("Отмена",null).show();
@@ -931,6 +938,10 @@ public final class MainActivity extends Activity {
         parked.remove(slot);WebView w=slot.view;slot.view=null;
         if(w!=null&&!Objects.equals(slot.url,w.getUrl())){disposePage(w);return null;}
         return w;
+    }
+    private boolean hasParkedAddress(int id,String url){
+        for(LivePage page:parked)if(page.tab==id&&page.view!=null&&url.equals(page.url))return true;
+        return false;
     }
     private WebView takeRecent(int id,String url){
         // Search the entire per-tab live pool, including pages no longer on the
@@ -1157,7 +1168,7 @@ public final class MainActivity extends Activity {
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.48").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.49").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1337,20 +1348,24 @@ public final class MainActivity extends Activity {
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){
                 if(!request.isForMainFrame())return false;
                 String url=request.getUrl().toString();
-                if(!allowed(url))return true;
                 if(views.get(id)!=view)return true; // parked documents cannot replace themselves
+                String currentUrl=view.getUrl();
+                int policy=nativeNavigationPolicy(currentUrl==null?"":currentUrl,url);
+                if(policy==0)return true;
                 if(request.isRedirect()){
                     if("GET".equals(request.getMethod()))knownGet.put(view,url);else knownGet.remove(view);
                 }else if(view==current()){
-                    // Do not rely on HitTestResult: links in modern sites are often
-                    // rendered as buttons or dispatched from JS click handlers.
-                    // Keep redirects and POST native; a new top-level GET is a new
-                    // live document. Same-document/fragment history stays native.
-                    if(speedMode&&"GET".equals(request.getMethod())&&canPark(view)&&!sameDocument(view.getUrl(),url)
-                        &&(request.hasGesture()||view.getProgress()==100)){
+                    // New same-origin links stay in the current renderer. Preserve
+                    // the original Chromium navigation, referrer, sessionStorage,
+                    // request context and in-memory subresource cache.
+                    // Retained exact documents and explicit cross-origin user
+                    // navigation may still use the live pool in Speed mode.
+                    boolean newDocument=!sameDocument(currentUrl,url);
+                    if(speedMode&&"GET".equals(request.getMethod())&&canPark(view)&&newDocument
+                        &&request.hasGesture()&&(hasParkedAddress(id,url)||policy==1)){
                         apply(command("navigate",id,url),true);return true;
                     }
-                    LiveHistory h=liveHistory.get(id);if(h!=null&&!sameDocument(view.getUrl(),url))discardForward(h);
+                    LiveHistory h=liveHistory.get(id);if(h!=null&&newDocument)discardForward(h);
                 }
                 // Keep cache preference only for explicitly selected GET pages.
                 // Redirects may retain it only for the same normalized address.

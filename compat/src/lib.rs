@@ -34,9 +34,20 @@ impl RecentPages {
         }
     }
 }
-pub fn allowed(raw:&str)->bool{
-    raw.len()<=8192&&Url::parse(raw).ok().is_some_and(|u|
+fn validated_url(raw:&str)->Option<Url>{
+    if raw.len()>8192{return None}
+    Url::parse(raw).ok().filter(|u|
         matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
+}
+pub fn allowed(raw:&str)->bool{validated_url(raw).is_some()}
+// 0: reject; 1: other origin; 2: same origin (scheme, host, effective port).
+// No tab-state lock or serialization on the navigation callback.
+fn navigation_policy(current:&str,target:&str)->i32{
+    let Some(to)=validated_url(target)else{return 0};
+    match validated_url(current){
+        Some(from) if from.origin()==to.origin()=>2,
+        _=>1,
+    }
 }
 pub fn target(raw:&str)->Result<String,&'static str>{target_mode(raw,false)}
 fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{target_engine(raw,web_only,0,HOME)}
@@ -191,6 +202,14 @@ mod android{
             Err(_)=>0
         }
     }
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeNavigationPolicy(
+        mut env:JNIEnv<'_>,_:JClass<'_>,current:JString<'_>,target:JString<'_>
+    )->jint{
+        let from:String=match env.get_string(&current){Ok(s)=>s.into(),Err(_)=>return 0};
+        let to:String=match env.get_string(&target){Ok(s)=>s.into(),Err(_)=>return 0};
+        navigation_policy(&from,&to)
+    }
     // The hot navigation-policy path does not acquire the tab-state mutex or serialize JSON.
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeAllowed(
@@ -224,6 +243,18 @@ mod android{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn same_origin_navigation_policy(){
+        let a="https://example.com/a";
+        assert_eq!(navigation_policy(a,"https://EXAMPLE.com:443/b?q=1"),2);
+        assert_eq!(navigation_policy(a,"https://example.com:444/b"),1);
+        assert_eq!(navigation_policy(a,"http://example.com/b"),1);
+        assert_eq!(navigation_policy(a,"https://sub.example.com/b"),1);
+        assert_eq!(navigation_policy(a,"https://example.com.evil.test/b"),1);
+        assert_eq!(navigation_policy(a,"https://user@example.com/b"),0);
+        assert_eq!(navigation_policy(a,"javascript:alert(1)"),0);
+        assert_eq!(navigation_policy("","https://example.com/b"),1);
+        assert_eq!(navigation_policy("http://[::1]:8765/a","http://[::1]:8765/b"),2);
+    }
     #[test] fn live_budget_respects_device_tiers(){
         assert_eq!(live_budget(128,false),6);
         assert_eq!(live_budget(512,true),6);
