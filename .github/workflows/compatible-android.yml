@@ -1,5 +1,5 @@
 name: Rowser Compatible Android
-run-name: Rowser Compatible 0.43 - ${{ github.ref_name }}
+run-name: Rowser Compatible 0.44 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -46,7 +46,7 @@ jobs:
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-compatible-0.43-android-arm64
+          name: rowser-compatible-0.44-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:

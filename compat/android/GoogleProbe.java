@@ -240,21 +240,31 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
-    private void previewAcceptance()throws Exception{
-        navigate(FIXTURE+"scroll.html");awaitValue("document.title","\"Rowser scroll\"");
+    private void cacheAcceptance()throws Exception{
+        String url=FIXTURE+"cache-probe.html?stale";
+        navigate(url);awaitValue("document.title","\"Rowser cache\"");
         awaitValue("document.readyState","\"complete\"");
+        String first=evaluate("document.getElementById('version').textContent");
         tapMenuItem("⚡ Быстрое открытие");tapText("Включить");
-        java.io.File dir=new java.io.File(activity.getCacheDir(),"quick-preview");
-        long deadline=SystemClock.elapsedRealtime()+8000;
-        boolean saved=false;
+        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        navigate(url);awaitValue("document.title","\"Rowser cache\"");
+        awaitValue("document.getElementById('version').textContent",first);
+        int[] mode={-99};runOnMainSync(()->mode[0]=web.getSettings().getCacheMode());
+        if(mode[0]!=android.webkit.WebSettings.LOAD_CACHE_ELSE_NETWORK)throw new Exception("Cache-first mode not applied");
+        tapElement("document.getElementById('action')");awaitValue("document.getElementById('action').textContent","\"clicked\"");
+        // This is a live cached document, not a screenshot. Manual refresh must fetch a new version.
+        tapToolbar(0x1020102);
+        long deadline=SystemClock.elapsedRealtime()+12000;String updated=first;
         while(SystemClock.elapsedRealtime()<deadline){
-            java.io.File[] files=dir.listFiles(f->f.getName().endsWith(".jpg")&&f.length()>0&&f.length()<=512*1024);
-            if(files!=null&&files.length>0){saved=true;break;}
-            SystemClock.sleep(200);
+            SystemClock.sleep(300);
+            try{updated=evaluate("document.getElementById('version').textContent");if(!first.equals(updated)&&updated.matches("\"[0-9]+\""))break;}catch(Exception ignored){}
         }
-        if(!saved)throw new Exception("Quick preview was not saved");
+        if(first.equals(updated)||!updated.matches("\"[0-9]+\""))throw new Exception("Manual refresh did not retrieve a fresh version");
         tapMenuItem("⚡ Отключить быстрое открытие");
-        System.out.println("ROWSER_PREVIEW_PASS local bounded image cache");
+        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        runOnMainSync(()->mode[0]=web.getSettings().getCacheMode());
+        if(mode[0]!=android.webkit.WebSettings.LOAD_DEFAULT)throw new Exception("Cache policy leaked to ordinary page");
+        System.out.println("ROWSER_CACHE_PASS interactive stale HTML, manual refresh, normal navigation");
     }
     private void imageAcceptance()throws Exception{
         navigate(FIXTURE+"images.html");awaitValue("document.title","\"Rowser images\"");
@@ -492,7 +502,6 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.title","\"Rowser next\"");
         tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         chromeAcceptance();
-        previewAcceptance();
         imageAcceptance();
         performanceAcceptance();
         localPassed=true;
@@ -517,9 +526,26 @@ public final class GoogleProbe extends Instrumentation{
             info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
             getUiAutomation().setServiceInfo(info);
             Intent i=new Intent();i.setClassName("org.rowser.compat","org.rowser.compat.MainActivity");i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            android.content.SharedPreferences prefs=getTargetContext().getSharedPreferences("MainActivity",android.content.Context.MODE_PRIVATE);
+            prefs.edit().putInt("startup_mode",2).putBoolean("swipe_reveal",false).putBoolean("reuse_tabs",false).commit();
+            long start=SystemClock.elapsedRealtime();
             activity=startActivitySync(i);waitForIdleSync();
+            awaitVisible(0x102010c);
+            long elapsed=SystemClock.elapsedRealtime()-start;
+            java.lang.reflect.Field initialized=activity.getClass().getDeclaredField("webEngineInitialized");initialized.setAccessible(true);
+            boolean[] cold={false};
+            runOnMainSync(()->{
+                try{cold[0]=!initialized.getBoolean(activity)&&activity.findViewById(0x1020103)==null&&activity.findViewById(0x1020108)==null;}
+                catch(IllegalAccessException e){throw new AssertionError(e);}
+            });
+            if(!cold[0])throw new Exception("Express startup eagerly initialized web engine or find UI");
+            System.out.println("ROWSER_STARTUP_PASS native express only, activity_visible_ms="+elapsed);
+            prefs.edit().putInt("startup_mode",0).apply();
+            navigate(FIXTURE+"next.html");
+            awaitVisible(0x1020103);
             runOnMainSync(()->web=activity.findViewById(0x1020103));
-            if(web==null)throw new Exception("WebView missing");
+            awaitValue("document.title","\"Rowser next\"");
+            cacheAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

@@ -17,7 +17,7 @@ export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 cargo --config "target.$TRIPLE.linker=\"$LINKER\"" build --release --target "$TRIPLE" --lib
 OUT="$PWD/build/$ABI"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/lib/$ABI" "$PWD/dist"
-javac --release 8 -cp "$JAR" -d "$OUT/classes" android/MainActivity.java android/ImageClipboardProvider.java android/ImageFiles.java android/AdBlock.java android/QuickPreview.java
+javac --release 8 -cp "$JAR" -d "$OUT/classes" android/MainActivity.java android/ImageClipboardProvider.java android/ImageFiles.java android/AdBlock.java
 "$BT/d8" --min-api 26 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 "$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml -o "$OUT/unsigned.apk"
 cp "target/$TRIPLE/release/librowser_core.so" "$OUT/lib/$ABI/"

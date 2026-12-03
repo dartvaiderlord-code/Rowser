@@ -27,7 +27,7 @@ header=struct.pack('>IIBBBBB',size,size,8,2,0,0,0)
 pixels=b''.join(b'\0'+bytes(rng.randrange(256) for _ in range(size*3)) for _ in range(size))
 pathlib.Path('fixtures/speed-image.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b''))
 PY
-python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures </dev/null >device-report/fixture-server.log 2>&1 &
+python3 fixture-server.py </dev/null >device-report/fixture-server.log 2>&1 &
 SERVER_PID=$!
 cleanup(){
   kill "$SERVER_PID" 2>/dev/null || true
