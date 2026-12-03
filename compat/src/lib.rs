@@ -54,6 +54,17 @@ fn validated_url(raw:&str)->Option<Url>{
         matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
 }
 pub fn allowed(raw:&str)->bool{validated_url(raw).is_some()}
+fn cache_origin(raw:&str)->Option<String>{
+    validated_url(raw).map(|u|u.origin().ascii_serialization())
+}
+// Site mode 0: automatic, 1: HTTP freshness, 2: recent GET preference.
+// An explicit lightning URL is a separate, deliberate user choice.
+// Ordinary links are native unless the site's policy explicitly opts in.
+fn cache_policy(site:i32,quick:bool,recent:bool,saver:bool,explicit:bool)->i32{
+    if quick {return 2}
+    if saver || site==1 || !recent {return 0}
+    if site==2 || (site==0 && explicit) {1} else {0}
+}
 // 0: reject; 1: other origin; 2: same origin (scheme, host, effective port).
 // No tab-state lock or serialization on the navigation callback.
 fn navigation_policy(current:&str,target:&str)->i32{
@@ -225,6 +236,17 @@ mod android{
         let to:String=match env.get_string(&target){Ok(s)=>s.into(),Err(_)=>return 0};
         navigation_policy(&from,&to)
     }
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeCacheOrigin(
+        mut env:JNIEnv<'_>,_:JClass<'_>,url:JString<'_>
+    )->jstring{
+        let value:String=match env.get_string(&url){Ok(s)=>s.into(),Err(_)=>return ptr::null_mut()};
+        match cache_origin(&value).and_then(|s|env.new_string(s).ok()){Some(s)=>s.into_raw(),None=>ptr::null_mut()}
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeCachePolicy(
+        _:JNIEnv<'_>,_:JClass<'_>,site:jint,quick:jboolean,recent:jboolean,saver:jboolean,explicit:jboolean
+    )->jint {cache_policy(site,quick!=0,recent!=0,saver!=0,explicit!=0)}
     // The hot navigation-policy path does not acquire the tab-state mutex or serialize JSON.
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeAllowed(
@@ -258,6 +280,22 @@ mod android{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test] fn cache_origin_is_exact_and_normalized(){
+        assert_eq!(cache_origin("https://EXAMPLE.com:443/a?q=1#x").as_deref(),Some("https://example.com"));
+        assert_eq!(cache_origin("https://example.com:8443/b").as_deref(),Some("https://example.com:8443"));
+        assert_eq!(cache_origin("http://[::1]:8765/a").as_deref(),Some("http://[::1]:8765"));
+        assert!(cache_origin("https://user@example.com/").is_none());
+        assert!(cache_origin("file:///tmp/x").is_none());
+    }
+    #[test] fn cache_policy_respects_freshness_and_explicit_choice(){
+        assert_eq!(cache_policy(0,false,true,false,true),1);
+        assert_eq!(cache_policy(0,false,true,false,false),0);
+        assert_eq!(cache_policy(1,false,true,false,true),0);
+        assert_eq!(cache_policy(2,false,true,false,false),1);
+        assert_eq!(cache_policy(2,false,false,false,true),0);
+        assert_eq!(cache_policy(2,false,true,true,true),0);
+        assert_eq!(cache_policy(1,true,true,true,false),2);
+    }
     #[test] fn same_origin_navigation_policy(){
         let a="https://example.com/a";
         assert_eq!(navigation_policy(a,"https://EXAMPLE.com:443/b?q=1"),2);

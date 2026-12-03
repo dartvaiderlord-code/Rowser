@@ -154,6 +154,17 @@ public final class GoogleProbe extends Instrumentation{
         }
         throw new Exception("View did not become visible: "+Integer.toHexString(id));
     }
+    private void revealToolbarIfNeeded()throws Exception{
+        boolean[] shown={false};int[] bounds=new int[4];
+        runOnMainSync(()->{View v=activity.findViewById(0x1020107);shown[0]=v!=null&&v.isShown()&&v.getHeight()>0;
+            View page=activity.findViewById(0x1020103);if(page!=null){int[] xy=new int[2];page.getLocationOnScreen(xy);bounds[0]=xy[0];bounds[1]=xy[1];bounds[2]=page.getWidth();bounds[3]=page.getHeight();}
+        });
+        if(!shown[0]&&bounds[2]>100&&bounds[3]>160){
+            int x=bounds[0]+bounds[2]/2,y=bounds[1]+bounds[3]/3;
+            shellCommand("input swipe "+x+" "+y+" "+x+" "+(y+bounds[3]/3)+" 250");
+            SystemClock.sleep(400);
+        }
+    }
     private void tapToolbar(int id)throws Exception{
         awaitVisible(id);
         int[] location=new int[2];boolean[] enabled={false};
@@ -243,7 +254,7 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
-    private String startupReport="",cacheReport="";
+    private String startupReport="",cacheReport="",extraReport="";
     // Use the real native confirmation dialog and its registered positive
     // action, without relying on unreliable accessibility text matching.
     private void setQuickThroughDialog(String url,boolean enabled)throws Exception{
@@ -285,6 +296,25 @@ public final class GoogleProbe extends Instrumentation{
     }
     private String currentVersion()throws Exception{
         return evaluate("document.getElementById('version').textContent");
+    }
+    private void siteCacheAcceptance()throws Exception{
+        java.lang.reflect.Method set=activity.getClass().getDeclaredMethod("setSiteCacheMode",String.class,int.class);set.setAccessible(true);
+        String url=FIXTURE+"cache-probe.html?site-policy";
+        navigate(url);awaitValue("document.title","\"Rowser cache\"");awaitValue("document.readyState","\"complete\"");
+        String before=currentVersion();
+        runOnMainSync(()->{try{set.invoke(activity,url,1);}catch(Exception e){throw new AssertionError(e);}});
+        try{
+            SystemClock.sleep(1200);recreateWebViewThroughExpress(url);
+            awaitValue("document.title","\"Rowser cache\"");awaitValue("document.readyState","\"complete\"");
+            if(before.equals(currentVersion())||currentCacheMode()!=android.webkit.WebSettings.LOAD_DEFAULT)
+                throw new Exception("HTTP site policy served stale recent response");
+            runOnMainSync(()->{try{set.invoke(activity,url,2);}catch(Exception e){throw new AssertionError(e);}});
+            navigate(FIXTURE+"cache-probe.html?site-warm");awaitValue("location.search","\"?site-warm\"");awaitValue("document.readyState","\"complete\"");
+            String warm=currentVersion();
+            SystemClock.sleep(1200);recreateWebViewThroughExpress(FIXTURE+"cache-probe.html?site-warm");
+            awaitValue("location.search","\"?site-warm\"");awaitValue("document.getElementById('version').textContent",warm);
+            extraReport+="ROWSER_SITE_CACHE_PASS http_validation=PASS opt_in_recent=PASS\n";
+        }finally{runOnMainSync(()->{try{set.invoke(activity,url,0);}catch(Exception e){throw new AssertionError(e);}});}
     }
     private void cacheAcceptance()throws Exception{
         String url=FIXTURE+"cache-probe.html?stale";
@@ -446,6 +476,8 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.getElementById('js').textContent","\"ready\"");
         evaluate("window.resumedTick=0;setTimeout(()=>window.resumedTick=1,100);true;");
         awaitValue("window.resumedTick","1");
+        // The app may resume with the chrome hidden. A real upward-page gesture reveals it.
+        revealToolbarIfNeeded();
         tapMenuItem("Показать изображения");awaitValue("document.getElementById('photo').naturalWidth","256");
         awaitValue("document.getElementById('embedded').naturalWidth","16");
         tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Применить");
@@ -496,7 +528,7 @@ public final class GoogleProbe extends Instrumentation{
             mode.invoke(activity,0);web=activity.findViewById(0x1020103);
         }catch(Exception e){throw new AssertionError(e);}});
         awaitValue("location.href",JSONObject.quote(a));awaitScroll(700);
-        System.out.println("ROWSER_SCROLL_PASS back=PASS evicted_tabs=PASS distinct_positions=PASS resident=1");
+        extraReport+="ROWSER_SCROLL_PASS back=PASS evicted_tabs=PASS distinct_positions=PASS resident=1\n";
     }
     private void sameOriginAcceptance()throws Exception{
         // Isolate navigation performance from the accessibility menu test.
@@ -523,7 +555,7 @@ public final class GoogleProbe extends Instrumentation{
             runOnMainSync(()->web=activity.findViewById(0x1020103));
             if(web!=first)throw new Exception("Same-origin Back replaced renderer");
             awaitValue("location.href",JSONObject.quote(firstUrl));
-            System.out.println("ROWSER_SAME_ORIGIN_PASS renderer=PASS session=PASS referrer=PASS shared_cache=PASS wait_ms="+elapsed+" timings="+timing);
+            extraReport+="ROWSER_SAME_ORIGIN_PASS renderer=PASS session=PASS referrer=PASS shared_cache=PASS wait_ms="+elapsed+" timings="+timing+"\n";
         }finally{
             runOnMainSync(()->{try{mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
         }
@@ -555,7 +587,7 @@ public final class GoogleProbe extends Instrumentation{
         if(budget.getInt(activity)!=1)throw new Exception("Budget grew without hysteresis");
         runOnMainSync(()->{try{sample.invoke(activity,4096,128,100,8192,false);}catch(Exception e){throw new AssertionError(e);}});
         if(budget.getInt(activity)!=2||residentViews()!=1)throw new Exception("Budget recovery eagerly loaded pages or failed");
-        System.out.println("ROWSER_SMART_MEMORY_PASS resident_before="+resident+" cap_before="+cap+" resident_after=1 main_pss_kib_before="+before+" main_pss_kib_after="+android.os.Debug.getPss());
+        extraReport+="ROWSER_SMART_MEMORY_PASS resident_before="+resident+" cap_before="+cap+" resident_after=1 main_pss_kib_before="+before+" main_pss_kib_after="+android.os.Debug.getPss()+"\n";
         runOnMainSync(()->{try{mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
     }
     private void speedAcceptance()throws Exception{
@@ -809,6 +841,7 @@ public final class GoogleProbe extends Instrumentation{
             awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html?express=ime"));
             System.out.println("ROWSER_EXPRESS_SEARCH_PASS native input button IME launcher branding");
             cacheAcceptance();
+            siteCacheAcceptance();
             sameOriginAcceptance();
             smartMemoryAcceptance();
             scrollAcceptance();
@@ -827,12 +860,12 @@ public final class GoogleProbe extends Instrumentation{
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+extraReport+energyReport+"\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+extraReport+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){
             String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
-            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+startupReport+"\n"+cacheReport+"\n"+extraReport+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
         }
     }
 }

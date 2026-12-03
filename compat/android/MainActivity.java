@@ -40,6 +40,8 @@ public final class MainActivity extends Activity {
     private static native String nativeCommand(String command,int id,String value);
     private static native boolean nativeAllowed(String value);
     private static native int nativeNavigationPolicy(String current,String target);
+    private static native String nativeCacheOrigin(String url);
+    private static native int nativeCachePolicy(int site,boolean quick,boolean recent,boolean saver,boolean explicit);
     private static native boolean nativeRecent(int operation,String url);
     private static native int nativeMemoryBudget(int mode,int memoryClass,boolean lowRam,int available,int threshold,int pss,int total,boolean low);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
@@ -112,6 +114,9 @@ public final class MainActivity extends Activity {
     private EditText expressSearch;
     private JSONArray shortcuts;
     private final Set<String> quickSites=new LinkedHashSet<>();
+    private final Map<String,Integer> siteCacheModes=new LinkedHashMap<>();
+    private static final int SITE_CACHE_LIMIT=24;
+    private static final String[] SITE_CACHE_NAMES={"Автоматически","Всегда по правилам HTTP","Приоритет недавнего кэша"};
     private final Map<WebView,String> cacheKeys=new IdentityHashMap<>();
     private final Map<WebView,String> pendingGet=new IdentityHashMap<>();
     private final Set<WebView> recentCacheViews=Collections.newSetFromMap(new IdentityHashMap<WebView,Boolean>());
@@ -265,6 +270,7 @@ public final class MainActivity extends Activity {
         for(String url:getPreferences(MODE_PRIVATE).getStringSet("quick_sites",Collections.emptySet())){
             if(quickSites.size()<6&&allowed(url)&&url.length()<=2048)quickSites.add(url);
         }
+        loadSiteCacheModes();
         int mode=getPreferences(MODE_PRIVATE).getInt("performance_mode",getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false)?1:0);
         memorySaver=mode==1;speedMode=mode==2;
         memoryManager=(ActivityManager)getSystemService(ACTIVITY_SERVICE);
@@ -342,22 +348,72 @@ public final class MainActivity extends Activity {
         cacheKeys.remove(page);recentCacheViews.remove(page);pendingGet.remove(page);
         cacheMode(page,WebSettings.LOAD_DEFAULT);
     }
-    private void prepareCache(WebView page,String url){
-        // Compute one final cache mode instead of resetting and then changing it
-        // again. Keep the native HTTP cache and its freshness rules for new URLs.
+    private void loadSiteCacheModes(){
+        for(String row:getPreferences(MODE_PRIVATE).getStringSet("site_cache_modes",Collections.emptySet())){
+            if(siteCacheModes.size()>=SITE_CACHE_LIMIT)break;
+            if(row.length()<3||row.charAt(1)!='|')continue;
+            int mode=row.charAt(0)-'0';String origin=row.substring(2);
+            if((mode==1||mode==2)&&origin.equals(nativeCacheOrigin(origin)))siteCacheModes.put(origin,mode);
+        }
+    }
+    private int siteCacheMode(String url){
+        if(siteCacheModes.isEmpty())return 0;
+        String origin=nativeCacheOrigin(url);
+        Integer mode=siteCacheModes.get(origin);return mode==null?0:mode;
+    }
+    private void setSiteCacheMode(String url,int mode){
+        String origin=nativeCacheOrigin(url);if(origin==null||mode<0||mode>2)return;
+        if(mode==0)siteCacheModes.remove(origin);
+        else{
+            if(!siteCacheModes.containsKey(origin)&&siteCacheModes.size()>=SITE_CACHE_LIMIT){
+                Toast.makeText(this,"Лимит: 24 сайта. Удалите старое правило.",Toast.LENGTH_SHORT).show();return;
+            }
+            siteCacheModes.put(origin,mode);
+        }
+        HashSet<String> rows=new HashSet<>();
+        for(Map.Entry<String,Integer> e:siteCacheModes.entrySet())rows.add(e.getValue()+"|"+e.getKey());
+        getPreferences(MODE_PRIVATE).edit().putStringSet("site_cache_modes",rows).apply();
+        // Cancel a recent override immediately when the user asks for HTTP policy;
+        // the explicit lightning override is a separate setting.
+        if(mode==1)for(WebView w:views.values())if(origin.equals(nativeCacheOrigin(w.getUrl()==null?"":w.getUrl()))&&recentCacheViews.contains(w))normalCache(w);
+    }
+    private void prepareCache(WebView page,String url){prepareCache(page,url,true);}
+    private void prepareCache(WebView page,String url,boolean explicit){
         cacheKeys.remove(page);recentCacheViews.remove(page);pendingGet.remove(page);
         String address=cacheAddress(url);
         if(address.isEmpty()){knownGet.remove(page);cacheMode(page,WebSettings.LOAD_DEFAULT);return;}
         knownGet.put(page,url);
         String key=quickKeyForAddress(address);
-        if(key!=null){cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);return;}
-        if(!memorySaver&&nativeRecent(0,address)){
-            cacheKeys.put(page,url);recentCacheViews.add(page);
-            cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);
-        }else{
-            pendingGet.put(page,address);
-            cacheMode(page,WebSettings.LOAD_DEFAULT);
-        }
+        int site=siteCacheMode(url);
+        // No JNI recent-index lookup on a normal native link or in memory saver.
+        boolean recent=key==null&&!memorySaver&&site!=1&&(site==2||explicit)&&nativeRecent(0,address);
+        int policy=nativeCachePolicy(site,key!=null,recent,memorySaver,explicit);
+        if(policy==2){cacheKeys.put(page,key);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);}
+        else if(policy==1){cacheKeys.put(page,url);recentCacheViews.add(page);cacheMode(page,WebSettings.LOAD_CACHE_ELSE_NETWORK);}
+        else{if(!memorySaver&&site!=1)pendingGet.put(page,address);cacheMode(page,WebSettings.LOAD_DEFAULT);}
+    }
+    private void siteCacheSettings(String url){
+        String origin=nativeCacheOrigin(url==null?"":url);
+        if(origin==null)return;
+        new AlertDialog.Builder(this).setTitle("Кэш сайта: "+origin)
+            .setSingleChoiceItems(SITE_CACHE_NAMES,siteCacheMode(url),(d,i)->{
+                d.dismiss();
+                if(i==2)new AlertDialog.Builder(this).setTitle("Приоритет недавнего кэша")
+                    .setMessage("Для ранее успешно загруженных GET-адресов этого сайта до 90 секунд может использоваться устаревший ответ. Новые адреса загружаются по правилам HTTP. Обновить страницу можно вручную. Режим экономии памяти отключает этот приоритет. Не рекомендуется для банков и личных кабинетов.")
+                    .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,k)->setSiteCacheMode(url,2)).show();
+                else setSiteCacheMode(url,i);
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void siteCacheList(){
+        ArrayList<String> origins=new ArrayList<>(siteCacheModes.keySet());
+        ArrayList<String> labels=new ArrayList<>();
+        String currentUrl=addressUrl;
+        boolean hasCurrent=nativeCacheOrigin(currentUrl)!=null;
+        if(hasCurrent)labels.add("Текущий сайт");
+        for(String origin:origins)labels.add(origin+" · "+SITE_CACHE_NAMES[siteCacheModes.get(origin)]);
+        if(labels.isEmpty()){new AlertDialog.Builder(this).setTitle("Кэш отдельных сайтов").setMessage("Откройте сайт, чтобы настроить правила его кэширования.").setPositiveButton("OK",null).show();return;}
+        new AlertDialog.Builder(this).setTitle("Кэш отдельных сайтов").setItems(labels.toArray(new String[0]),(d,i)->siteCacheSettings(hasCurrent&&i==0?currentUrl:origins.get(i-(hasCurrent?1:0))))
+            .setNegativeButton("Закрыть",null).show();
     }
     private void reloadFresh(WebView page){
         // Native reload with standard cache validation, rather than carrying the
@@ -1243,7 +1299,7 @@ public final class MainActivity extends Activity {
     }
     private void cacheSettings(){
         new AlertDialog.Builder(this).setTitle("Кэш и данные сайтов")
-            .setMessage("В режиме «Скорость» недавние документы также остаются в ОЗУ. Очистка кэша освобождает эти документы. HTTP-кэш сохраняется между запусками автоматически. В быстром режиме недавние GET-страницы используют кэш до 90 секунд после обычной загрузки (данные могут быть устаревшими). Для страниц с ⚡ используется приоритет кеша без автоматического обновления. Если ресурса нет, он загружается из сети. Кэш не гарантирует работу YouTube без интернета.")
+            .setMessage("HTTP-кэш Chromium автоматически сохраняет ресурсы на диске и соблюдает правила HTTP. При повторном явном открытии недавних GET-адресов действует приоритет кэша до 90 секунд, если не выбран режим HTTP для сайта. Настройте исключения в разделе «Кэш отдельных сайтов». Явно отмеченные ⚡ страницы имеют отдельный приоритет, даже в режиме экономии памяти. Ручное обновление всегда возвращает стандартные правила HTTP. Очистка кэша освобождает сохранённые живые документы. Кэш не гарантирует офлайн-доступ.")
             .setPositiveButton("Закрыть",null)
             .setNeutralButton("Очистить кэш",(d,i)->new AlertDialog.Builder(this).setMessage("Очистить HTTP-кэш? Cookies и история сохранятся.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(x,j)->{clearHttpCache();}).show())
             .setNegativeButton("Cookies и кэш",(d,i)->clearSiteData()).show();
@@ -1253,7 +1309,7 @@ public final class MainActivity extends Activity {
             .setPositiveButton("Удалить",(x,y)->{ensureWebEngine();CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());clearHttpCache();}).show();
     }
     private void settings(){
-        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память"};
+        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память","Кэш отдельных сайтов","Диагностика загрузки"};
         new AlertDialog.Builder(this).setTitle("Настройки").setItems(names,(d,i)->{
             switch(i){
                 case 0:homeSettings();break;
@@ -1268,7 +1324,9 @@ public final class MainActivity extends Activity {
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
                 case 12:memorySettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.51").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 13:siteCacheList();break;
+                case 14:loadingDiagnostics();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.52").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1424,6 +1482,19 @@ public final class MainActivity extends Activity {
         ((PageView)page).preparePosition(url,restore);
         prepareCache(page,url);page.loadUrl(url);
     }
+    private void loadingDiagnostics(){
+        WebView page=current();
+        if(page==null){new AlertDialog.Builder(this).setTitle("Диагностика загрузки").setMessage("Откройте веб-страницу для измерения.").setPositiveButton("OK",null).show();return;}
+        PageView tracked=(PageView)page;
+        TextView stats=label(tracked.timingDescription(),15,INK);stats.setPadding(dp(20),dp(12),dp(20),dp(12));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Диагностика загрузки").setView(stats).setPositiveButton("Закрыть",null).create();dialog.show();
+        final long started=tracked.navigationStarted;final String url=page.getUrl();
+        // Web timing query is user-initiated only, never injected continuously.
+        page.evaluateJavascript("(function(){var n=performance.getEntriesByType('navigation')[0];if(!n)return null;return [Math.round(n.responseStart),Math.round(n.domContentLoadedEventEnd),Math.round(n.loadEventEnd),Math.round(n.transferSize)];})()",result->{
+            if(destroyed||!dialog.isShowing()||current()!=page||started!=tracked.navigationStarted||!Objects.equals(url,page.getUrl()))return;
+            try{JSONArray a=new JSONArray(result);stats.setText(tracked.timingDescription()+"\n\nNavigation Timing:\nПервый байт: "+a.getLong(0)+" мс\nDOM готов: "+a.getLong(1)+" мс\nСобытие load: "+a.getLong(2)+" мс\nПередано для HTML: "+a.getLong(3)+" байт");}catch(JSONException ignored){}
+        });
+    }
     private void navigateNativeHistory(WebView page,int direction){
         WebBackForwardList history=page.copyBackForwardList();
         int index=history.getCurrentIndex()+direction;
@@ -1441,6 +1512,12 @@ public final class MainActivity extends Activity {
         ScrollMemory.Point requestedPosition;
         boolean positionLoading,historyAwaitingStart;
         int savedX,savedY,positionGeneration;
+        long navigationStarted,firstVisibleMs=-1,finishedMs=-1;
+        String navigationUrl;
+        void timingStart(String url){navigationStarted=android.os.SystemClock.elapsedRealtime();navigationUrl=url;firstVisibleMs=-1;finishedMs=-1;}
+        void timingVisible(String url){if(navigationStarted>0&&firstVisibleMs<0&&Objects.equals(navigationUrl,url))firstVisibleMs=android.os.SystemClock.elapsedRealtime()-navigationStarted;}
+        void timingFinished(String url){if(navigationStarted>0&&finishedMs<0&&Objects.equals(navigationUrl,url))finishedMs=android.os.SystemClock.elapsedRealtime()-navigationStarted;}
+        String timingDescription(){return "От начала навигации WebView:\nНовый документ видим: "+(firstVisibleMs<0?"—":firstVisibleMs+" мс")+"\nЗагрузка завершена: "+(finishedMs<0?"—":finishedMs+" мс")+"\n\nЭто время последней загрузки, а не время повторного показа живой страницы.";}
         Runnable positionRetry;
         PageView(int tabId){super(MainActivity.this);this.tabId=tabId;}
         void savePosition(){
@@ -1592,14 +1669,14 @@ public final class MainActivity extends Activity {
                     // Native in-site navigation retains Chromium HTTP freshness and
                     // request context. Cache-first is only for explicit quick sites
                     // or reconstruction, not ordinary links to a previous URL.
-                    if(quickKey(url)!=null)prepareCache(view,url);
-                    else {normalCache(view);knownGet.put(view,url);String key=cacheAddress(url);if(!key.isEmpty())pendingGet.put(view,key);}
+                    prepareCache(view,url,false);
                 }
                 else {normalCache(view);knownGet.remove(view);}
                 return false;
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
                 if(views.get(id)!=view)return;
+                ((PageView)view).timingStart(url);
                 ((PageView)view).positionStarted(url);
                 if(!Objects.equals(url,knownGet.get(view)))knownGet.remove(view);
                 String key=cacheKeys.get(view);
@@ -1607,6 +1684,7 @@ public final class MainActivity extends Activity {
                 if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
                 if(findTarget==view)closeFind(false);pageChanged(id,url);
             }
+            @Override public void onPageCommitVisible(WebView view,String url){if(views.get(id)==view)((PageView)view).timingVisible(url);}
             @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view){((PageView)view).positionHistory(url);pageChanged(id,url);}}
             @Override public void onPageFinished(WebView view,String url){
                 if(views.get(id)!=view)return;pageChanged(id,url);
@@ -1615,6 +1693,7 @@ public final class MainActivity extends Activity {
                     if(!memorySaver&&pending!=null&&pending.equals(cacheAddress(url)))nativeRecent(1,pending);
                     if(recentCacheViews.contains(view))normalCache(view);
                     if(loadingInBackground.remove(view)&&view!=current())view.onPause();
+                    ((PageView)view).timingFinished(url);
                     ((PageView)view).positionFinished(url);
                     rememberPage(view,url);
                 }
