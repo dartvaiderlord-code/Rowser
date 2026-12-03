@@ -48,7 +48,7 @@ public final class MainActivity extends Activity {
     private int active=0;
     private static final int PAPER=0xfffafbfc, INK=0xff18232f, MUTED=0xff64748b, FIELD=0xffedf1f5, ACCENT=0xff186b91;
     private LinearLayout toolbar;
-    private ChromeButton back,go,tabCount,overflow;
+    private ChromeButton home,go,tabCount,overflow;
     private String addressUrl="";
     private boolean changingFocus=false;
     private int shownCount=0;
@@ -160,7 +160,7 @@ public final class MainActivity extends Activity {
             pen.setStrokeWidth(1.8f);pen.setStrokeCap(Paint.Cap.ROUND);pen.setStrokeJoin(Paint.Join.ROUND);
             path.reset();
             switch(glyph){
-                case "back":path.moveTo(14.5f,5.5f);path.lineTo(8,12);path.lineTo(14.5f,18.5f);c.drawPath(path,pen);break;
+                case "home":path.moveTo(3,11);path.lineTo(12,3.5f);path.lineTo(21,11);path.moveTo(5.5f,9);path.lineTo(5.5f,20);path.lineTo(10,20);path.lineTo(10,14);path.lineTo(14,14);path.lineTo(14,20);path.lineTo(18.5f,20);path.lineTo(18.5f,9);c.drawPath(path,pen);break;
                 case "go":c.drawLine(4,12,19,12,pen);path.moveTo(13,6);path.lineTo(19,12);path.lineTo(13,18);c.drawPath(path,pen);break;
                 case "reload":c.drawArc(4,4,20,20,40,295,false,pen);path.moveTo(19,3.8f);path.lineTo(19.6f,10);path.lineTo(13.5f,9.7f);c.drawPath(path,pen);break;
                 case "tabs":c.drawRoundRect(4,4,20,20,4,4,pen);pen.setStyle(Paint.Style.FILL);pen.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));pen.setTextSize(11);pen.setTextAlign(Paint.Align.CENTER);c.drawText(Integer.toString(count),12,16,pen);break;
@@ -200,9 +200,9 @@ public final class MainActivity extends Activity {
         chromeLayer.setClickable(true);
         root.setFocusableInTouchMode(true);
         toolbar=new LinearLayout(this);toolbar.setGravity(Gravity.CENTER_VERTICAL);toolbar.setPadding(dp(4),0,dp(4),0);
-        back=icon("back","Назад",()->navigateBack());
-        back.setId(0x1020104);
-        toolbar.addView(back,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        home=icon("home","Главная",()->apply(command(reuseTabs?"home_reuse":"home",active,""),true));
+        home.setId(0x1020104);
+        toolbar.addView(home,new LinearLayout.LayoutParams(dp(48),dp(48)));
         LinearLayout field=new LinearLayout(this);field.setOrientation(LinearLayout.HORIZONTAL);field.setGravity(Gravity.CENTER_VERTICAL);field.setBackground(shape(FIELD,24));
         address=new EditText(this);address.setId(0x1020101);address.setSingleLine(true);address.setTextSize(15);
         address.setTextColor(INK);address.setHintTextColor(MUTED);address.setHint("Поиск или адрес");
@@ -887,7 +887,7 @@ public final class MainActivity extends Activity {
         return Uri.parse(a).buildUpon().fragment(null).build().equals(Uri.parse(b).buildUpon().fragment(null).build());
     }
     private boolean canPark(WebView w){
-        return w!=null&&w.getProgress()==100&&allowed(w.getUrl())&&Objects.equals(w.getUrl(),knownGet.get(w));
+        return w!=null&&allowed(w.getUrl());
     }
     private void disposePage(WebView w){
         cacheKeys.remove(w);pendingGet.remove(w);recentCacheViews.remove(w);loadingInBackground.remove(w);knownGet.remove(w);
@@ -901,14 +901,17 @@ public final class MainActivity extends Activity {
     private void evictParked(int limit){
         while(parked.size()>limit)evictSlot(parked.iterator().next());
     }
-    private void clearSlots(ArrayDeque<LivePage> slots){while(!slots.isEmpty())evictSlot(slots.removeFirst());}
+    // Navigation history and the live document pool are independent. Discarding
+    // a forward branch must not destroy a still-recent document.
+    private void discardForward(LiveHistory h){h.forward.clear();}
     private void forgetHistory(int id){
-        LiveHistory h=liveHistory.remove(id);if(h!=null){clearSlots(h.back);clearSlots(h.forward);}
+        liveHistory.remove(id);
+        for(LivePage page:new ArrayList<>(parked))if(page.tab==id)evictSlot(page);
     }
     private void pushSlot(ArrayDeque<LivePage> stack,LivePage slot){
         if(slot==null)return;
         stack.addLast(slot);
-        if(stack.size()>32)evictSlot(stack.removeFirst());
+        if(stack.size()>120)stack.removeFirst();
         evictParked(speedMode?liveBudget:0);
     }
     private LivePage detachCurrent(int id){
@@ -926,17 +929,18 @@ public final class MainActivity extends Activity {
     }
     private WebView takeView(LivePage slot){
         parked.remove(slot);WebView w=slot.view;slot.view=null;
-        if(w!=null&&(w.getProgress()!=100||!Objects.equals(slot.url,w.getUrl()))){disposePage(w);return null;}
+        if(w!=null&&!Objects.equals(slot.url,w.getUrl())){disposePage(w);return null;}
         return w;
     }
     private WebView takeRecent(int id,String url){
-        LiveHistory h=liveHistory.get(id);if(h==null)return null;
-        // The old history position retains its URL even when its live view is reused.
-        for(Iterator<LivePage> it=h.back.descendingIterator();it.hasNext();){
-            LivePage p=it.next();if(p.view!=null&&url.equals(p.url))return takeView(p);
-        }
-        for(Iterator<LivePage> it=h.forward.descendingIterator();it.hasNext();){
-            LivePage p=it.next();if(p.view!=null&&url.equals(p.url))return takeView(p);
+        // Search the entire per-tab live pool, including pages no longer on the
+        // forward stack. Most recent first; never transfer a WebView across tab owners.
+        ArrayList<LivePage> candidates=new ArrayList<>(parked);
+        for(int i=candidates.size()-1;i>=0;i--){
+            LivePage p=candidates.get(i);
+            if(p.tab==id&&url.equals(p.url)&&p.view!=null){
+                WebView w=takeView(p);if(w!=null)return w;
+            }
         }
         return null;
     }
@@ -954,6 +958,7 @@ public final class MainActivity extends Activity {
         LivePage target=source.removeLast();
         exitVideo();closeFind(false);
         WebView restored=takeView(target);
+        if(restored==null&&speedMode)restored=takeRecent(active,target.url);
         pushSlot(dest,detachCurrent(active));
         fromExpress.remove(active);
         if(EXPRESS.equals(target.url)){
@@ -970,18 +975,18 @@ public final class MainActivity extends Activity {
     private boolean startLiveNavigation(int id,String target,boolean wasExpress){
         LiveHistory old=liveHistory.get(id);WebView w=views.get(id);
         if(!speedMode){
-            if(old!=null)clearSlots(old.forward);
+            if(old!=null)discardForward(old);
             return false;
         }
-        if(w!=null&&(!canPark(w)||w.canGoForward()||sameDocument(w.getUrl(),target))){
-            if(old!=null&&!Objects.equals(w.getUrl(),target))clearSlots(old.forward);
+        if(w!=null&&(!canPark(w)||sameDocument(w.getUrl(),target))){
+            if(old!=null&&!Objects.equals(w.getUrl(),target))discardForward(old);
             return false;
         }
         if(w==null&&!wasExpress)return false;
         if(wasExpress&&EXPRESS.equals(target))return false;
         LiveHistory h=liveHistory(id);
         WebView reused=takeRecent(id,target);
-        clearSlots(h.forward);
+        discardForward(h);
         pushSlot(h.back,detachCurrent(id));
         fromExpress.remove(id);
         if(reused!=null)installLive(id,reused);
@@ -1152,7 +1157,7 @@ public final class MainActivity extends Activity {
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.47").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.48").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1163,6 +1168,7 @@ public final class MainActivity extends Activity {
         WebView w=current();
         menu.add(0,1,0,"Вперёд").setEnabled((w!=null&&w.canGoForward())||hasLive(true));
         menu.add(0,2,0,"Главная");
+        menu.add(0,24,0,"Назад").setEnabled((w!=null&&(w.canGoBack()||fromExpress.contains(active)))||hasLive(false));
         menu.add(0,3,1,"Новая вкладка");
         menu.add(0,4,7,"Копировать адрес").setEnabled(!addressUrl.isEmpty());
         menu.add(0,8,8,"Вставить и перейти");
@@ -1181,6 +1187,7 @@ public final class MainActivity extends Activity {
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward()){normalCache(current());current().goForward();}else restoreLive(true);break;
                 case 2:apply(command(reuseTabs?"home_reuse":"home",active,""),true);break;
+                case 24:navigateBack();break;
                 case 3:apply(command("new",0,""),true);break;
                 case 4:copyLink(addressUrl);break;
                 case 8:pasteAndGo();break;
@@ -1261,7 +1268,7 @@ public final class MainActivity extends Activity {
             if(allowed(target)){
                 showAddress(target);
                 // Reuse a live document if the exact address is already open.
-                if(created||(!speedMode&&!liveNavigation&&!reuseTabs)||!target.equals(selected.getUrl())||selected.getProgress()<100){prepareCache(selected,target);selected.loadUrl(target);}
+                if(created||(!speedMode&&!liveNavigation&&!reuseTabs)||!target.equals(selected.getUrl())||(!speedMode&&selected.getProgress()<100)){prepareCache(selected,target);selected.loadUrl(target);}
                 selected.requestFocus();
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
@@ -1277,7 +1284,8 @@ public final class MainActivity extends Activity {
         // Keep the active page intact. On severe pressure, retain background tab metadata
         // in Rust and restore the URL when selected. In-page state/history may be lost.
         if(speedMode){
-            if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE)evictParked(0);
+            if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)evictParked(0);
+            else if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW||level>=android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE)evictParked(Math.min(parked.size(),Math.max(2,liveBudget/2)));
             if(level!=android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL&&level<android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE)return;
         }
         if(level==android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
@@ -1287,8 +1295,7 @@ public final class MainActivity extends Activity {
     }
     @Override public void onLowMemory(){super.onLowMemory();evictParked(0);for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);}
     private void updateNav(){
-        WebView w=current();boolean canBack=(w!=null&&(w.canGoBack()||fromExpress.contains(active)))||hasLive(false);
-        if(back.isEnabled()!=canBack)back.setEnabled(canBack);
+        WebView w=current();
         updateProgress(w==null?100:w.getProgress());
     }
     private void updateProgress(int n){
@@ -1334,14 +1341,16 @@ public final class MainActivity extends Activity {
                 if(views.get(id)!=view)return true; // parked documents cannot replace themselves
                 if(request.isRedirect()){
                     if("GET".equals(request.getMethod()))knownGet.put(view,url);else knownGet.remove(view);
-                }else if(request.hasGesture()&&view==current()){
-                    WebView.HitTestResult hit=view.getHitTestResult();
-                    boolean anchor=hit!=null&&(hit.getType()==WebView.HitTestResult.SRC_ANCHOR_TYPE||hit.getType()==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE);
-                    // Leave POST, scripts, same-document changes and native forward branches to Chromium.
-                    if(speedMode&&anchor&&"GET".equals(request.getMethod())&&canPark(view)&&!view.canGoForward()&&!sameDocument(view.getUrl(),url)){
+                }else if(view==current()){
+                    // Do not rely on HitTestResult: links in modern sites are often
+                    // rendered as buttons or dispatched from JS click handlers.
+                    // Keep redirects and POST native; a new top-level GET is a new
+                    // live document. Same-document/fragment history stays native.
+                    if(speedMode&&"GET".equals(request.getMethod())&&canPark(view)&&!sameDocument(view.getUrl(),url)
+                        &&(request.hasGesture()||view.getProgress()==100)){
                         apply(command("navigate",id,url),true);return true;
                     }
-                    LiveHistory h=liveHistory.get(id);if(h!=null&&!sameDocument(view.getUrl(),url))clearSlots(h.forward);
+                    LiveHistory h=liveHistory.get(id);if(h!=null&&!sameDocument(view.getUrl(),url))discardForward(h);
                 }
                 // Keep cache preference only for explicitly selected GET pages.
                 // Redirects may retain it only for the same normalized address.

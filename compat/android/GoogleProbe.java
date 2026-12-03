@@ -405,9 +405,9 @@ public final class GoogleProbe extends Instrumentation{
     }
     private void settingsAcceptance()throws Exception{
         tapMenuItem("Стартовая страница");tapText("Экспресс-панель");
-        tapMenuItem("Главная");awaitVisible(0x102010c);
+        tapToolbar(0x1020104);awaitVisible(0x102010c);
         tapMenuItem("Стартовая страница");tapText("Google");
-        tapMenuItem("Главная");awaitVisible(0x1020103);
+        tapToolbar(0x1020104);awaitVisible(0x1020103);
         runOnMainSync(()->web=activity.findViewById(0x1020103));
         tapMenuItem("Поисковик по умолчанию");tapText("DuckDuckGo");
         // Verify preferences through the actual activity, without a public search dependency.
@@ -461,7 +461,7 @@ public final class GoogleProbe extends Instrumentation{
         final WebView second=web;
         if(first==second)throw new Exception("Speed mode did not park first document");
         evaluate("window.rowserLive='second';true");
-        tapToolbar(0x1020104);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();runOnMainSync(()->web=activity.findViewById(0x1020103));
         if(web!=first)throw new Exception("Back did not restore live WebView");
         awaitValue("window.rowserLive","\"preserved\"");awaitValue("document.getElementById('q').value","\"live form\"");
         tapMenuItem("Вперёд");runOnMainSync(()->web=activity.findViewById(0x1020103));
@@ -469,6 +469,25 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("window.rowserLive","\"second\"");
         navigate(a);runOnMainSync(()->web=activity.findViewById(0x1020103));
         if(web!=first)throw new Exception("Recent address did not reuse live document");
+        awaitValue("window.rowserLive","\"preserved\"");
+        // Back twice through duplicate history entries must find the same resident page.
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=second)throw new Exception("Back after recent reuse replaced second page");
+        awaitValue("window.rowserLive","\"second\"");
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=first)throw new Exception("Duplicate history did not reuse live page");
+        awaitValue("window.rowserLive","\"preserved\"");
+        // Navigating a different branch must retain the old forward document.
+        String c=FIXTURE+"next.html?live=branch";
+        navigate(c);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.href",JSONObject.quote(c));
+        navigate(b);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=second)throw new Exception("Discarded forward branch evicted live page");
+        awaitValue("window.rowserLive","\"second\"");
+        navigate(a);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        if(web!=first)throw new Exception("Recent page was not retained");
         awaitValue("window.rowserLive","\"preserved\"");
         tapMenuItem("Производительность");tapText("Быстрый режим — сохранять загруженные вкладки");
         runOnMainSync(()->{if(activity.findViewById(0x1020103)!=first)throw new AssertionError("Mode switch replaced current document");});
@@ -537,13 +556,13 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.title","\"Rowser next\"");
         awaitValue("document.readyState","\"complete\"");
         System.out.println("ROWSER_HISTORY before back "+history());
-        tapToolbar(0x1020104);
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
         awaitValue("document.title","\"Rowser fixture\"");
         tapMenuItem("Вперёд");
         awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
-        tapToolbar(0x1020104);
+        sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
         awaitValue("document.title","\"Rowser fixture\"");
         awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");

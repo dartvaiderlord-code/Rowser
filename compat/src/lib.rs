@@ -7,10 +7,10 @@ fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
 const MAX_TABS:usize=6;
 // Additional live documents, not tabs. Bound Java/native renderer memory by device tier.
 fn live_budget(memory_class:i32,low_ram:bool)->i32 {
-    if low_ram || memory_class<192 { 3 }
-    else if memory_class<256 { 6 }
-    else if memory_class<512 { 10 }
-    else { 16 }
+    if low_ram || memory_class<192 { 6 }
+    else if memory_class<256 { 12 }
+    else if memory_class<512 { 18 }
+    else { 24 }
 }
 // Session-only bounded recent GET index. Chromium owns actual response storage.
 #[derive(Default)]
@@ -225,11 +225,11 @@ mod android{
 mod tests{
     use super::*;
     #[test] fn live_budget_respects_device_tiers(){
-        assert_eq!(live_budget(128,false),3);
-        assert_eq!(live_budget(512,true),3);
-        assert_eq!(live_budget(192,false),6);
-        assert_eq!(live_budget(256,false),10);
-        assert_eq!(live_budget(512,false),16);
+        assert_eq!(live_budget(128,false),6);
+        assert_eq!(live_budget(512,true),6);
+        assert_eq!(live_budget(192,false),12);
+        assert_eq!(live_budget(256,false),18);
+        assert_eq!(live_budget(512,false),24);
     }
     #[test] fn recent_cache_is_bounded_and_does_not_extend_on_read(){
         let mut r=RecentPages::default();let now=std::time::Instant::now();
