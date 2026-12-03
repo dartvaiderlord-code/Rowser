@@ -75,7 +75,12 @@ public final class MainActivity extends Activity {
     private WebView videoOwner;
     private JSONArray bookmarks=new JSONArray(),historyEntries=new JSONArray();
     private boolean savePending=false,sessionDirty=false,historyDirty=false,bookmarksDirty=false;
-    private boolean memorySaver=false;
+    private boolean memorySaver=false,batterySaver=false,lightLoading=false;
+    private static boolean timersSuspended=false;
+    private boolean activityStopped=false,bookmarksLoaded=false,historyLoaded=false;
+    private static final java.util.concurrent.atomic.AtomicBoolean cookieFlushQueued=new java.util.concurrent.atomic.AtomicBoolean();
+    private static final java.util.concurrent.ThreadPoolExecutor cookieWorker=
+        new java.util.concurrent.ThreadPoolExecutor(0,1,15,java.util.concurrent.TimeUnit.SECONDS,new java.util.concurrent.LinkedBlockingQueue<Runnable>(1));
     private final Runnable saveTask=()->{savePending=false;saveLocal();};
     private static final int BOOKMARK_LIMIT=100,HISTORY_LIMIT=120;
     private JSONObject command(String name,int id,String value){
@@ -208,7 +213,10 @@ public final class MainActivity extends Activity {
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
         memorySaver=getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false);
-        bookmarks=readEntries("bookmarks",BOOKMARK_LIMIT);historyEntries=readEntries("history",HISTORY_LIMIT);
+        batterySaver=getPreferences(MODE_PRIVATE).getBoolean("battery_saver",false);
+        lightLoading=getPreferences(MODE_PRIVATE).getBoolean("light_loading",false);
+        // Defer reading and validating the saved library until first use.
+        // The active page can start navigating without parsing up to 220 records.
         CookieManager.getInstance().setAcceptCookie(true);
         apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
     }
@@ -293,6 +301,12 @@ public final class MainActivity extends Activity {
         }
         return handled;
     }
+    private void ensureBookmarks(){
+        if(!bookmarksLoaded){bookmarks=readEntries("bookmarks",BOOKMARK_LIMIT);bookmarksLoaded=true;}
+    }
+    private void ensureHistory(){
+        if(!historyLoaded){historyEntries=readEntries("history",HISTORY_LIMIT);historyLoaded=true;}
+    }
     private JSONArray readEntries(String key,int max){
         JSONArray result=new JSONArray();
         try{
@@ -342,7 +356,7 @@ public final class MainActivity extends Activity {
     }
     private void rememberPage(WebView page,String url){
         if(!allowed(url)||url.length()>2048)return;
-        String title=page.getTitle();
+        ensureHistory();String title=page.getTitle();
         JSONObject first=historyEntries.optJSONObject(0);
         // onPageFinished may fire repeatedly for the same document. Don't rebuild
         // the entire history or write preferences for identical notifications.
@@ -351,13 +365,14 @@ public final class MainActivity extends Activity {
         historyEntries=prepend(historyEntries,entry(url,title),HISTORY_LIMIT);historyChanged();
     }
     private void toggleBookmark(){
-        if(!allowed(addressUrl)||addressUrl.length()>2048)return;
+        ensureBookmarks();if(!allowed(addressUrl)||addressUrl.length()>2048)return;
         int old=entryIndex(bookmarks,addressUrl);
         if(old>=0){bookmarks.remove(old);Toast.makeText(this,"Закладка удалена",Toast.LENGTH_SHORT).show();}
         else{bookmarks=prepend(bookmarks,entry(addressUrl,current()==null?"":current().getTitle()),BOOKMARK_LIMIT);Toast.makeText(this,"Закладка сохранена",Toast.LENGTH_SHORT).show();}
         bookmarksChanged();
     }
     private void showLibrary(boolean stars){
+        if(stars)ensureBookmarks();else ensureHistory();
         JSONArray entries=stars?bookmarks:historyEntries;
         String[] items=new String[entries.length()];
         for(int i=0;i<items.length;i++){
@@ -594,7 +609,54 @@ public final class MainActivity extends Activity {
         // Never evict the current page; saved Rust tab metadata remains intact.
         for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);
     }
+    private WebView timerAnchor(){
+        WebView w=current();return w!=null?w:views.isEmpty()?null:views.values().iterator().next();
+    }
+    private void suspendTimers(){
+        WebView w=timerAnchor();
+        if(batterySaver&&activityStopped&&!timersSuspended&&w!=null){
+            w.pauseTimers();timersSuspended=true;
+        }
+    }
+    private void resumeTimers(){
+        WebView w=timerAnchor();
+        if(timersSuspended&&w!=null){w.resumeTimers();timersSuspended=false;}
+    }
+    private void setBatterySaver(boolean enabled){
+        batterySaver=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("battery_saver",enabled).apply();
+        if(enabled)suspendTimers();else resumeTimers();
+    }
+    private void setLightLoading(boolean enabled){
+        lightLoading=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("light_loading",enabled).apply();
+        // Keep JS, CSS, fonts, TLS, cache validation and local images enabled.
+        // WebView resumes outstanding network-image loads when unblocked.
+        for(WebView w:views.values())w.getSettings().setBlockNetworkImage(enabled);
+        Toast.makeText(this,enabled?"Сетевые изображения отключены для следующих загрузок":"Загрузка изображений включена",Toast.LENGTH_SHORT).show();
+    }
+    private static void flushCookiesAsync(){
+        if(!cookieFlushQueued.compareAndSet(false,true))return;
+        try{
+            cookieWorker.execute(()->{
+                cookieFlushQueued.set(false);
+                try{CookieManager.getInstance().flush();}
+                catch(RuntimeException e){android.util.Log.w("Rowser","Cookie flush failed",e);}
+            });
+        }catch(java.util.concurrent.RejectedExecutionException e){cookieFlushQueued.set(false);}
+    }
+    private void energySettings(){
+        final boolean[] choices={batterySaver,lightLoading};
+        new AlertDialog.Builder(this).setTitle("Аккумулятор и загрузка")
+            .setMultiChoiceItems(new String[]{"Экономия аккумулятора в фоне","Ускоренная загрузка без сетевых картинок"},choices,(d,i,checked)->choices[i]=checked)
+            .setPositiveButton("Применить",(d,i)->{
+                if(choices[0]&&!batterySaver){
+                    new AlertDialog.Builder(this).setTitle("Экономия аккумулятора")
+                        .setMessage("При сворачивании браузера таймеры всех сайтов будут приостановлены. Фоновые веб-приложения и воспроизведение могут работать иначе. При возвращении таймеры возобновятся.")
+                        .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->{setBatterySaver(true);setLightLoading(choices[1]);}).show();
+                }else{setBatterySaver(choices[0]);setLightLoading(choices[1]);}
+            }).setNegativeButton("Отмена",null).show();
+    }
     private void menu(){
+        ensureBookmarks();
         PopupMenu popup=new PopupMenu(this,overflow);
         Menu menu=popup.getMenu();
         WebView w=current();
@@ -614,7 +676,9 @@ public final class MainActivity extends Activity {
         menu.add(0,15,6,"Загрузки");
         menu.add(0,16,13,"Адресная строка");
         menu.add(0,17,14,"Производительность");
-        menu.add(0,7,16,"О браузере");
+        menu.add(0,18,15,"Аккумулятор и загрузка");
+        if(lightLoading)menu.add(0,19,1,"Показать изображения");
+        menu.add(0,7,17,"О браузере");
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
@@ -622,7 +686,7 @@ public final class MainActivity extends Activity {
                 case 3:apply(command("new",0,""),true);break;
                 case 4:copyLink(addressUrl);break;
                 case 5:webOnly=!webOnly;getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
-                case 6:new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->CookieManager.getInstance().flush());for(WebView view:views.values())view.clearCache(true);}).show();break;
+                case 6:new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());for(WebView view:views.values())view.clearCache(true);}).show();break;
                 case 8:pasteAndGo();break;
                 case 9:shareLink(addressUrl);break;
                 case 10:openFind();break;
@@ -633,7 +697,9 @@ public final class MainActivity extends Activity {
                 case 15:showDownloads();break;
                 case 16:panelSettings();break;
                 case 17:performanceSettings();break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.39").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 18:energySettings();break;
+                case 19:setLightLoading(false);break;
+                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.40").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
             }return true;
         });popup.show();
     }
@@ -725,6 +791,8 @@ public final class MainActivity extends Activity {
     }
     private WebView createView(int id){
         WebView w=new WebView(this);w.setId(0x1020103);WebSettings s=w.getSettings();
+        if(timersSuspended&&!activityStopped){w.resumeTimers();timersSuspended=false;}
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);s.setLoadsImagesAutomatically(true);s.setBlockNetworkImage(lightLoading);
         w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,true);
         w.setOnLongClickListener(v->longPressLink(w));
         s.setJavaScriptEnabled(true);s.setDomStorageEnabled(true);s.setUseWideViewPort(true);s.setLoadWithOverviewMode(true);
@@ -753,7 +821,7 @@ public final class MainActivity extends Activity {
             }
         });
         w.setWebChromeClient(new WebChromeClient(){
-            @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&view==current())updateProgress(n);}
+            @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&!activityStopped&&view==current())updateProgress(n);}
             @Override public void onReceivedTitle(WebView view,String title){
                 if(destroyed||!views.containsKey(id)||title==null||title.equals(lastTitles.get(id)))return;
                 if(nativeUpdateTab(id,1,title)){lastTitles.put(id,title);sessionChanged();}
@@ -767,7 +835,9 @@ public final class MainActivity extends Activity {
         return w;
     }
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(chromeHidden){setChromeHidden(false);return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}WebView w=current();if(w!=null&&w.canGoBack())w.goBack();else super.onBackPressed();}
-    @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
-    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();}
-    @Override protected void onDestroy(){exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
+    @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();flushCookiesAsync();}
+    @Override protected void onStop(){activityStopped=true;if(!isChangingConfigurations())suspendTimers();super.onStop();}
+    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();updateNav();}
+    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
 }

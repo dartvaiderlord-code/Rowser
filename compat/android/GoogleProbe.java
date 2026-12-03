@@ -272,7 +272,51 @@ public final class GoogleProbe extends Instrumentation{
             for(int i=0;i<container.getChildCount();i++)if(container.getChildAt(i) instanceof WebView)count[0]++;
         });return count[0];
     }
-    private String performanceReport="";
+    private String performanceReport="",energyReport="";
+    private void shellCommand(String command)throws Exception{
+        try(android.os.ParcelFileDescriptor fd=getUiAutomation().executeShellCommand(command);
+            java.io.InputStream in=new java.io.FileInputStream(fd.getFileDescriptor())){
+            byte[] buf=new byte[512];while(in.read(buf)!=-1){}
+        }
+    }
+    private boolean suspendedTimers()throws Exception{
+        java.lang.reflect.Field field=activity.getClass().getDeclaredField("timersSuspended");field.setAccessible(true);
+        boolean[] value={false};runOnMainSync(()->{try{value[0]=field.getBoolean(null);}catch(IllegalAccessException e){throw new AssertionError(e);}});
+        return value[0];
+    }
+    private void waitTimers(boolean expected)throws Exception{
+        long deadline=SystemClock.elapsedRealtime()+8000;
+        while(SystemClock.elapsedRealtime()<deadline){
+            if(suspendedTimers()==expected)return;SystemClock.sleep(120);
+        }
+        throw new Exception("Timer lifecycle did not reach suspended="+expected);
+    }
+    private void energyAcceptance()throws Exception{
+        // Same local fixture, unique image URLs: never count a warm-cache image as a saving.
+        navigate(FIXTURE+"speed.html?normal");awaitValue("document.title","\"Rowser speed\"");
+        awaitValue("document.getElementById('photo').naturalWidth","256");
+        awaitValue("document.readyState","\"complete\"");
+        String normal=evaluate("JSON.stringify({load:Math.round(performance.getEntriesByType('navigation')[0].loadEventEnd),imageBytes:performance.getEntriesByType('resource').filter(r=>r.name.includes('speed-image.png')).reduce((n,r)=>n+r.transferSize,0)})");
+        tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Ускоренная загрузка без сетевых картинок");tapText("Применить");tapText("Включить");
+        boolean[] blocked={false};runOnMainSync(()->blocked[0]=web.getSettings().getBlockNetworkImage());
+        if(!blocked[0])throw new Exception("Light loading not applied");
+        navigate(FIXTURE+"speed.html?light");awaitValue("location.search","\"?light\"");
+        awaitValue("document.title","\"Rowser speed\"");awaitValue("document.readyState","\"complete\"");
+        awaitValue("document.getElementById('photo').naturalWidth","0");
+        awaitValue("document.getElementById('js').textContent","\"ready\"");
+        String light=evaluate("JSON.stringify({load:Math.round(performance.getEntriesByType('navigation')[0].loadEventEnd),imageBytes:performance.getEntriesByType('resource').filter(r=>r.name.includes('speed-image.png')).reduce((n,r)=>n+r.transferSize,0)})");
+        // Exercise real activity stop/start instead of manually calling lifecycle callbacks.
+        shellCommand("input keyevent 3");waitTimers(true);
+        shellCommand("am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 -n org.rowser.compat/.MainActivity");waitTimers(false);
+        if(activity.isDestroyed())throw new Exception("Activity unexpectedly recreated during resume");
+        awaitValue("document.getElementById('js').textContent","\"ready\"");
+        evaluate("window.resumedTick=0;setTimeout(()=>window.resumedTick=1,100);true;");
+        awaitValue("window.resumedTick","1");
+        tapMenuItem("Показать изображения");awaitValue("document.getElementById('photo').naturalWidth","256");
+        tapMenuItem("Аккумулятор и загрузка");tapText("Экономия аккумулятора в фоне");tapText("Применить");
+        energyReport="ROWSER_ENERGY timers_stop_resume=PASS normal="+normal+" light="+light;
+        System.out.println(energyReport);
+    }
     private void performanceAcceptance()throws Exception{
         // At least the two previously exercised tabs exist. Compare retained WebViews,
         // not an asserted RAM reduction (Chromium may share renderer processes).
@@ -420,6 +464,7 @@ public final class GoogleProbe extends Instrumentation{
             activity=startActivitySync(i);waitForIdleSync();
             runOnMainSync(()->web=activity.findViewById(0x1020103));
             if(web==null)throw new Exception("WebView missing");
+            energyAcceptance();
             localAcceptance();
             for(String[] pair:new String[][]{{"rust programming language","rust-lang.org"},{"Википедия","wikipedia.org"}}){
                 navigate(pair[0]);JSONObject result=waitFor(pair[1],true);
@@ -433,12 +478,12 @@ public final class GoogleProbe extends Instrumentation{
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            capture();out.putString("stream","\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            capture();out.putString("stream","\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){
             String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
-            capture();out.putString("stream","\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+energyReport+"\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
         }
     }
 }

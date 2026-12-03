@@ -1,5 +1,5 @@
 name: Rowser Compatible Android
-run-name: Rowser Compatible 0.39 - ${{ github.ref_name }}
+run-name: Rowser Compatible 0.40 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -41,7 +41,7 @@ jobs:
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-compatible-0.39-android-arm64
+          name: rowser-compatible-0.40-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:
@@ -71,7 +71,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Device acceptance (mandatory local tests, live Google status)
-        timeout-minutes: 12
+        timeout-minutes: 14
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34

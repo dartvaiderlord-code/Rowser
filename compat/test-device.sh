@@ -15,12 +15,17 @@ javac --release 8 -cp "$JAR" -d build/probe/classes android/GoogleProbe.java
 "$BT/apksigner" sign --ks build/debug.keystore --ks-pass pass:android --key-pass pass:android --out build/probe/test.apk build/probe/aligned.apk
 device install --no-incremental -r build/probe/test.apk
 python3 - <<'PY'
-import struct,zlib,pathlib
+import struct,zlib,pathlib,random
 def chunk(kind,data):
     return struct.pack('>I',len(data))+kind+data+struct.pack('>I',zlib.crc32(kind+data)&0xffffffff)
 header=struct.pack('>IIBBBBB',2,2,8,2,0,0,0)
 pixels=b'\0\x20\x80\xe0\xee\x70\x40'*2
 pathlib.Path('fixtures/test-image.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b''))
+rng=random.Random(40)
+size=256
+header=struct.pack('>IIBBBBB',size,size,8,2,0,0,0)
+pixels=b''.join(b'\0'+bytes(rng.randrange(256) for _ in range(size*3)) for _ in range(size))
+pathlib.Path('fixtures/speed-image.png').write_bytes(b'\x89PNG\r\n\x1a\n'+chunk(b'IHDR',header)+chunk(b'IDAT',zlib.compress(pixels))+chunk(b'IEND',b''))
 PY
 python3 -m http.server 8765 --bind 127.0.0.1 --directory fixtures </dev/null >device-report/fixture-server.log 2>&1 &
 SERVER_PID=$!
@@ -40,7 +45,7 @@ device shell rm -f /data/local/tmp/rowser-probe.png /data/local/tmp/rowser-probe
 device logcat -c
 # No pipe to tee: bound the entire instrumentation command; print the report afterwards.
 STATUS=0
-timeout --kill-after=5s 350s adb shell am instrument -w org.rowser.compat.test/.GoogleProbe >device-report/result.txt 2>&1 || STATUS=$?
+timeout --kill-after=5s 420s adb shell am instrument -w org.rowser.compat.test/.GoogleProbe >device-report/result.txt 2>&1 || STATUS=$?
 cat device-report/result.txt
 printf 'Instrumentation exit status: %s\n' "$STATUS"
 device shell am force-stop org.rowser.compat.test >/dev/null 2>&1 || true
@@ -56,6 +61,6 @@ if grep -q '^Google: BLOCKED' device-report/google-status.txt; then
 fi
 if [ -n "$GITHUB_STEP_SUMMARY" ]; then
   cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
-  grep -E '^ROWSER_PERF ' device-report/result.txt >> "$GITHUB_STEP_SUMMARY" || true
+  grep -E '^ROWSER_(PERF|ENERGY) ' device-report/result.txt >> "$GITHUB_STEP_SUMMARY" || true
 fi
 exit "$RESULT"
