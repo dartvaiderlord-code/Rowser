@@ -20,7 +20,8 @@ mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/lib/$ABI" "$PWD/dist"
 javac --release 8 -cp "$JAR" -d "$OUT/classes" android/MainActivity.java android/ImageClipboardProvider.java android/ImageFiles.java android/AdBlock.java
 "$BT/d8" --min-api 26 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 "$BT/aapt2" compile --dir android/res -o "$OUT/resources.zip"
-"$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml -R "$OUT/resources.zip" -o "$OUT/unsigned.apk"
+# The compiled resource archive contains new resources, not overrides.
+"$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --auto-add-overlay -R "$OUT/resources.zip" -o "$OUT/unsigned.apk"
 cp "target/$TRIPLE/release/librowser_core.so" "$OUT/lib/$ABI/"
 (cd "$OUT/dex"; zip -q -0 ../unsigned.apk classes.dex)
 (cd "$OUT"; zip -q -0 unsigned.apk "lib/$ABI/librowser_core.so")
