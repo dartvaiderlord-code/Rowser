@@ -76,6 +76,11 @@ public final class MainActivity extends Activity {
     private JSONArray bookmarks=new JSONArray(),historyEntries=new JSONArray();
     private boolean savePending=false,sessionDirty=false,historyDirty=false,bookmarksDirty=false;
     private boolean memorySaver=false,batterySaver=false,lightLoading=false;
+    private static final String DEFAULT_HOME="https://www.google.com/";
+    private static final String[] SEARCH_NAMES={"Google","Яндекс","DuckDuckGo","Bing"};
+    private String homeUrl=DEFAULT_HOME;
+    private int searchEngine=0;
+    private boolean restoreSession=true,reuseTabs=true;
     private static boolean timersSuspended=false;
     private boolean activityStopped=false,bookmarksLoaded=false,historyLoaded=false;
     private static final java.util.concurrent.atomic.AtomicBoolean cookieFlushQueued=new java.util.concurrent.atomic.AtomicBoolean();
@@ -211,6 +216,12 @@ public final class MainActivity extends Activity {
         positionChrome(1f);
         setContentView(root);root.requestFocus();
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
+        homeUrl=getPreferences(MODE_PRIVATE).getString("home_url",DEFAULT_HOME);
+        if(!allowed(homeUrl))homeUrl=DEFAULT_HOME;
+        searchEngine=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("search_engine",0)));
+        restoreSession=getPreferences(MODE_PRIVATE).getBoolean("restore_session",true);
+        reuseTabs=getPreferences(MODE_PRIVATE).getBoolean("reuse_tabs",true);
+        command("home_setting",0,homeUrl);command("search_setting",searchEngine,webOnly?"web":"normal");
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
         memorySaver=getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false);
         batterySaver=getPreferences(MODE_PRIVATE).getBoolean("battery_saver",false);
@@ -218,7 +229,7 @@ public final class MainActivity extends Activity {
         // Defer reading and validating the saved library until first use.
         // The active page can start navigating without parsing up to 220 records.
         CookieManager.getInstance().setAcceptCookie(true);
-        apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
+        apply(command("restore",0,restoreSession?getPreferences(MODE_PRIVATE).getString("session",""):""),false);
     }
     private WebView current(){return views.get(active);}
     private int chromeHeight(){
@@ -381,7 +392,7 @@ public final class MainActivity extends Activity {
         }
         AlertDialog.Builder builder=new AlertDialog.Builder(this).setTitle(stars?"Закладки":"История").setNegativeButton("Закрыть",null);
         if(items.length==0){builder.setMessage("Пока пусто").show();return;}
-        builder.setItems(items,(d,i)->apply(command("navigate",active,entries.optJSONObject(i).optString("url")),true));
+        builder.setItems(items,(d,i)->apply(command(reuseTabs?"navigate_reuse":"navigate",active,entries.optJSONObject(i).optString("url")),true));
         builder.setNeutralButton(stars?"Удалить закладку":"Очистить историю",(d,i)->{
             if(stars)new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);bookmarksChanged();showLibrary(true);}).setNegativeButton("Отмена",null).show();
             else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();historyChanged();}).show();
@@ -428,7 +439,7 @@ public final class MainActivity extends Activity {
     }
     private boolean allowed(String u){return u!=null&&nativeAllowed(u);}
     private void navigate(){
-        JSONObject state=command(webOnly?"navigate_web":"navigate",active,address.getText().toString());
+        JSONObject state=command(reuseTabs?"navigate_reuse":"navigate",active,address.getText().toString());
         if(!state.isNull("error"))return;
         ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);
         changingFocus=true;address.clearFocus();changingFocus=false;go.setGlyph("reload","Обновить");apply(state,true);
@@ -450,7 +461,7 @@ public final class MainActivity extends Activity {
         CharSequence value=data.getItemAt(0).getText();
         if(value==null&&data.getItemAt(0).getUri()!=null)value=data.getItemAt(0).getUri().toString();
         if(value==null||value.length()>8192||value.toString().trim().isEmpty()){Toast.makeText(this,"Нет подходящего текста в буфере",Toast.LENGTH_SHORT).show();return;}
-        JSONObject state=command(webOnly?"navigate_web":"navigate",active,value.toString());
+        JSONObject state=command(reuseTabs?"navigate_reuse":"navigate",active,value.toString());
         if(state.isNull("error"))apply(state,true);
     }
     private void linkMenu(WebView source,String url){
@@ -674,17 +685,84 @@ public final class MainActivity extends Activity {
                 }else{setBatterySaver(choices[0]);setLightLoading(choices[1]);}
             }).setNegativeButton("Отмена",null).show();
     }
+    private void saveHome(String url){
+        if(!allowed(url)){Toast.makeText(this,"Введите полный HTTP(S)-адрес",Toast.LENGTH_SHORT).show();return;}
+        if(!command("home_setting",0,url).isNull("error"))return;
+        homeUrl=url;getPreferences(MODE_PRIVATE).edit().putString("home_url",url).apply();
+        Toast.makeText(this,"Стартовая страница сохранена",Toast.LENGTH_SHORT).show();
+    }
+    private void customHome(){
+        EditText input=new EditText(this);input.setSingleLine(true);input.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_VARIATION_URI);
+        input.setText(homeUrl);input.selectAll();
+        LinearLayout wrap=new LinearLayout(this);wrap.setPadding(dp(20),dp(8),dp(20),0);wrap.addView(input,new LinearLayout.LayoutParams(-1,-2));
+        AlertDialog dialog=new AlertDialog.Builder(this).setTitle("Свой адрес").setView(wrap)
+            .setPositiveButton("Сохранить",null).setNegativeButton("Отмена",null).create();
+        dialog.show();dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v->{
+            String value=input.getText().toString().trim();
+            if(!value.contains("://")&&!value.isEmpty())value="https://"+value;
+            if(!allowed(value)){input.setError("Неверный HTTP(S)-адрес");return;}
+            saveHome(value);dialog.dismiss();
+        });
+    }
+    private void homeSettings(){
+        String[] names={"Google","Яндекс","DuckDuckGo","YouTube","Текущая страница","Свой адрес"};
+        String[] urls={DEFAULT_HOME,"https://ya.ru/","https://duckduckgo.com/","https://www.youtube.com/"};
+        new AlertDialog.Builder(this).setTitle("Стартовая страница").setItems(names,(d,i)->{
+            if(i<urls.length)saveHome(urls[i]);else if(i==4)saveHome(addressUrl);else customHome();
+        }).setNegativeButton("Отмена",null).show();
+    }
+    private void searchSettings(){
+        new AlertDialog.Builder(this).setTitle("Поисковик по умолчанию")
+            .setSingleChoiceItems(SEARCH_NAMES,searchEngine,(d,i)->{
+                if(command("search_setting",i,webOnly?"web":"normal").isNull("error")){
+                    searchEngine=i;getPreferences(MODE_PRIVATE).edit().putInt("search_engine",i).apply();
+                }d.dismiss();
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void sessionSettings(){
+        boolean[] choices={restoreSession,reuseTabs};
+        new AlertDialog.Builder(this).setTitle("Вкладки и быстрый доступ")
+            .setMultiChoiceItems(new String[]{"Восстанавливать вкладки при запуске","Повторно использовать открытые вкладки"},choices,(d,i,c)->choices[i]=c)
+            .setPositiveButton("Сохранить",(d,i)->{
+                restoreSession=choices[0];reuseTabs=choices[1];
+                getPreferences(MODE_PRIVATE).edit().putBoolean("restore_session",restoreSession).putBoolean("reuse_tabs",reuseTabs).apply();
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void cacheSettings(){
+        new AlertDialog.Builder(this).setTitle("Кэш и данные сайтов")
+            .setMessage("HTTP-кэш сохраняется между запусками автоматически. Сайты решают, какие ресурсы можно использовать повторно. Открытые вкладки могут возвращаться без загрузки; режим экономии памяти выгружает их. Кэш не гарантирует работу YouTube без интернета.")
+            .setPositiveButton("Закрыть",null)
+            .setNeutralButton("Очистить кэш",(d,i)->new AlertDialog.Builder(this).setMessage("Очистить HTTP-кэш? Cookies и история сохранятся.").setNegativeButton("Отмена",null).setPositiveButton("Очистить",(x,j)->{WebView page=timerAnchor();if(page!=null)page.clearCache(true);}).show())
+            .setNegativeButton("Cookies и кэш",(d,i)->clearSiteData()).show();
+    }
+    private void clearSiteData(){
+        new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null)
+            .setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());WebView page=timerAnchor();if(page!=null)page.clearCache(true);}).show();
+    }
+    private void settings(){
+        String[] names={"Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Адресная строка","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","О браузере"};
+        new AlertDialog.Builder(this).setTitle("Настройки").setItems(names,(d,i)->{
+            switch(i){
+                case 0:homeSettings();break;
+                case 1:searchSettings();break;
+                case 2:sessionSettings();break;
+                case 3:panelSettings();break;
+                case 4:performanceSettings();break;
+                case 5:energySettings();break;
+                case 6:cacheSettings();break;
+                case 8:new AlertDialog.Builder(this).setTitle("Rowser 0.41").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            }
+        }).setNegativeButton("Закрыть",null).show();
+    }
     private void menu(){
         ensureBookmarks();
         PopupMenu popup=new PopupMenu(this,overflow);
         Menu menu=popup.getMenu();
         WebView w=current();
         menu.add(0,1,0,"Вперёд").setEnabled(w!=null&&w.canGoForward());
-        menu.add(0,2,9,"Главная Google");
+        menu.add(0,2,0,"Главная");
         menu.add(0,3,1,"Новая вкладка");
         menu.add(0,4,7,"Копировать адрес").setEnabled(!addressUrl.isEmpty());
-        menu.add(0,5,12,webOnly?"Обычный поиск Google":"Облегчённый Google (Веб)");
-        menu.add(0,6,14,"Очистить cookies и кэш");
         menu.add(0,8,8,"Вставить и перейти");
         menu.add(0,9,10,"Поделиться страницей").setEnabled(allowed(addressUrl));
         menu.add(0,10,2,"Найти на странице").setEnabled(w!=null);
@@ -693,19 +771,14 @@ public final class MainActivity extends Activity {
         menu.add(0,13,4,"Закладки");
         menu.add(0,14,5,"История");
         menu.add(0,15,6,"Загрузки");
-        menu.add(0,16,13,"Адресная строка");
-        menu.add(0,17,14,"Производительность");
-        menu.add(0,18,15,"Аккумулятор и загрузка");
         if(lightLoading)menu.add(0,19,1,"Показать изображения");
-        menu.add(0,7,17,"О браузере");
+        menu.add(0,20,20,"Настройки");
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
-                case 2:apply(command("navigate",active,"https://www.google.com/"),true);break;
+                case 2:apply(command(reuseTabs?"home_reuse":"home",active,""),true);break;
                 case 3:apply(command("new",0,""),true);break;
                 case 4:copyLink(addressUrl);break;
-                case 5:webOnly=!webOnly;getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
-                case 6:new AlertDialog.Builder(this).setMessage("Удалить cookies всех вкладок и HTTP-кэш?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,y)->{CookieManager.getInstance().removeAllCookies(done->flushCookiesAsync());for(WebView view:views.values())view.clearCache(true);}).show();break;
                 case 8:pasteAndGo();break;
                 case 9:shareLink(addressUrl);break;
                 case 10:openFind();break;
@@ -714,11 +787,8 @@ public final class MainActivity extends Activity {
                 case 13:showLibrary(true);break;
                 case 14:showLibrary(false);break;
                 case 15:showDownloads();break;
-                case 16:panelSettings();break;
-                case 17:performanceSettings();break;
-                case 18:energySettings();break;
                 case 19:setLightLoading(false);break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.40").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 20:settings();break;
             }return true;
         });popup.show();
     }

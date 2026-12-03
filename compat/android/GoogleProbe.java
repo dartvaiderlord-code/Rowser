@@ -99,13 +99,22 @@ public final class GoogleProbe extends Instrumentation{
         waitForIdleSync();
     }
     private void tapMenuItem(String title)throws Exception{
-        SystemClock.sleep(350);tapToolbar(0x1020107);tapText(title);
+        SystemClock.sleep(350);tapToolbar(0x1020107);
+        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов").contains(title))tapText("Настройки");
+        tapText(title);
     }
     private void tapText(String title)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+7000;long lastScroll=0;
         while(SystemClock.elapsedRealtime()<deadline){
-            android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
-            if(root!=null){
+            java.util.List<android.view.accessibility.AccessibilityNodeInfo> roots=new java.util.ArrayList<>();
+            android.view.accessibility.AccessibilityNodeInfo activeRoot=getUiAutomation().getRootInActiveWindow();
+            if(activeRoot!=null)roots.add(activeRoot);
+            for(android.view.accessibility.AccessibilityWindowInfo window:getUiAutomation().getWindows()){
+                if(window.getType()==android.view.accessibility.AccessibilityWindowInfo.TYPE_APPLICATION){
+                    android.view.accessibility.AccessibilityNodeInfo other=window.getRoot();if(other!=null)roots.add(other);
+                }
+            }
+            for(android.view.accessibility.AccessibilityNodeInfo root:roots){
                 java.util.List<android.view.accessibility.AccessibilityNodeInfo> nodes=root.findAccessibilityNodeInfosByText(title);
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
                     if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
@@ -291,6 +300,17 @@ public final class GoogleProbe extends Instrumentation{
         }
         throw new Exception("Timer lifecycle did not reach suspended="+expected);
     }
+    private void settingsAcceptance()throws Exception{
+        tapMenuItem("Стартовая страница");tapText("Текущая страница");
+        tapMenuItem("Поисковик по умолчанию");tapText("DuckDuckGo");
+        // Verify preferences through the actual activity, without a public search dependency.
+        android.content.SharedPreferences prefs=activity.getPreferences(android.content.Context.MODE_PRIVATE);
+        if(prefs.getInt("search_engine",-1)!=2)throw new Exception("Search preference not saved");
+        tapMenuItem("Поисковик по умолчанию");tapText("Google");
+        tapMenuItem("Стартовая страница");tapText("Google");
+        tapMenuItem("Вкладки и быстрый доступ");tapText("Повторно использовать открытые вкладки");tapText("Сохранить");
+        if(prefs.getBoolean("reuse_tabs",true))throw new Exception("Reuse preference not saved");
+    }
     private void energyAcceptance()throws Exception{
         // Same local fixture, unique image URLs: never count a warm-cache image as a saving.
         navigate(FIXTURE+"speed.html?normal");awaitValue("document.title","\"Rowser speed\"");
@@ -463,10 +483,14 @@ public final class GoogleProbe extends Instrumentation{
     @Override public void onStart(){
         Bundle out=new Bundle();
         try{
+            android.accessibilityservice.AccessibilityServiceInfo info=getUiAutomation().getServiceInfo();
+            info.flags|=android.accessibilityservice.AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS;
+            getUiAutomation().setServiceInfo(info);
             Intent i=new Intent();i.setClassName("org.rowser.compat","org.rowser.compat.MainActivity");i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             activity=startActivitySync(i);waitForIdleSync();
             runOnMainSync(()->web=activity.findViewById(0x1020103));
             if(web==null)throw new Exception("WebView missing");
+            settingsAcceptance();
             energyAcceptance();
             localAcceptance();
             for(String[] pair:new String[][]{{"rust programming language","rust-lang.org"},{"Википедия","wikipedia.org"}}){

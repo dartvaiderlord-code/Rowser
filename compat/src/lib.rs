@@ -8,9 +8,10 @@ pub fn allowed(raw:&str)->bool{
         matches!(u.scheme(),"https"|"http")&&u.has_host()&&u.username().is_empty()&&u.password().is_none())
 }
 pub fn target(raw:&str)->Result<String,&'static str>{target_mode(raw,false)}
-fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{
+fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{target_engine(raw,web_only,0,HOME)}
+fn target_engine(raw:&str,web_only:bool,engine:i32,home:&str)->Result<String,&'static str>{
     let s=raw.trim();
-    if s.is_empty(){return Ok(HOME.into())}
+    if s.is_empty(){return Ok(home.into())}
     if s.len()>8192||s.chars().any(|c|c.is_control()){return Err("Недопустимый адрес")}
     if s.contains("://")||["about:","javascript:","file:","data:","intent:"].iter().any(|p|s.to_ascii_lowercase().starts_with(p)){
         return if allowed(s){Ok(Url::parse(s).map_err(|_|"Неверный адрес")?.to_string())}else{Err("Разрешены только HTTP и HTTPS")};
@@ -20,8 +21,15 @@ fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{
         let candidate=format!("https://{s}");
         if allowed(&candidate){return Ok(Url::parse(&candidate).map_err(|_|"Неверный адрес")?.to_string())}
     }
-    let mut u=Url::parse("https://www.google.com/search").map_err(|_|"Ошибка адреса Google")?;
-    u.query_pairs_mut().append_pair("q",s);if web_only{u.query_pairs_mut().append_pair("udm","14");}Ok(u.to_string())
+    let (endpoint,key)=match engine{
+        1=>("https://yandex.ru/search/","text"),
+        2=>("https://duckduckgo.com/","q"),
+        3=>("https://www.bing.com/search","q"),
+        _=>("https://www.google.com/search","q")
+    };
+    let mut u=Url::parse(endpoint).map_err(|_|"Ошибка адреса поиска")?;
+    u.query_pairs_mut().append_pair(key,s);
+    if engine==0&&web_only{u.query_pairs_mut().append_pair("udm","14");}Ok(u.to_string())
 }
 #[derive(Clone,Serialize,Deserialize)]
 struct Tab{id:i32,url:String,title:String}
@@ -29,13 +37,17 @@ struct Tab{id:i32,url:String,title:String}
 struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool,can_reopen:bool}
 #[derive(Deserialize)]
 struct Session{tabs:Vec<Tab>,active:i32}
-struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>}
+struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>,home:String,engine:i32,web_only:bool}
 impl Default for Browser{
-    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2,closed:None}}
+    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2,closed:None,home:HOME.into(),engine:0,web_only:false}}
 }
 impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
         Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some()}
+    }
+    fn reset_tabs(&mut self){
+        let title=Url::parse(&self.home).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"Вкладка".into());
+        self.tabs=vec![Tab{id:1,url:self.home.clone(),title}];self.active=1;self.next=2;self.closed=None;
     }
     fn restore(&mut self,value:&str)->bool{
         if value.len()>128*1024{return false}
@@ -60,13 +72,21 @@ impl Browser{
     fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
         let mut load=None;
         match cmd{
-            "reset"=>{*self=Self::default();load=Some(HOME.into());},
-            "restore"=>{if !self.restore(value){*self=Self::default();}},
+            "reset"=>{self.reset_tabs();load=Some(self.home.clone());},
+            "restore"=>{if !self.restore(value){self.reset_tabs();}},
+            "home_setting"=>{
+                if !allowed(value){return self.reply(None,Some("Неверная стартовая страница".into()),false)}
+                self.home=Url::parse(value).expect("validated URL").to_string();
+            },
+            "search_setting"=>{
+                if !(0..=3).contains(&id){return self.reply(None,Some("Неизвестный поисковик".into()),false)}
+                self.engine=id;self.web_only=value=="web";
+            },
             "new"|"open_link"|"open_background"|"reopen"=>{
                 if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
                 let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
                 let (url,title)=match cmd{
-                    "new"=>(HOME.into(),"Google".into()),
+                    "new"=>(self.home.clone(),Url::parse(&self.home).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"Вкладка".into())),
                     "reopen"=>match self.closed.take(){
                         Some(tab)=>(tab.url,tab.title),
                         None=>return self.reply(None,Some("Нет закрытых вкладок".into()),false)
@@ -89,9 +109,20 @@ impl Browser{
                     if self.active==id{self.active=self.tabs[i.min(self.tabs.len()-1)].id;}
                 }
             },
-            "navigate"|"navigate_web"=>match target_mode(value,cmd=="navigate_web"){
-                Ok(url)=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}load=Some(url);},
-                Err(e)=>return self.reply(None,Some(e.into()),false)
+            "navigate"|"navigate_web"|"navigate_reuse"|"home"|"home_reuse"=> {
+                let target=if cmd=="home"||cmd=="home_reuse"{Ok(self.home.clone())}
+                    else{target_engine(value, self.web_only||cmd=="navigate_web",self.engine,&self.home)};
+                match target{
+                    Ok(url)=>{
+                        let reuse=cmd=="navigate_reuse"||cmd=="home_reuse";
+                        let existing=if reuse {self.tabs.iter().find(|t|t.id!=self.active&&t.url==url).map(|t|t.id)}else{None};
+                        if let Some(id)=existing{self.active=id;}else{
+                            if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}
+                            load=Some(url);
+                        }
+                    },
+                    Err(e)=>return self.reply(None,Some(e.into()),false)
+                }
             },
             "url"=>{self.update_tab(id,0,value);},
             "title"=>{self.update_tab(id,1,value);},
@@ -202,6 +233,29 @@ mod tests{
         assert!(!b.update_tab(99,1,"missing"));assert!(!b.update_tab(2,9,"invalid"));
         assert_eq!(b.tabs[1].url,"https://example.org/a");
         assert!(b.update_tab(2,0,"https://example.org/a"));
+    }
+    #[test] fn configurable_home_and_search_and_reuse(){
+        let mut b=Browser::default();
+        assert!(b.command("home_setting",0,"file:///data/local").error.is_some());
+        assert!(b.command("home_setting",0,"https://www.youtube.com/").error.is_none());
+        assert_eq!(b.command("restore",0,"").tabs[0].url,"https://www.youtube.com/");
+        for (engine,host,key) in [(0,"www.google.com","q"),(1,"yandex.ru","text"),(2,"duckduckgo.com","q"),(3,"www.bing.com","q")]{
+            b.command("search_setting",engine,"web");
+            let reply=b.command("navigate",0,"кот & Rust +");
+            let url=Url::parse(reply.load.as_deref().unwrap()).unwrap();
+            assert_eq!(url.host_str(),Some(host));assert_eq!(url.query_pairs().find(|(k,_)|k==key).unwrap().1,"кот & Rust +");
+            assert_eq!(url.query_pairs().any(|(k,_)|k=="udm"),engine==0);
+        }
+        let first=b.active;
+        let new=b.command("new",0,"");assert_eq!(new.load.as_deref(),Some("https://www.youtube.com/"));
+        let second=b.active;
+        b.command("navigate",0,"https://example.com/");
+        b.command("select",first,"");
+        let reused=b.command("navigate_reuse",0,"https://example.com/");
+        assert_eq!(reused.active,second);assert!(reused.load.is_none());
+        assert_eq!(b.tabs.len(),2);
+        let fresh=b.command("new",0,"");assert_eq!(fresh.load.as_deref(),Some("https://www.youtube.com/"));
+        assert_ne!(fresh.active,second);assert_eq!(b.tabs.len(),3);
     }
     #[test] fn tabs_are_isolated_and_bounded(){
         let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();
