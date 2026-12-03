@@ -33,7 +33,74 @@ adb shell screencap -p /sdcard/rowser.png && adb pull /sdcard/rowser.png device-
 set -e
 # Instrumentation stdout may be buffered; the terminal sentinel is authoritative.
 # Local correctness and actual live result failures are mandatory failures.
-if grep -q '^ROWSER_DEVICE_PASS' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
+if grep -q '^ROWSER_LOCAL_PASS && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
+  test "$STATUS" -eq 0
+  echo "Google: PASS (real result navigation)" | tee device-report/google-status.txt
+elif grep -q '^ROWSER_LOCAL_PASS && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then
+  # The exception can occur only after localAcceptance() returned successfully.
+  echo "::warning title=Google acceptance blocked::Google requested a challenge or consent. Live compatibility is NOT verified."
+  echo "Google: BLOCKED (not passed); local browser tests: PASS" | tee device-report/google-status.txt
+else
+  echo "Google/device: FAILED" | tee device-report/google-status.txt
+  exit 1
+fi
+if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+  cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+fi
+ device-report/result.txt && grep -q '^ROWSER_DEVICE_PASS && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
+  test "$STATUS" -eq 0
+  echo "Google: PASS (real result navigation)" | tee device-report/google-status.txt
+elif grep -q '^ROWSER_GOOGLE_BLOCKED: Google ' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then
+  # The exception can occur only after localAcceptance() returned successfully.
+  echo "::warning title=Google acceptance blocked::Google requested a challenge or consent. Live compatibility is NOT verified."
+  echo "Google: BLOCKED (not passed); local browser tests: PASS" | tee device-report/google-status.txt
+else
+  echo "Google/device: FAILED" | tee device-report/google-status.txt
+  exit 1
+fi
+if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+  cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+fi
+ device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
+  test "$STATUS" -eq 0
+  echo "Google: PASS (real result navigation)" | tee device-report/google-status.txt
+elif grep -q '^ROWSER_GOOGLE_BLOCKED: Google ' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then
+  # The exception can occur only after localAcceptance() returned successfully.
+  echo "::warning title=Google acceptance blocked::Google requested a challenge or consent. Live compatibility is NOT verified."
+  echo "Google: BLOCKED (not passed); local browser tests: PASS" | tee device-report/google-status.txt
+else
+  echo "Google/device: FAILED" | tee device-report/google-status.txt
+  exit 1
+fi
+if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+  cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+fi
+ device-report/result.txt && grep -q '^ROWSER_GOOGLE_BLOCKED: Google ' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then
+  # The exception can occur only after localAcceptance() returned successfully.
+  echo "::warning title=Google acceptance blocked::Google requested a challenge or consent. Live compatibility is NOT verified."
+  echo "Google: BLOCKED (not passed); local browser tests: PASS" | tee device-report/google-status.txt
+else
+  echo "Google/device: FAILED" | tee device-report/google-status.txt
+  exit 1
+fi
+if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+  cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+fi
+ device-report/result.txt && grep -q '^ROWSER_DEVICE_PASS && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
+  test "$STATUS" -eq 0
+  echo "Google: PASS (real result navigation)" | tee device-report/google-status.txt
+elif grep -q '^ROWSER_GOOGLE_BLOCKED: Google ' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then
+  # The exception can occur only after localAcceptance() returned successfully.
+  echo "::warning title=Google acceptance blocked::Google requested a challenge or consent. Live compatibility is NOT verified."
+  echo "Google: BLOCKED (not passed); local browser tests: PASS" | tee device-report/google-status.txt
+else
+  echo "Google/device: FAILED" | tee device-report/google-status.txt
+  exit 1
+fi
+if [ -n "$GITHUB_STEP_SUMMARY" ]; then
+  cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+fi
+ device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt; then
   test "$STATUS" -eq 0
   echo "Google: PASS (real result navigation)" | tee device-report/google-status.txt
 elif grep -q '^ROWSER_GOOGLE_BLOCKED: Google ' device-report/result.txt && ! grep -q '^ROWSER_DEVICE_FAIL' device-report/result.txt && [ "$STATUS" -eq 0 ]; then

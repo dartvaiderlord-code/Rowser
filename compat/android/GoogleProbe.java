@@ -3,6 +3,9 @@ import android.app.*;
 import android.content.*;
 import android.os.*;
 import android.webkit.WebView;
+import android.webkit.WebBackForwardList;
+import android.view.MotionEvent;
+import android.view.View;
 import android.widget.EditText;
 import java.util.concurrent.*;
 import org.json.*;
@@ -13,6 +16,7 @@ public final class GoogleProbe extends Instrumentation{
     private static final class GoogleBlocked extends Exception{
         GoogleBlocked(String reason){super(reason);}
     }
+    private boolean localPassed=false;
     private Activity activity;
     private WebView web;
     private String evaluate(String js)throws Exception{
@@ -74,20 +78,80 @@ public final class GoogleProbe extends Instrumentation{
         }
         throw new Exception("Local fixture mismatch, expected "+expected+" got "+last);
     }
+    private void touch(float x,float y){
+        long down=SystemClock.uptimeMillis();
+        MotionEvent press=MotionEvent.obtain(down,down,MotionEvent.ACTION_DOWN,x,y,0);
+        MotionEvent release=MotionEvent.obtain(down,down+60,MotionEvent.ACTION_UP,x,y,0);
+        press.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        release.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
+        try{sendPointerSync(press);SystemClock.sleep(60);sendPointerSync(release);}
+        finally{press.recycle();release.recycle();}
+        waitForIdleSync();
+    }
+    private void tapToolbar(int id)throws Exception{
+        int[] location=new int[2];boolean[] enabled={false};
+        runOnMainSync(()->{
+            View v=activity.findViewById(id);
+            if(v!=null&&v.isShown()&&v.isEnabled()){
+                v.getLocationOnScreen(location);location[0]+=v.getWidth()/2;location[1]+=v.getHeight()/2;
+                enabled[0]=true;
+            }
+        });
+        if(!enabled[0])throw new Exception("Navigation button disabled: "+Integer.toHexString(id)+" history="+history());
+        touch(location[0],location[1]);
+    }
+    // Query only geometry, then inject a real touchscreen gesture. JS .click()
+    // is not a trusted user gesture and Chromium may skip history entries.
+    private void tapElement(String expression)throws Exception{
+        String script="(function(){let e="+expression+";if(!e)return false;e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});return true;})()";
+        if(!"true".equals(evaluate(script)))throw new Exception("Tap target missing");
+        SystemClock.sleep(300);
+        JSONObject rect=json("(function(){let e="+expression+";if(!e)return JSON.stringify({ok:false});let r=e.getBoundingClientRect(),v=window.visualViewport;let x=(r.left+r.right)/2-(v?v.offsetLeft:0),y=(r.top+r.bottom)/2-(v?v.offsetTop:0);let width=v?v.width:innerWidth,height=v?v.height:innerHeight;return JSON.stringify({ok:r.width>0&&r.height>0&&x>0&&y>0&&x<width&&y<height,x:x,y:y,width:width,height:height});})()");
+        if(!rect.optBoolean("ok"))throw new Exception("Tap target outside viewport: "+rect);
+        int[] pos=new int[4];
+        runOnMainSync(()->{web.getLocationOnScreen(pos);pos[2]=web.getWidth();pos[3]=web.getHeight();});
+        float scale=(float)(pos[2]/rect.getDouble("width"));
+        float x=pos[0]+(float)rect.getDouble("x")*scale;
+        float y=pos[1]+(float)rect.getDouble("y")*scale;
+        if(scale<=0||x<=pos[0]||y<=pos[1]||x>=pos[0]+pos[2]||y>=pos[1]+pos[3])throw new Exception("Mapped tap outside WebView");
+        touch(x,y);
+    }
+    private String history(){
+        String[] result={""};
+        runOnMainSync(()->{
+            WebBackForwardList h=web.copyBackForwardList();
+            StringBuilder sb=new StringBuilder("index=").append(h.getCurrentIndex()).append(" size=").append(h.getSize());
+            for(int i=0;i<h.getSize();i++)sb.append(" [").append(i).append("] ").append(h.getItemAtIndex(i).getUrl());
+            result[0]=sb.toString();
+        });return result[0];
+    }
     private void localAcceptance()throws Exception{
         navigate(FIXTURE+"index.html");
         awaitValue("document.getElementById('r')?.textContent","\"2,4,6\"");
         awaitValue("getComputedStyle(document.getElementById('r')).color","\"rgb(12, 34, 56)\"");
         awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");
-        if(!"true".equals(evaluate("(function(){document.getElementById('next').click();return true;})()")))throw new Exception("Local link click failed");
+        awaitValue("document.readyState","\"complete\"");
+        tapElement("document.getElementById('next')");
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
-        runOnMainSync(()->web.goBack());
+        awaitValue("document.readyState","\"complete\"");
+        System.out.println("ROWSER_HISTORY before back "+history());
+        tapToolbar(0x1020104);
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
+        awaitValue("document.title","\"Rowser fixture\"");
+        tapToolbar(0x1020105);
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
+        awaitValue("document.title","\"Rowser next\"");
+        tapToolbar(0x1020104);
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
         awaitValue("document.title","\"Rowser fixture\"");
         awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");
-        evaluate("(function(){document.getElementById('q').value='Википедия & Rust +';document.getElementById('go').click();return true;})()");
+        evaluate("(function(){document.getElementById('q').value='Википедия & Rust +';return true;})()");
+        tapElement("document.getElementById('go')");
         awaitValue("new URLSearchParams(location.search).get('q')","\"Википедия & Rust +\"");
         awaitValue("document.title","\"Rowser next\"");
-        System.out.println("ROWSER_LOCAL_PASS js css storage link back form");
+        localPassed=true;
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form");
     }
     @Override public void onStart(){
         Bundle out=new Bundle();
@@ -101,14 +165,17 @@ public final class GoogleProbe extends Instrumentation{
                 navigate(pair[0]);JSONObject result=waitFor(pair[1],true);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
                 String needle=JSONObject.quote(result.getString("destination"));
-                String clicked=evaluate("(function(){let d="+needle+";let a=Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);if(u.hostname==='www.google.com'&&u.pathname==='/url'){let q=u.searchParams.get('q')||u.searchParams.get('url');if(q)u=new URL(q);}let r=x.getBoundingClientRect();return u.href===d&&r.width>0&&r.height>0;}catch(e){return false}});if(!a)return false;a.scrollIntoView({block:'center'});a.click();return true;})()");
-                if(!"true".equals(clicked))throw new Exception("Result link missing during click");
+                String expression="Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);if(u.hostname==='www.google.com'&&u.pathname==='/url'){let q=u.searchParams.get('q')||u.searchParams.get('url');if(q)u=new URL(q);}let r=x.getBoundingClientRect();return u.href==="+needle+"&&r.width>0&&r.height>0;}catch(e){return false}})";
+                tapElement(expression);
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            out.putString("stream","\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            out.putString("stream","\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            out.putString("stream","\nROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
-        }catch(Throwable e){out.putString("stream","\nROWSER_DEVICE_FAIL: "+e+"\n");finish(Activity.RESULT_CANCELED,out);}
+            out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+        }catch(Throwable e){
+            String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
+            out.putString("stream","\nROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+        }
     }
 }

@@ -52,6 +52,7 @@ public final class MainActivity extends Activity {
         LinearLayout bar=new LinearLayout(this);bar.setGravity(Gravity.CENTER_VERTICAL);
         back=button("‹","Назад",()->{WebView w=current();if(w!=null&&w.canGoBack())w.goBack();});
         forward=button("›","Вперёд",()->{WebView w=current();if(w!=null&&w.canGoForward())w.goForward();});
+        back.setId(0x1020104);forward.setId(0x1020105);
         bar.addView(back,new LinearLayout.LayoutParams(dp(36),dp(48)));
         bar.addView(forward,new LinearLayout.LayoutParams(dp(36),dp(48)));
         bar.addView(button("↻","Обновить",()->{WebView w=current();if(w!=null)w.reload();}),new LinearLayout.LayoutParams(dp(40),dp(48)));
