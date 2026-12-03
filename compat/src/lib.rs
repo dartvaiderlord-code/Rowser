@@ -26,30 +26,43 @@ fn target_mode(raw:&str,web_only:bool)->Result<String,&'static str>{
 #[derive(Clone,Serialize)]
 struct Tab{id:i32,url:String,title:String}
 #[derive(Serialize)]
-struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool}
-struct Browser{tabs:Vec<Tab>,active:i32,next:i32}
+struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool,can_reopen:bool}
+struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>}
 impl Default for Browser{
-    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2}}
+    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2,closed:None}}
 }
 impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
-        Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit}
+        Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some()}
     }
     fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
         let mut load=None;
         match cmd{
             "reset"=>{*self=Self::default();load=Some(HOME.into());},
-            "new"=>{
+            "new"|"open_link"|"open_background"|"reopen"=>{
                 if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
                 let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
-                let id=self.next;self.next=next;self.tabs.push(Tab{id,url:HOME.into(),title:"Google".into()});
-                self.active=id;load=Some(HOME.into());
+                let (url,title)=match cmd{
+                    "new"=>(HOME.into(),"Google".into()),
+                    "reopen"=>match self.closed.take(){
+                        Some(tab)=>(tab.url,tab.title),
+                        None=>return self.reply(None,Some("Нет закрытых вкладок".into()),false)
+                    },
+                    _=>{
+                        if !allowed(value){return self.reply(None,Some("Разрешены только HTTP и HTTPS".into()),false)}
+                        let Ok(u)=Url::parse(value)else{return self.reply(None,Some("Неверная ссылка".into()),false)};
+                        (u.to_string(),u.host_str().unwrap_or("Вкладка").into())
+                    }
+                };
+                let id=self.next;self.next=next;
+                self.tabs.push(Tab{id,url:url.clone(),title});
+                if cmd!="open_background"{self.active=id;load=Some(url);}
             },
             "select"=>{if self.tabs.iter().any(|t|t.id==id){self.active=id;}},
             "close"=>{
                 if let Some(i)=self.tabs.iter().position(|t|t.id==id){
                     if self.tabs.len()==1{return self.reply(None,Some("Нельзя закрыть последнюю вкладку".into()),false)}
-                    self.tabs.remove(i);
+                    self.closed=Some(self.tabs.remove(i));
                     if self.active==id{self.active=self.tabs[i.min(self.tabs.len()-1)].id;}
                 }
             },
@@ -111,6 +124,28 @@ mod tests{
         assert_eq!(u.query_pairs().find(|(k,_)|k=="udm").unwrap().1,"14");
         assert_eq!(u.query_pairs().find(|(k,_)|k=="q").unwrap().1,"Википедия");
         assert_eq!(target_mode("https://example.com/",true).unwrap(),"https://example.com/");
+    }
+    #[test] fn link_tabs_and_reopen(){
+        let mut b=Browser::default();
+        let start=b.active;let original=b.tabs[0].url.clone();
+        let reply=b.command("open_background",0,"https://example.com/a?q=1");
+        assert_eq!(reply.active,start);assert!(reply.load.is_none());
+        let background=b.tabs.last().unwrap().id;
+        assert_eq!(b.tabs[1].url,"https://example.com/a?q=1");
+        assert_eq!(b.tabs[0].url,original);
+        assert!(b.command("open_link",0,"javascript:alert(1)").error.is_some());
+        assert!(b.command("open_background",0,"file:///data/local").error.is_some());
+        let reply=b.command("open_link",0,"https://example.org/");
+        assert_ne!(reply.active,start);assert_eq!(reply.load.as_deref(),Some("https://example.org/"));
+        let foreground=b.active;
+        let reply=b.command("close",foreground,"");assert!(reply.can_reopen);
+        let reopened=b.command("reopen",0,"");
+        assert!(!reopened.can_reopen);assert_ne!(reopened.active,foreground);
+        assert_eq!(reopened.load.as_deref(),Some("https://example.org/"));
+        assert_eq!(b.command("select",background,"").active,background);
+        for _ in 0..3{b.command("new",0,"");}
+        assert_eq!(b.tabs.len(),6);
+        assert!(b.command("open_background",0,"https://example.net/").error.is_some());
     }
     #[test] fn tabs_are_isolated_and_bounded(){
         let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();

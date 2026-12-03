@@ -87,25 +87,28 @@ public final class GoogleProbe extends Instrumentation{
         }
         throw new Exception("Local fixture mismatch, expected "+expected+" got "+last);
     }
-    private void touch(float x,float y){
+    private void touch(float x,float y){touch(x,y,60);}
+    private void touch(float x,float y,long hold){
         long down=SystemClock.uptimeMillis();
         MotionEvent press=MotionEvent.obtain(down,down,MotionEvent.ACTION_DOWN,x,y,0);
-        MotionEvent release=MotionEvent.obtain(down,down+60,MotionEvent.ACTION_UP,x,y,0);
+        MotionEvent release=MotionEvent.obtain(down,down+hold,MotionEvent.ACTION_UP,x,y,0);
         press.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
         release.setSource(android.view.InputDevice.SOURCE_TOUCHSCREEN);
-        try{sendPointerSync(press);SystemClock.sleep(60);sendPointerSync(release);}
+        try{sendPointerSync(press);SystemClock.sleep(hold);sendPointerSync(release);}
         finally{press.recycle();release.recycle();}
         waitForIdleSync();
     }
     private void tapMenuItem(String title)throws Exception{
-        tapToolbar(0x1020107);
+        tapToolbar(0x1020107);tapText(title);
+    }
+    private void tapText(String title)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+5000;
         while(SystemClock.elapsedRealtime()<deadline){
             android.view.accessibility.AccessibilityNodeInfo root=getUiAutomation().getRootInActiveWindow();
             if(root!=null){
                 java.util.List<android.view.accessibility.AccessibilityNodeInfo> nodes=root.findAccessibilityNodeInfosByText(title);
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
-                    if(title.contentEquals(n.getText()==null?"":n.getText())&&n.isEnabled()&&n.isVisibleToUser()){
+                    if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
                         android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
                         if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());return;}
                     }
@@ -129,7 +132,8 @@ public final class GoogleProbe extends Instrumentation{
     }
     // Query only geometry, then inject a real touchscreen gesture. JS .click()
     // is not a trusted user gesture and Chromium may skip history entries.
-    private void tapElement(String expression)throws Exception{
+    private void tapElement(String expression)throws Exception{pressElement(expression,60);}
+    private void pressElement(String expression,long hold)throws Exception{
         String script="(function(){let e="+expression+";if(!e)return false;e.scrollIntoView({block:'center',inline:'center',behavior:'instant'});return true;})()";
         if(!"true".equals(evaluate(script)))throw new Exception("Tap target missing");
         SystemClock.sleep(300);
@@ -141,7 +145,7 @@ public final class GoogleProbe extends Instrumentation{
         float x=pos[0]+(float)rect.getDouble("x")*scale;
         float y=pos[1]+(float)rect.getDouble("y")*scale;
         if(scale<=0||x<=pos[0]||y<=pos[1]||x>=pos[0]+pos[2]||y>=pos[1]+pos[3])throw new Exception("Mapped tap outside WebView");
-        touch(x,y);
+        touch(x,y,hold);
     }
     private String history(){
         String[] result={""};
@@ -204,8 +208,35 @@ public final class GoogleProbe extends Instrumentation{
         if(!found)throw new Exception("Tab switcher did not open");
         sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         awaitValue("document.title","\"Rowser next\"");
+        // Test the new long-press action and lazy background tab with real gestures.
+        navigate(FIXTURE+"index.html");awaitValue("document.title","\"Rowser fixture\"");
+        pressElement("document.getElementById('next')",1000);
+        tapText("Открыть в фоновой вкладке");
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
+        runOnMainSync(()->{
+            android.view.View v=activity.findViewById(0x1020106);
+            if(!"Вкладки: 2".contentEquals(v.getContentDescription()))throw new AssertionError("Background tab count");
+            android.view.ViewGroup container=(android.view.ViewGroup)web.getParent();
+            if(container.getChildCount()!=1)throw new AssertionError("Background tab was loaded eagerly");
+        });
+        tapToolbar(0x1020106);
+        tapText("127.0.0.1");
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
+        awaitValue("document.title","\"Rowser next\"");
+        tapMenuItem("Найти на странице");
+        runOnMainSync(()->((EditText)activity.findViewById(0x1020108)).setText("navigation"));
+        boolean matched=false;
+        for(int i=0;i<30;i++){
+            SystemClock.sleep(250);String[] status={""};
+            runOnMainSync(()->status[0]=((android.widget.TextView)activity.findViewById(0x1020109)).getText().toString());
+            if("1/1".equals(status[0])){matched=true;break;}
+        }
+        if(!matched)throw new Exception("Find in page did not report match");
+        // Close search via its actual visible button; keyboard may consume system Back.
+        tapToolbar(0x102010a);
         localPassed=true;
-        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs");
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find");
     }
     // The test process exits at finish(); collect evidence while WebView is alive.
     private void capture(){
