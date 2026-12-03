@@ -100,7 +100,7 @@ public final class GoogleProbe extends Instrumentation{
     }
     private void tapMenuItem(String title)throws Exception{
         SystemClock.sleep(350);tapToolbar(0x1020107);
-        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов").contains(title))tapText("Настройки");
+        if(java.util.Arrays.asList("Адресная строка","Производительность","Аккумулятор и загрузка","Стартовая страница","Поисковик по умолчанию","Вкладки и быстрый доступ","Кэш и данные сайтов","При запуске","Блокировка рекламы").contains(title))tapText("Настройки");
         tapText(title);
     }
     private void tapText(String title)throws Exception{
@@ -119,7 +119,7 @@ public final class GoogleProbe extends Instrumentation{
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
                     if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
                         android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
-                        if(rect.width()>0&&rect.height()>0){if(n.isClickable()&&n.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)){waitForIdleSync();return;}touch(rect.centerX(),rect.centerY());return;}
+                        if(rect.width()>0&&rect.height()>0){if(n.isClickable()&&n.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)){waitForIdleSync();SystemClock.sleep(300);return;}touch(rect.centerX(),rect.centerY());SystemClock.sleep(300);return;}
                     }
                 }
                 long now=SystemClock.elapsedRealtime();
@@ -225,11 +225,12 @@ public final class GoogleProbe extends Instrumentation{
         evaluate("window.resizeCount=0;window.addEventListener('resize',()=>window.resizeCount++);true;");
         swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
         swipePage(.5f,.25f,.5f,.68f);awaitChrome(true,height[0],cssHeight);
-        tapMenuItem("Адресная строка");tapText("Свайп влево или вправо: показать");
-        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
-        swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
-        swipePage(.5f,.68f,.5f,.24f);awaitChrome(false,height[0],cssHeight);
+        tapMenuItem("Адресная строка");tapText("Свайп влево или вправо: скрыть / показать");
+        swipePage(.5f,.68f,.5f,.24f);awaitChrome(true,height[0],cssHeight);
+        swipePage(.25f,.45f,.75f,.45f);awaitChrome(false,height[0],cssHeight);
         swipePage(.75f,.45f,.25f,.45f);awaitChrome(true,height[0],cssHeight);
+        swipePage(.75f,.45f,.25f,.45f);awaitChrome(false,height[0],cssHeight);
+        swipePage(.25f,.45f,.75f,.45f);awaitChrome(true,height[0],cssHeight);
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
@@ -301,14 +302,20 @@ public final class GoogleProbe extends Instrumentation{
         throw new Exception("Timer lifecycle did not reach suspended="+expected);
     }
     private void settingsAcceptance()throws Exception{
-        tapMenuItem("Стартовая страница");tapText("Текущая страница");
+        tapMenuItem("Стартовая страница");tapText("Экспресс-панель");
+        tapMenuItem("Главная");awaitVisible(0x102010c);
+        tapMenuItem("Стартовая страница");tapText("Google");
+        tapMenuItem("Главная");awaitVisible(0x1020103);
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
         tapMenuItem("Поисковик по умолчанию");tapText("DuckDuckGo");
         // Verify preferences through the actual activity, without a public search dependency.
         android.content.SharedPreferences prefs=activity.getPreferences(android.content.Context.MODE_PRIVATE);
         if(prefs.getInt("search_engine",-1)!=2)throw new Exception("Search preference not saved");
         tapMenuItem("Поисковик по умолчанию");tapText("Google");
-        tapMenuItem("Стартовая страница");tapText("Google");
-        tapMenuItem("Вкладки и быстрый доступ");tapText("Повторно использовать открытые вкладки");tapText("Сохранить");
+        tapMenuItem("При запуске");tapText("Экспресс-панель");
+        if(prefs.getInt("startup_mode",-1)!=2)throw new Exception("Startup preference not saved");
+        tapMenuItem("При запуске");tapText("Последняя вкладка и восстановление сессии");
+        tapMenuItem("Вкладки и быстрый доступ");tapText("Не переключаться на открытые вкладки");
         if(prefs.getBoolean("reuse_tabs",true))throw new Exception("Reuse preference not saved");
     }
     private void energyAcceptance()throws Exception{

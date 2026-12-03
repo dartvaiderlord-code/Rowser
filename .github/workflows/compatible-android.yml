@@ -1,5 +1,5 @@
 name: Rowser Compatible Android
-run-name: Rowser Compatible 0.41 - ${{ github.ref_name }}
+run-name: Rowser Compatible 0.42 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -29,6 +29,11 @@ jobs:
           bash -n compat/classify-device.sh
           bash -n compat/test-classifier.sh
           bash compat/test-classifier.sh
+      - name: Test bundled ad-domain filter
+        run: |
+          mkdir -p /tmp/rowser-ad-test
+          javac -d /tmp/rowser-ad-test compat/android/AdBlock.java
+          java -cp /tmp/rowser-ad-test org.rowser.compat.AdBlock
       - name: Test Rust browser controller
         run: cargo test --manifest-path compat/Cargo.toml
       - name: Install Android SDK and NDK
@@ -41,7 +46,7 @@ jobs:
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rowser-compatible-0.41-android-arm64
+          name: rowser-compatible-0.42-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:

@@ -2,6 +2,8 @@
 use serde::{Serialize,Deserialize};
 use url::Url;
 const HOME:&str="https://www.google.com/";
+const EXPRESS:&str="rowser://start";
+fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
 const MAX_TABS:usize=6;
 pub fn allowed(raw:&str)->bool{
     raw.len()<=8192&&Url::parse(raw).ok().is_some_and(|u|
@@ -45,16 +47,20 @@ impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
         Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some()}
     }
-    fn reset_tabs(&mut self){
-        let title=Url::parse(&self.home).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"Вкладка".into());
-        self.tabs=vec![Tab{id:1,url:self.home.clone(),title}];self.active=1;self.next=2;self.closed=None;
+    fn title_for(url:&str)->String{
+        if url==EXPRESS{return "Экспресс-панель".into()}
+        Url::parse(url).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"Вкладка".into())
+    }
+    fn reset_tabs(&mut self,url:String){
+        let title=Self::title_for(&url);
+        self.tabs=vec![Tab{id:1,url,title}];self.active=1;self.next=2;self.closed=None;
     }
     fn restore(&mut self,value:&str)->bool{
         if value.len()>128*1024{return false}
         let Ok(session)=serde_json::from_str::<Session>(value)else{return false};
         if session.tabs.is_empty()||session.tabs.len()>MAX_TABS{return false}
         let mut ids=std::collections::HashSet::new();
-        if session.tabs.iter().any(|t|t.id<=0||t.id>=i32::MAX-1||!ids.insert(t.id)||!allowed(&t.url)||t.title.chars().count()>120)
+        if session.tabs.iter().any(|t|t.id<=0||t.id>=i32::MAX-1||!ids.insert(t.id)||!tab_url(&t.url)||t.title.chars().count()>120)
             ||!ids.contains(&session.active){return false}
         self.next=ids.iter().max().copied().unwrap_or(1)+1;
         self.tabs=session.tabs;self.active=session.active;self.closed=None;true
@@ -72,11 +78,13 @@ impl Browser{
     fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
         let mut load=None;
         match cmd{
-            "reset"=>{self.reset_tabs();load=Some(self.home.clone());},
-            "restore"=>{if !self.restore(value){self.reset_tabs();}},
+            "reset"=>{self.reset_tabs(self.home.clone());load=Some(self.home.clone());},
+            "reset_express"=>{self.reset_tabs(EXPRESS.into());load=Some(EXPRESS.into());},
+            "restore"=>{if !self.restore(value){self.reset_tabs(self.home.clone());}},
+            "express"=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=EXPRESS.into();t.title=Self::title_for(EXPRESS);}load=Some(EXPRESS.into());},
             "home_setting"=>{
-                if !allowed(value){return self.reply(None,Some("Неверная стартовая страница".into()),false)}
-                self.home=Url::parse(value).expect("validated URL").to_string();
+                if !tab_url(value){return self.reply(None,Some("Неверная стартовая страница".into()),false)}
+                self.home=if value==EXPRESS{EXPRESS.into()}else{Url::parse(value).expect("validated URL").to_string()};
             },
             "search_setting"=>{
                 if !(0..=3).contains(&id){return self.reply(None,Some("Неизвестный поисковик".into()),false)}
@@ -86,7 +94,7 @@ impl Browser{
                 if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
                 let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
                 let (url,title)=match cmd{
-                    "new"=>(self.home.clone(),Url::parse(&self.home).ok().and_then(|u|u.host_str().map(str::to_owned)).unwrap_or_else(||"Вкладка".into())),
+                    "new"=>(self.home.clone(),Self::title_for(&self.home)),
                     "reopen"=>match self.closed.take(){
                         Some(tab)=>(tab.url,tab.title),
                         None=>return self.reply(None,Some("Нет закрытых вкладок".into()),false)
@@ -117,7 +125,7 @@ impl Browser{
                         let reuse=cmd=="navigate_reuse"||cmd=="home_reuse";
                         let existing=if reuse {self.tabs.iter().find(|t|t.id!=self.active&&t.url==url).map(|t|t.id)}else{None};
                         if let Some(id)=existing{self.active=id;}else{
-                            if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}
+                            if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();if url==EXPRESS{t.title=Self::title_for(EXPRESS);}}
                             load=Some(url);
                         }
                     },
@@ -233,6 +241,20 @@ mod tests{
         assert!(!b.update_tab(99,1,"missing"));assert!(!b.update_tab(2,9,"invalid"));
         assert_eq!(b.tabs[1].url,"https://example.org/a");
         assert!(b.update_tab(2,0,"https://example.org/a"));
+    }
+    #[test] fn express_is_internal_only(){
+        let mut b=Browser::default();
+        assert!(!allowed(EXPRESS));assert!(target(EXPRESS).is_err());
+        assert!(b.command("open_link",0,EXPRESS).error.is_some());
+        assert!(b.command("home_setting",0,EXPRESS).error.is_none());
+        assert_eq!(b.command("reset",0,"").tabs[0].url,EXPRESS);
+        assert_eq!(b.command("new",0,"").load.as_deref(),Some(EXPRESS));
+        let saved=serde_json::to_string(&b.command("state",0,"")).unwrap();
+        assert!(b.restore(&saved));assert_eq!(b.tabs.len(),2);
+        b.command("home_setting",0,HOME);
+        assert_eq!(b.command("reset_express",0,"").tabs[0].title,"Экспресс-панель");
+        assert!(!b.update_tab(1,0,EXPRESS));
+        assert_eq!(b.command("reset",0,"").tabs[0].url,HOME);
     }
     #[test] fn configurable_home_and_search_and_reuse(){
         let mut b=Browser::default();
