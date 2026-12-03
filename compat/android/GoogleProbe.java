@@ -657,10 +657,29 @@ public final class GoogleProbe extends Instrumentation{
             if(!cold[0])throw new Exception("Express startup eagerly initialized web engine or find UI");
             startupReport="ROWSER_STARTUP_PASS native express only, activity_visible_ms="+elapsed;System.out.println(startupReport);
             prefs.edit().putInt("startup_mode",0).apply();
-            navigate(FIXTURE+"next.html");
+            runOnMainSync(()->{
+                EditText search=activity.findViewById(0x102010d);
+                if(search==null||search.hasFocus())throw new AssertionError("Express field missing or focused on cold start");
+                if(!"Rusty".contentEquals(activity.getApplicationInfo().loadLabel(activity.getPackageManager())))throw new AssertionError("Launcher name");
+                if(activity.getApplicationInfo().icon==0)throw new AssertionError("Launcher icon missing");
+                search.requestFocus();search.setText(FIXTURE+"next.html");
+                activity.findViewById(0x102010e).performClick();
+            });
             awaitVisible(0x1020103);
             runOnMainSync(()->web=activity.findViewById(0x1020103));
             awaitValue("document.title","\"Rowser next\"");
+            runOnMainSync(()->{
+                try{
+                    java.lang.reflect.Method command=activity.getClass().getDeclaredMethod("command",String.class,int.class,String.class);command.setAccessible(true);
+                    java.lang.reflect.Method apply=activity.getClass().getDeclaredMethod("apply",JSONObject.class,boolean.class);apply.setAccessible(true);
+                    apply.invoke(activity,command.invoke(activity,"express",0,""),true);
+                    EditText field=activity.findViewById(0x102010d);field.requestFocus();field.setText(FIXTURE+"next.html?express=ime");
+                    field.onEditorAction(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+                }catch(Exception e){throw new AssertionError(e);}
+            });
+            awaitVisible(0x1020103);runOnMainSync(()->web=activity.findViewById(0x1020103));
+            awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html?express=ime"));
+            System.out.println("ROWSER_EXPRESS_SEARCH_PASS native input button IME launcher branding");
             cacheAcceptance();
             settingsAcceptance();
             energyAcceptance();

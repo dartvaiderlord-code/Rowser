@@ -98,6 +98,7 @@ public final class MainActivity extends Activity {
     private int startupMode=0;
     private static final String EXPRESS="rowser://start";
     private ScrollView expressView;
+    private EditText expressSearch;
     private JSONArray shortcuts;
     private final Set<String> quickSites=new LinkedHashSet<>();
     private final Map<WebView,String> cacheKeys=new IdentityHashMap<>();
@@ -392,18 +393,44 @@ public final class MainActivity extends Activity {
         });
     }
     private void removeExpress(){
+        if(expressSearch!=null){
+            if(expressSearch.hasFocus()){
+                ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(expressSearch.getWindowToken(),0);
+                expressSearch.clearFocus();
+            }
+            expressSearch=null;
+        }
         if(expressView!=null){content.removeView(expressView);expressView=null;}
+    }
+    private void submitExpressSearch(){
+        EditText input=expressSearch;if(input==null)return;
+        String query=input.getText().toString().trim();if(query.isEmpty())return;
+        JSONObject state=command(reuseTabs?"navigate_reuse":"navigate",active,query);
+        if(!state.isNull("error"))return;
+        ((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(input.getWindowToken(),0);
+        root.requestFocus();
+        apply(state,true);
     }
     private void showExpress(){
         if(expressView!=null)return;
         loadShortcuts();
         expressView=new ScrollView(this);expressView.setId(0x102010c);expressView.setFillViewport(true);expressView.setBackgroundColor(PAPER);
         LinearLayout panel=new LinearLayout(this);panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(44),dp(20),dp(90));
-        TextView brand=label("Rowser",32,INK);brand.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));brand.setGravity(Gravity.CENTER);panel.addView(brand);
+        TextView brand=label("Rusty",32,INK);brand.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));brand.setGravity(Gravity.CENTER);panel.addView(brand);
         TextView subtitle=label("Экспресс-панель",14,MUTED);subtitle.setGravity(Gravity.CENTER);panel.addView(subtitle);
-        TextView search=label("Поиск в "+SEARCH_NAMES[searchEngine]+" или адрес",15,INK);search.setGravity(Gravity.CENTER_VERTICAL);search.setPadding(dp(16),0,dp(16),0);search.setBackground(ripple(FIELD,24));
-        LinearLayout.LayoutParams searchParams=new LinearLayout.LayoutParams(-1,dp(52));searchParams.setMargins(0,dp(24),0,dp(20));panel.addView(search,searchParams);
-        search.setOnClickListener(v->{setChromeHidden(false);address.requestFocus();address.post(()->((InputMethodManager)getSystemService(Context.INPUT_METHOD_SERVICE)).showSoftInput(address,InputMethodManager.SHOW_IMPLICIT));});
+        LinearLayout searchRow=new LinearLayout(this);searchRow.setGravity(Gravity.CENTER_VERTICAL);searchRow.setBackground(shape(FIELD,24));
+        expressSearch=new EditText(this);expressSearch.setId(0x102010d);expressSearch.setSingleLine(true);expressSearch.setTextSize(15);
+        expressSearch.setHint("Поиск в "+SEARCH_NAMES[searchEngine]+" или адрес");expressSearch.setTextColor(INK);expressSearch.setHintTextColor(MUTED);
+        expressSearch.setBackgroundColor(Color.TRANSPARENT);expressSearch.setPadding(dp(16),0,dp(4),0);
+        expressSearch.setInputType(android.text.InputType.TYPE_CLASS_TEXT|android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        expressSearch.setImeOptions(EditorInfo.IME_ACTION_SEARCH|EditorInfo.IME_FLAG_NO_EXTRACT_UI);
+        expressSearch.setOnEditorActionListener((v,a,event)->{
+            if(a==EditorInfo.IME_ACTION_SEARCH||a==EditorInfo.IME_ACTION_GO||(event!=null&&event.getKeyCode()==KeyEvent.KEYCODE_ENTER&&event.getAction()==KeyEvent.ACTION_UP)){submitExpressSearch();return true;}return false;
+        });
+        searchRow.addView(expressSearch,new LinearLayout.LayoutParams(0,dp(52),1));
+        ChromeButton searchGo=icon("go","Искать",this::submitExpressSearch);searchGo.setId(0x102010e);
+        searchRow.addView(searchGo,new LinearLayout.LayoutParams(dp(48),dp(52)));
+        LinearLayout.LayoutParams searchParams=new LinearLayout.LayoutParams(-1,dp(52));searchParams.setMargins(0,dp(24),0,dp(20));panel.addView(searchRow,searchParams);
         for(int i=0;i<shortcuts.length()+1&&i<13;i+=2){
             LinearLayout row=new LinearLayout(this);row.setGravity(Gravity.CENTER_VERTICAL);
             for(int j=i;j<Math.min(i+2,shortcuts.length()+1);j++){
@@ -423,6 +450,7 @@ public final class MainActivity extends Activity {
             panel.addView(row,new LinearLayout.LayoutParams(-1,-2));
         }
         expressView.addView(panel);content.addView(expressView,new FrameLayout.LayoutParams(-1,-1));
+        root.requestFocus();
     }
     private int chromeHeight(){
         return dp(56)+dp(2)+(findPanel!=null&&findPanel.getVisibility()==View.VISIBLE?dp(50):0);
@@ -479,7 +507,7 @@ public final class MainActivity extends Activity {
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
             trackingGesture=false;View page=gesturePage();
-            if(videoView==null&&page!=null&&findTarget==null&&!address.hasFocus()){
+            if(videoView==null&&page!=null&&findTarget==null&&!address.hasFocus()&&(expressSearch==null||!expressSearch.hasFocus())){
                 int[] location=new int[2];page.getLocationOnScreen(location);
                 float x=event.getRawX(),y=event.getRawY();
                 if(x>=location[0]&&x<location[0]+page.getWidth()&&y>=location[1]&&y<location[1]+page.getHeight()){
@@ -489,7 +517,7 @@ public final class MainActivity extends Activity {
         }else if(action==MotionEvent.ACTION_POINTER_DOWN||action==MotionEvent.ACTION_CANCEL){trackingGesture=false;touchView=null;}
         boolean handled=super.dispatchTouchEvent(event);
         if(action==MotionEvent.ACTION_UP){
-            if(trackingGesture&&touchView==gesturePage()&&videoView==null&&findTarget==null
+            if(trackingGesture&&touchView==gesturePage()&&videoView==null&&findTarget==null&&(expressSearch==null||!expressSearch.hasFocus())
                     &&event.getEventTime()-touchStarted<900){
                 float dx=event.getRawX()-touchX,dy=event.getRawY()-touchY;
                 boolean horizontal=Math.abs(dx)>dp(64)&&Math.abs(dx)>Math.abs(dy)*1.5f;
@@ -1124,7 +1152,7 @@ public final class MainActivity extends Activity {
                 case 8:cacheSettings();break;
                 case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
                 case 10:quickSettings();break;
-                case 11:new AlertDialog.Builder(this).setTitle("Rowser 0.46").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+                case 11:new AlertDialog.Builder(this).setTitle("Rusty 0.47").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             }
         }).setNegativeButton("Закрыть",null).show();
     }
@@ -1380,7 +1408,7 @@ public final class MainActivity extends Activity {
         w.setDownloadListener((url,ua,disposition,mime,length)->{if(!destroyed&&w==current())download(url,ua,disposition,mime);});
         return w;
     }
-    @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
+    @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(expressSearch!=null&&expressSearch.hasFocus()){root.requestFocus();return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();if(webEngineInitialized)flushCookiesAsync();}
     @Override protected void onStop(){activityStopped=true;if(!isChangingConfigurations())suspendTimers();super.onStop();}
