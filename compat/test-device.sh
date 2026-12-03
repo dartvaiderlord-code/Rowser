@@ -40,7 +40,7 @@ device shell rm -f /data/local/tmp/rowser-probe.png /data/local/tmp/rowser-probe
 device logcat -c
 # No pipe to tee: bound the entire instrumentation command; print the report afterwards.
 STATUS=0
-timeout --kill-after=5s 310s adb shell am instrument -w org.rowser.compat.test/.GoogleProbe >device-report/result.txt 2>&1 || STATUS=$?
+timeout --kill-after=5s 350s adb shell am instrument -w org.rowser.compat.test/.GoogleProbe >device-report/result.txt 2>&1 || STATUS=$?
 cat device-report/result.txt
 printf 'Instrumentation exit status: %s\n' "$STATUS"
 device shell am force-stop org.rowser.compat.test >/dev/null 2>&1 || true
@@ -56,5 +56,6 @@ if grep -q '^Google: BLOCKED' device-report/google-status.txt; then
 fi
 if [ -n "$GITHUB_STEP_SUMMARY" ]; then
   cat device-report/google-status.txt >> "$GITHUB_STEP_SUMMARY"
+  grep -E '^ROWSER_PERF ' device-report/result.txt >> "$GITHUB_STEP_SUMMARY" || true
 fi
 exit "$RESULT"

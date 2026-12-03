@@ -110,7 +110,7 @@ public final class GoogleProbe extends Instrumentation{
                 for(android.view.accessibility.AccessibilityNodeInfo n:nodes){
                     if((title.contentEquals(n.getText()==null?"":n.getText())||title.contentEquals(n.getContentDescription()==null?"":n.getContentDescription()))&&n.isEnabled()&&n.isVisibleToUser()){
                         android.graphics.Rect rect=new android.graphics.Rect();n.getBoundsInScreen(rect);
-                        if(rect.width()>0&&rect.height()>0){touch(rect.centerX(),rect.centerY());return;}
+                        if(rect.width()>0&&rect.height()>0){if(n.isClickable()&&n.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)){waitForIdleSync();return;}touch(rect.centerX(),rect.centerY());return;}
                     }
                 }
                 long now=SystemClock.elapsedRealtime();
@@ -132,7 +132,18 @@ public final class GoogleProbe extends Instrumentation{
         }
         return null;
     }
+    private void awaitVisible(int id)throws Exception{
+        long deadline=SystemClock.elapsedRealtime()+5000;
+        while(SystemClock.elapsedRealtime()<deadline){
+            boolean[] visible={false};
+            runOnMainSync(()->{View v=activity.findViewById(id);visible[0]=v!=null&&v.isShown()&&v.isEnabled()&&v.getWidth()>0&&v.getHeight()>0;});
+            if(visible[0])return;
+            SystemClock.sleep(120);
+        }
+        throw new Exception("View did not become visible: "+Integer.toHexString(id));
+    }
     private void tapToolbar(int id)throws Exception{
+        awaitVisible(id);
         int[] location=new int[2];boolean[] enabled={false};
         runOnMainSync(()->{
             View v=activity.findViewById(id);
@@ -254,6 +265,40 @@ public final class GoogleProbe extends Instrumentation{
         if(!saved)throw new Exception("Image did not appear in Pictures/Rowser");
         System.out.println("ROWSER_IMAGE_PASS clipboard PNG bytes and linked-image gallery save");
     }
+    private int residentViews(){
+        int[] count={0};
+        runOnMainSync(()->{
+            android.view.ViewGroup container=(android.view.ViewGroup)web.getParent();
+            for(int i=0;i<container.getChildCount();i++)if(container.getChildAt(i) instanceof WebView)count[0]++;
+        });return count[0];
+    }
+    private String performanceReport="";
+    private void performanceAcceptance()throws Exception{
+        // At least the two previously exercised tabs exist. Compare retained WebViews,
+        // not an asserted RAM reduction (Chromium may share renderer processes).
+        int before=residentViews();long beforePss=android.os.Debug.getPss();
+        if(before<2)throw new Exception("Expected two resident views before memory mode: "+before);
+        tapMenuItem("Производительность");tapText("Экономия памяти — только активная вкладка");
+        tapText("Включить");
+        long deadline=SystemClock.elapsedRealtime()+5000;
+        while(residentViews()!=1&&SystemClock.elapsedRealtime()<deadline)SystemClock.sleep(150);
+        int after=residentViews();if(after!=1)throw new Exception("Memory mode retained "+after+" WebViews");
+        SystemClock.sleep(500);long afterPss=android.os.Debug.getPss();
+        awaitValue("document.title","\"Rowser images\"");
+        tapToolbar(0x1020106);tapText("Rowser fixture");
+        runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.href",JSONObject.quote(FIXTURE+"index.html"));
+        awaitValue("document.title","\"Rowser fixture\"");
+        if(residentViews()!=1)throw new Exception("Memory budget not enforced after switching");
+        long start=SystemClock.elapsedRealtime();
+        navigate(FIXTURE+"next.html");awaitValue("document.title","\"Rowser next\"");
+        awaitValue("document.readyState","\"complete\"");
+        long elapsed=SystemClock.elapsedRealtime()-start;
+        String navigation=evaluate("(function(){let n=performance.getEntriesByType('navigation')[0];return n?Math.round(n.domContentLoadedEventEnd):null;})()");
+        performanceReport="ROWSER_PERF resident_before="+before+" resident_after="+after+" app_pss_kib_before="+beforePss+" app_pss_kib_after="+afterPss+" fixture_wait_ms="+elapsed+" dom_content_loaded_ms="+navigation;
+        System.out.println(performanceReport);
+        tapMenuItem("Производительность");tapText("Быстрый режим — сохранять загруженные вкладки");
+    }
     private String history(){
         String[] result={""};
         runOnMainSync(()->{
@@ -334,7 +379,8 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.readyState","\"complete\"");
         awaitValue("document.body.innerText.includes('navigation')","true");
         tapMenuItem("Найти на странице");
-        tapToolbar(0x1020108);sendStringSync("navigation");
+        awaitVisible(0x1020108);
+        runOnMainSync(()->{EditText input=activity.findViewById(0x1020108);input.requestFocus();input.setText("navigation");});
         boolean matched=false;
         String lastStatus="";
         for(int i=0;i<60;i++){
@@ -351,14 +397,15 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         chromeAcceptance();
         imageAcceptance();
+        performanceAcceptance();
         localPassed=true;
-        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find chrome");
+        System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find chrome images performance");
     }
     // The test process exits at finish(); collect evidence while WebView is alive.
     private void capture(){
         if(activity==null)return;
         try{
-            for(String cmd:new String[]{"screencap -p /data/local/tmp/rowser-probe.png","dumpsys meminfo org.rowser.compat > /data/local/tmp/rowser-probe-mem.txt"}){
+            for(String cmd:new String[]{"screencap -p /data/local/tmp/rowser-probe.png","sh -c 'dumpsys meminfo org.rowser.compat > /data/local/tmp/rowser-probe-mem.txt'"}){
                 try(android.os.ParcelFileDescriptor fd=getUiAutomation().executeShellCommand(cmd);
                     java.io.InputStream in=new java.io.FileInputStream(fd.getFileDescriptor())){
                     byte[] buf=new byte[512];while(in.read(buf)!=-1){}
@@ -386,12 +433,12 @@ public final class GoogleProbe extends Instrumentation{
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            capture();out.putString("stream","\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            capture();out.putString("stream","\n"+performanceReport+"\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            capture();out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){
             String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
-            capture();out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+performanceReport+"\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
         }
     }
 }

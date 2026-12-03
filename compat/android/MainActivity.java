@@ -39,6 +39,7 @@ public final class MainActivity extends Activity {
     static { System.loadLibrary("rowser_core"); }
     private static native String nativeCommand(String command,int id,String value);
     private static native boolean nativeAllowed(String value);
+    private static native boolean nativeUpdateTab(int id,int kind,String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
     private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
     private boolean webOnly=true;
@@ -73,7 +74,8 @@ public final class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback videoCallback;
     private WebView videoOwner;
     private JSONArray bookmarks=new JSONArray(),historyEntries=new JSONArray();
-    private boolean savePending=false;
+    private boolean savePending=false,sessionDirty=false,historyDirty=false,bookmarksDirty=false;
+    private boolean memorySaver=false;
     private final Runnable saveTask=()->{savePending=false;saveLocal();};
     private static final int BOOKMARK_LIMIT=100,HISTORY_LIMIT=120;
     private JSONObject command(String name,int id,String value){
@@ -205,6 +207,7 @@ public final class MainActivity extends Activity {
         setContentView(root);root.requestFocus();
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
+        memorySaver=getPreferences(MODE_PRIVATE).getBoolean("memory_saver",false);
         bookmarks=readEntries("bookmarks",BOOKMARK_LIMIT);historyEntries=readEntries("history",HISTORY_LIMIT);
         CookieManager.getInstance().setAcceptCookie(true);
         apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
@@ -304,14 +307,25 @@ public final class MainActivity extends Activity {
         return result;
     }
     private void queueSave(){
-        if(destroyed||savePending)return;savePending=true;uiHandler.postDelayed(saveTask,700);
+        if(destroyed||savePending||(!sessionDirty&&!historyDirty&&!bookmarksDirty))return;
+        savePending=true;uiHandler.postDelayed(saveTask,1200);
     }
     private void saveLocal(){
-        if(root==null)return;
-        JSONObject state=command("state",0,"");
-        getPreferences(MODE_PRIVATE).edit().putString("session",state.toString())
-            .putString("bookmarks",bookmarks.toString()).putString("history",historyEntries.toString()).apply();
+        if(root==null||(!sessionDirty&&!historyDirty&&!bookmarksDirty))return;
+        android.content.SharedPreferences.Editor edit=getPreferences(MODE_PRIVATE).edit();
+        boolean changed=false;
+        if(sessionDirty){
+            // Rust already returns valid JSON; no redundant Java decode/encode.
+            String snapshot=nativeCommand("state",0,"");
+            if(snapshot!=null){edit.putString("session",snapshot);sessionDirty=false;changed=true;}
+        }
+        if(bookmarksDirty){edit.putString("bookmarks",bookmarks.toString());bookmarksDirty=false;changed=true;}
+        if(historyDirty){edit.putString("history",historyEntries.toString());historyDirty=false;changed=true;}
+        if(changed)edit.apply();
     }
+    private void sessionChanged(){sessionDirty=true;queueSave();}
+    private void historyChanged(){historyDirty=true;queueSave();}
+    private void bookmarksChanged(){bookmarksDirty=true;queueSave();}
     private JSONObject entry(String url,String title){
         JSONObject item=new JSONObject();
         try{item.put("url",url);item.put("title",title==null||title.isEmpty()?url:title.substring(0,Math.min(title.length(),240)));item.put("time",System.currentTimeMillis());}catch(JSONException ignored){}
@@ -328,14 +342,20 @@ public final class MainActivity extends Activity {
     }
     private void rememberPage(WebView page,String url){
         if(!allowed(url)||url.length()>2048)return;
-        historyEntries=prepend(historyEntries,entry(url,page.getTitle()),HISTORY_LIMIT);queueSave();
+        String title=page.getTitle();
+        JSONObject first=historyEntries.optJSONObject(0);
+        // onPageFinished may fire repeatedly for the same document. Don't rebuild
+        // the entire history or write preferences for identical notifications.
+        String normalized=title==null||title.isEmpty()?url:title.substring(0,Math.min(title.length(),240));
+        if(first!=null&&url.equals(first.optString("url"))&&normalized.equals(first.optString("title")))return;
+        historyEntries=prepend(historyEntries,entry(url,title),HISTORY_LIMIT);historyChanged();
     }
     private void toggleBookmark(){
         if(!allowed(addressUrl)||addressUrl.length()>2048)return;
         int old=entryIndex(bookmarks,addressUrl);
         if(old>=0){bookmarks.remove(old);Toast.makeText(this,"Закладка удалена",Toast.LENGTH_SHORT).show();}
         else{bookmarks=prepend(bookmarks,entry(addressUrl,current()==null?"":current().getTitle()),BOOKMARK_LIMIT);Toast.makeText(this,"Закладка сохранена",Toast.LENGTH_SHORT).show();}
-        queueSave();
+        bookmarksChanged();
     }
     private void showLibrary(boolean stars){
         JSONArray entries=stars?bookmarks:historyEntries;
@@ -348,8 +368,8 @@ public final class MainActivity extends Activity {
         if(items.length==0){builder.setMessage("Пока пусто").show();return;}
         builder.setItems(items,(d,i)->apply(command("navigate",active,entries.optJSONObject(i).optString("url")),true));
         builder.setNeutralButton(stars?"Удалить закладку":"Очистить историю",(d,i)->{
-            if(stars)new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);queueSave();showLibrary(true);}).setNegativeButton("Отмена",null).show();
-            else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();queueSave();}).show();
+            if(stars)new AlertDialog.Builder(this).setTitle("Удалить закладку").setItems(items,(x,j)->{bookmarks.remove(j);bookmarksChanged();showLibrary(true);}).setNegativeButton("Отмена",null).show();
+            else new AlertDialog.Builder(this).setMessage("Удалить историю посещений?").setNegativeButton("Отмена",null).setPositiveButton("Удалить",(x,j)->{historyEntries=new JSONArray();historyChanged();}).show();
         });builder.show();
     }
     private void download(String url,String ua,String disposition,String mime){
@@ -554,6 +574,26 @@ public final class MainActivity extends Activity {
         findInput.setText("");findStatus.setText("");findPanel.setVisibility(View.GONE);settleChrome();
         if(focusPage&&current()!=null)current().requestFocus();
     }
+    private void performanceSettings(){
+        new AlertDialog.Builder(this).setTitle("Производительность")
+            .setSingleChoiceItems(new String[]{"Быстрый режим — сохранять загруженные вкладки","Экономия памяти — только активная вкладка"},memorySaver?1:0,(d,i)->{
+                if(i==1&&!memorySaver){
+                    d.dismiss();
+                    new AlertDialog.Builder(this).setTitle("Экономия памяти")
+                        .setMessage("Фоновые вкладки будут выгружены. Их адреса сохранятся, но история переходов, незаполненные формы и воспроизведение могут быть потеряны.")
+                        .setNegativeButton("Отмена",null).setPositiveButton("Включить",(x,j)->setMemorySaver(true)).show();
+                }else{setMemorySaver(i==1);d.dismiss();}
+            }).setNegativeButton("Отмена",null).show();
+    }
+    private void setMemorySaver(boolean enabled){
+        memorySaver=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("memory_saver",enabled).apply();
+        enforceMemoryBudget();
+    }
+    private void enforceMemoryBudget(){
+        if(!memorySaver)return;
+        // Never evict the current page; saved Rust tab metadata remains intact.
+        for(Integer id:new ArrayList<>(views.keySet()))if(id!=active)releaseView(id);
+    }
     private void menu(){
         PopupMenu popup=new PopupMenu(this,overflow);
         Menu menu=popup.getMenu();
@@ -573,7 +613,8 @@ public final class MainActivity extends Activity {
         menu.add(0,14,5,"История");
         menu.add(0,15,6,"Загрузки");
         menu.add(0,16,13,"Адресная строка");
-        menu.add(0,7,15,"О браузере");
+        menu.add(0,17,14,"Производительность");
+        menu.add(0,7,16,"О браузере");
         popup.setOnMenuItemClickListener(item->{
             switch(item.getItemId()){
                 case 1:if(current()!=null&&current().canGoForward())current().goForward();break;
@@ -591,7 +632,8 @@ public final class MainActivity extends Activity {
                 case 14:showLibrary(false);break;
                 case 15:showDownloads();break;
                 case 16:panelSettings();break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38.2").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 17:performanceSettings();break;
+                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.39").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
             }return true;
         });popup.show();
     }
@@ -647,7 +689,7 @@ public final class MainActivity extends Activity {
             String url=doLoad&&!state.isNull("load")?state.optString("load"):savedUrl(state,active);
             if(allowed(url)){showAddress(url);selected.loadUrl(url);selected.requestFocus();}
         }else{showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
-        updateNav();queueSave();
+        enforceMemoryBudget();updateNav();sessionChanged();
     }
     private void releaseView(int id){
         lastUrls.remove(id);lastTitles.remove(id);
@@ -666,14 +708,20 @@ public final class MainActivity extends Activity {
         }
     }
     private void updateNav(){
-        WebView w=current();back.setEnabled(w!=null&&w.canGoBack());
-        if(chromeHidden||videoView!=null){progress.setVisibility(View.INVISIBLE);return;}
-        if(w!=null){int n=w.getProgress();if(progress.getProgress()!=n)progress.setProgress(n);int visible=n<100?View.VISIBLE:View.INVISIBLE;if(progress.getVisibility()!=visible)progress.setVisibility(visible);}else progress.setVisibility(View.INVISIBLE);
+        WebView w=current();boolean canBack=w!=null&&w.canGoBack();
+        if(back.isEnabled()!=canBack)back.setEnabled(canBack);
+        updateProgress(w==null?100:w.getProgress());
+    }
+    private void updateProgress(int n){
+        // Use the progress callback's value directly, not two extra WebView queries.
+        int visible=chromeHidden||videoView!=null||n>=100?View.INVISIBLE:View.VISIBLE;
+        if(visible==View.VISIBLE&&progress.getProgress()!=n)progress.setProgress(n);
+        if(progress.getVisibility()!=visible)progress.setVisibility(visible);
     }
     private void pageChanged(int id,String url){
         if(destroyed||!views.containsKey(id))return;
-        if(url!=null&&!url.equals(lastUrls.get(id))&&allowed(url)){lastUrls.put(id,url);command("url",id,url);queueSave();}
-        if(id==active){if(url!=null&&allowed(url))showAddress(url);updateNav();}
+        if(url!=null&&!url.equals(lastUrls.get(id))&&nativeUpdateTab(id,0,url)){lastUrls.put(id,url);sessionChanged();}
+        if(id==active){if(url!=null&&url.equals(lastUrls.get(id))&&!url.equals(addressUrl))showAddress(url);updateNav();}
     }
     private WebView createView(int id){
         WebView w=new WebView(this);w.setId(0x1020103);WebSettings s=w.getSettings();
@@ -705,10 +753,10 @@ public final class MainActivity extends Activity {
             }
         });
         w.setWebChromeClient(new WebChromeClient(){
-            @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&id==active)updateNav();}
+            @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&view==current())updateProgress(n);}
             @Override public void onReceivedTitle(WebView view,String title){
                 if(destroyed||!views.containsKey(id)||title==null||title.equals(lastTitles.get(id)))return;
-                lastTitles.put(id,title);command("title",id,title);queueSave();
+                if(nativeUpdateTab(id,1,title)){lastTitles.put(id,title);sessionChanged();}
                 // Titles are read from Rust only when the tab list is opened.
             }
             @Override public void onShowCustomView(View view,CustomViewCallback callback){enterVideo(w,view,callback);}

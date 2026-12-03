@@ -47,6 +47,16 @@ impl Browser{
         self.next=ids.iter().max().copied().unwrap_or(1)+1;
         self.tabs=session.tabs;self.active=session.active;self.closed=None;true
     }
+    // Page callbacks only mutate one field. No tab clone or JSON serialization.
+    fn update_tab(&mut self,id:i32,kind:i32,value:&str)->bool{
+        if kind==0&&!allowed(value){return false}
+        let Some(tab)=self.tabs.iter_mut().find(|t|t.id==id)else{return false};
+        match kind{
+            0=>{if tab.url!=value{tab.url.clear();tab.url.push_str(value);}},
+            1=>{let title:String=value.chars().take(120).collect();if tab.title!=title{tab.title=title;}},
+            _=>return false
+        }true
+    }
     fn command(&mut self,cmd:&str,id:i32,value:&str)->Reply{
         let mut load=None;
         match cmd{
@@ -83,8 +93,8 @@ impl Browser{
                 Ok(url)=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==self.active){t.url=url.clone();}load=Some(url);},
                 Err(e)=>return self.reply(None,Some(e.into()),false)
             },
-            "url"=>{if allowed(value){if let Some(t)=self.tabs.iter_mut().find(|t|t.id==id){t.url=value.into();}}},
-            "title"=>{if let Some(t)=self.tabs.iter_mut().find(|t|t.id==id){t.title=value.chars().take(120).collect();}},
+            "url"=>{self.update_tab(id,0,value);},
+            "title"=>{self.update_tab(id,1,value);},
             "allow"=>return self.reply(None,None,allowed(value)),
             "state"=>{},
             _=>return self.reply(None,Some("Неизвестная команда".into()),false)
@@ -104,6 +114,16 @@ mod android{
         mut env:JNIEnv<'_>,_:JClass<'_>,value:JString<'_>
     )->jboolean{
         match env.get_string(&value){Ok(s)=>{let value:String=s.into();if allowed(&value){1}else{0}},Err(_)=>0}
+    }
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeUpdateTab(
+        mut env:JNIEnv<'_>,_:JClass<'_>,id:jint,kind:jint,value:JString<'_>
+    )->jboolean{
+        let value:String=match env.get_string(&value){Ok(s)=>s.into(),Err(_)=>return 0};
+        match STATE.get_or_init(||Mutex::new(Browser::default())).lock(){
+            Ok(mut state)=>if state.update_tab(id,kind,&value){1}else{0},
+            Err(_)=>0
+        }
     }
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeCommand(
@@ -169,6 +189,19 @@ mod tests{
         for _ in 0..3{b.command("new",0,"");}
         assert_eq!(b.tabs.len(),6);
         assert!(b.command("open_background",0,"https://example.net/").error.is_some());
+    }
+    #[test] fn metadata_fast_path_does_not_change_other_tabs(){
+        let mut b=Browser::default();
+        b.command("open_background",0,"https://example.com/");
+        assert!(b.update_tab(2,0,"https://example.org/a"));
+        assert!(b.update_tab(2,1,&"Я".repeat(200)));
+        assert_eq!(b.tabs[1].title.chars().count(),120);
+        assert_eq!(b.tabs[0].url,HOME);assert_eq!(b.active,1);
+        assert!(!b.update_tab(2,0,"file:///data/local"));
+        assert!(!b.update_tab(2,0,"https://user:pass@example.org/"));
+        assert!(!b.update_tab(99,1,"missing"));assert!(!b.update_tab(2,9,"invalid"));
+        assert_eq!(b.tabs[1].url,"https://example.org/a");
+        assert!(b.update_tab(2,0,"https://example.org/a"));
     }
     #[test] fn tabs_are_isolated_and_bounded(){
         let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();
