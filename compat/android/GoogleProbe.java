@@ -72,9 +72,14 @@ public final class GoogleProbe extends Instrumentation{
     private void awaitValue(String js,String expected)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+15000;
         String last="";
+        Object wanted=new JSONTokener(expected).nextValue();
         while(SystemClock.elapsedRealtime()<deadline){
             SystemClock.sleep(300);
-            try{last=evaluate(js);if(expected.equals(last))return;}catch(Exception ignored){}
+            try{
+                last=evaluate(js);
+                Object actual=new JSONTokener(last).nextValue();
+                if(java.util.Objects.equals(wanted,actual))return;
+            }catch(Exception ignored){}
         }
         throw new Exception("Local fixture mismatch, expected "+expected+" got "+last);
     }
@@ -126,6 +131,11 @@ public final class GoogleProbe extends Instrumentation{
         });return result[0];
     }
     private void localAcceptance()throws Exception{
+        // Regression: Android JSONObject.quote escapes slashes, Chromium may not.
+        // Compare parsed JSON string values, never serialized spellings.
+        if(!new JSONTokener(JSONObject.quote(FIXTURE+"next.html")).nextValue().equals(
+                new JSONTokener("\""+FIXTURE+"next.html\"").nextValue()))
+            throw new Exception("JSON comparison regression");
         navigate(FIXTURE+"index.html");
         awaitValue("document.getElementById('r')?.textContent","\"2,4,6\"");
         awaitValue("getComputedStyle(document.getElementById('r')).color","\"rgb(12, 34, 56)\"");

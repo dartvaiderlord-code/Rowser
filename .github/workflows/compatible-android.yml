@@ -12,7 +12,7 @@ concurrency:
 jobs:
   android:
     runs-on: ubuntu-24.04
-    timeout-minutes: 40
+    timeout-minutes: 18
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -22,6 +22,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
+      - name: Validate shell scripts and status classifier
+        run: |
+          bash -n compat/test-device.sh
+          bash -n compat/classify-device.sh
+          bash -n compat/test-classifier.sh
+          bash compat/test-classifier.sh
       - name: Test Rust browser controller
         run: cargo test --manifest-path compat/Cargo.toml
       - name: Install Android SDK and NDK
@@ -45,6 +51,7 @@ jobs:
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
       - name: Device acceptance (mandatory local tests, live Google status)
+        timeout-minutes: 8
         uses: reactivecircus/android-emulator-runner@v2
         with:
           api-level: 34
