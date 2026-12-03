@@ -1432,14 +1432,14 @@ public final class MainActivity extends Activity {
         PageView tracked=(PageView)page;
         // Fragment and SPA history stay native where possible.
         if(sameDocument(page.getUrl(),target)){tracked.savePosition();tracked.cancelPosition();}
-        else tracked.preparePosition(target,true);
+        else {tracked.preparePosition(target,true);tracked.historyAwaitingStart=true;}
         normalCache(page);page.goBackOrForward(direction);
     }
     private final class PageView extends WebView {
         final int tabId;
         String displayedUrl,restoreUrl;
         ScrollMemory.Point requestedPosition;
-        boolean positionLoading;
+        boolean positionLoading,historyAwaitingStart;
         int savedX,savedY,positionGeneration;
         Runnable positionRetry;
         PageView(int tabId){super(MainActivity.this);this.tabId=tabId;}
@@ -1450,7 +1450,7 @@ public final class MainActivity extends Activity {
         void cancelPosition(){
             positionGeneration++;
             if(positionRetry!=null){removeCallbacks(positionRetry);positionRetry=null;}
-            requestedPosition=null;restoreUrl=null;
+            requestedPosition=null;restoreUrl=null;historyAwaitingStart=false;
         }
         void preparePosition(String target,boolean restore){
             savePosition();cancelPosition();
@@ -1460,11 +1460,30 @@ public final class MainActivity extends Activity {
         }
         void positionStarted(String url){
             savePosition();
+            if(historyAwaitingStart){
+                historyAwaitingStart=false;
+                if(positionRetry!=null){removeCallbacks(positionRetry);positionRetry=null;}
+            }
             if(!Objects.equals(restoreUrl,url))cancelPosition();
             positionLoading=true;
         }
         void positionHistory(String url){
-            if(positionLoading)return;
+            if(positionLoading){
+                // History API traversals can update the URL without a full load.
+                // In that case keep Chromium's own scroll restoration, and stop
+                // suppressing position tracking once the traversal settles.
+                if(historyAwaitingStart&&Objects.equals(restoreUrl,url)&&positionRetry==null){
+                    final int token=positionGeneration;
+                    positionRetry=()->{
+                        positionRetry=null;
+                        if(token!=positionGeneration||!historyAwaitingStart||!Objects.equals(getUrl(),url))return;
+                        cancelPosition();positionLoading=false;displayedUrl=url;
+                        savedX=getScrollX();savedY=getScrollY();
+                    };
+                    postDelayed(positionRetry,500);
+                }
+                return;
+            }
             if(Objects.equals(displayedUrl,url))return;
             // History API/fragment changes do not replace the native WebView.
             savePosition();cancelPosition();displayedUrl=url;
@@ -1474,7 +1493,8 @@ public final class MainActivity extends Activity {
             if(!Objects.equals(url,getUrl()))return;
             // Do not write an outgoing page's coordinates to the incoming URL.
             if(!Objects.equals(restoreUrl,url))cancelPosition();
-            displayedUrl=url;positionLoading=false;
+            if(historyAwaitingStart&&positionRetry!=null){removeCallbacks(positionRetry);positionRetry=null;}
+            historyAwaitingStart=false;displayedUrl=url;positionLoading=false;
             savedX=getScrollX();savedY=getScrollY();
             resumePosition();
         }
@@ -1560,6 +1580,8 @@ public final class MainActivity extends Activity {
                     }
                     LiveHistory h=liveHistory.get(id);if(h!=null&&newDocument)discardForward(h);
                 }
+                PageView tracked=(PageView)view;
+                if(!request.isRedirect()&&!sameDocument(currentUrl,url)&&!tracked.positionLoading)tracked.preparePosition(url,false);
                 // Keep cache preference only for explicitly selected GET pages.
                 // Redirects may retain it only for the same normalized address.
                 if(request.isRedirect()){
