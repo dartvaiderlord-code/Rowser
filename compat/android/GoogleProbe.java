@@ -213,6 +213,47 @@ public final class GoogleProbe extends Instrumentation{
         tapMenuItem("Адресная строка");tapText("Прокрутка: вниз скрыть, вверх показать");
         System.out.println("ROWSER_CHROME_PASS stable native and CSS viewport, zero resize events, both gestures");
     }
+    private void imageAcceptance()throws Exception{
+        navigate(FIXTURE+"images.html");awaitValue("document.title","\"Rowser images\"");
+        awaitValue("document.getElementById('ordinary').naturalWidth","2");
+        pressElement("document.getElementById('ordinary')",1000);
+        tapText("Копировать изображение");
+        long deadline=SystemClock.elapsedRealtime()+15000;
+        boolean copied=false;
+        while(SystemClock.elapsedRealtime()<deadline){
+            boolean[] valid={false};
+            runOnMainSync(()->{
+                try{
+                    android.content.ClipboardManager cb=(android.content.ClipboardManager)activity.getSystemService(android.content.Context.CLIPBOARD_SERVICE);
+                    android.content.ClipData clip=cb.getPrimaryClip();
+                    if(clip==null||!clip.getDescription().hasMimeType("image/png"))return;
+                    android.net.Uri uri=clip.getItemAt(0).getUri();
+                    if(uri==null||!"org.rowser.compat.clipimages".equals(uri.getAuthority()))return;
+                    try(java.io.InputStream in=activity.getContentResolver().openInputStream(uri)){
+                        byte[] header=new byte[8];new java.io.DataInputStream(in).readFully(header);
+                        valid[0]=java.util.Arrays.equals(header,new byte[]{(byte)137,80,78,71,13,10,26,10});
+                    }
+                }catch(Exception ignored){}
+            });
+            if(valid[0]){copied=true;break;}
+            SystemClock.sleep(350);
+        }
+        if(!copied)throw new Exception("Image clipboard did not provide readable PNG bytes");
+        SystemClock.sleep(1500);
+        pressElement("document.getElementById('linked')",1000);
+        tapText("Скачать изображение");
+        boolean saved=false;
+        deadline=SystemClock.elapsedRealtime()+15000;
+        while(SystemClock.elapsedRealtime()<deadline){
+            android.net.Uri collection=android.provider.MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+            try(android.database.Cursor cursor=activity.getContentResolver().query(collection,new String[]{"_id","mime_type","_size"},"relative_path=? AND is_pending=0",new String[]{"Pictures/Rowser/"},null)){
+                if(cursor!=null&&cursor.moveToFirst()&&"image/png".equals(cursor.getString(1))&&cursor.getLong(2)>8){saved=true;break;}
+            }
+            SystemClock.sleep(350);
+        }
+        if(!saved)throw new Exception("Image did not appear in Pictures/Rowser");
+        System.out.println("ROWSER_IMAGE_PASS clipboard PNG bytes and linked-image gallery save");
+    }
     private String history(){
         String[] result={""};
         runOnMainSync(()->{
@@ -309,6 +350,7 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("document.title","\"Rowser next\"");
         tapMenuItem("История");sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);waitForIdleSync();
         chromeAcceptance();
+        imageAcceptance();
         localPassed=true;
         System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form tabs long-press background find chrome");
     }

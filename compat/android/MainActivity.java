@@ -59,6 +59,8 @@ public final class MainActivity extends Activity {
     private WebView findTarget;
     private final Handler uiHandler=new Handler(Looper.getMainLooper());
     private Runnable pendingFind;
+    private final java.util.concurrent.ExecutorService imageWorker=java.util.concurrent.Executors.newSingleThreadExecutor();
+    private boolean imageBusy=false;
     private FrameLayout root;
     private LinearLayout chromeLayer;
     private ValueAnimator chromeAnimation;
@@ -429,6 +431,59 @@ public final class MainActivity extends Activity {
             }else if(i==2){copyLink(url);}else if(i==3){shareLink(url);}
         }).setNegativeButton("Отмена",null).show();
     }
+    private void imageAction(WebView source,String url,boolean save){
+        if(destroyed||source!=current()||!allowed(url))return;
+        if(save&&Build.VERSION.SDK_INT<29){Toast.makeText(this,"Сохранение в галерею доступно с Android 10",Toast.LENGTH_LONG).show();return;}
+        if(imageBusy){Toast.makeText(this,"Дождитесь окончания предыдущей загрузки изображения",Toast.LENGTH_SHORT).show();return;}
+        imageBusy=true;
+        final String ua=source.getSettings().getUserAgentString();
+        Toast.makeText(this,save?"Сохранение изображения…":"Копирование изображения…",Toast.LENGTH_SHORT).show();
+        imageWorker.execute(()->{
+            ImageFiles.Image image=null;String error=null;
+            try{
+                image=ImageFiles.fetch(getApplicationContext(),url,ua);
+                if(save)ImageFiles.saveToPictures(getApplicationContext(),image);
+            }catch(java.io.IOException|RuntimeException e){
+                error=e instanceof java.io.IOException?e.getMessage():"Не удалось обработать изображение";
+            }
+            final ImageFiles.Image result=image;
+            final String failure=error;
+            if(save||failure!=null){if(result!=null)result.file.delete();}
+            if(!save&&failure==null&&result!=null)ImageFiles.prune(getApplicationContext(),result.file);
+            runOnUiThread(()->{
+                imageBusy=false;
+                if(destroyed){if(!save&&result!=null)result.file.delete();return;}
+                if(failure!=null||result==null){Toast.makeText(this,failure==null?"Не удалось получить изображение":failure,Toast.LENGTH_LONG).show();return;}
+                if(save){Toast.makeText(this,"Сохранено в Pictures/Rowser",Toast.LENGTH_SHORT).show();return;}
+                try{
+                    ClipboardManager clipboard=(ClipboardManager)getSystemService(Context.CLIPBOARD_SERVICE);
+                    if(clipboard==null)throw new IllegalStateException();
+                    clipboard.setPrimaryClip(ClipData.newUri(getContentResolver(),"Изображение",result.clipboardUri()));
+                    if(Build.VERSION.SDK_INT<33)Toast.makeText(this,"Изображение скопировано",Toast.LENGTH_SHORT).show();
+                }catch(RuntimeException e){result.file.delete();Toast.makeText(this,"Не удалось скопировать изображение",Toast.LENGTH_LONG).show();}
+            });
+        });
+    }
+    private void imageMenu(WebView source,String image,String link){
+        if(destroyed||source!=current()||!allowed(image))return;
+        TextView preview=label(image,13,MUTED);preview.setMaxLines(3);preview.setEllipsize(TextUtils.TruncateAt.END);preview.setPadding(dp(24),dp(8),dp(24),dp(4));
+        boolean linked=allowed(link);
+        String[] actions=linked?new String[]{"Копировать изображение","Скачать изображение","Копировать адрес изображения","Открыть изображение в новой вкладке","Открыть ссылку в новой вкладке","Открыть ссылку в фоне","Копировать ссылку","Поделиться ссылкой"}:
+            new String[]{"Копировать изображение","Скачать изображение","Копировать адрес изображения","Открыть изображение в новой вкладке"};
+        new AlertDialog.Builder(this).setTitle("Изображение").setView(preview).setItems(actions,(d,i)->{
+            if(destroyed||source!=current())return;
+            switch(i){
+                case 0:imageAction(source,image,false);break;
+                case 1:imageAction(source,image,true);break;
+                case 2:copyLink(image);break;
+                case 3:apply(command("open_link",0,image),true);break;
+                case 4:if(linked)apply(command("open_link",0,link),true);break;
+                case 5:if(linked)apply(command("open_background",0,link),false);break;
+                case 6:if(linked)copyLink(link);break;
+                case 7:if(linked)shareLink(link);break;
+            }
+        }).setNegativeButton("Отмена",null).show();
+    }
     private boolean longPressLink(WebView source){
         if(source!=current()||destroyed)return false;
         WebView.HitTestResult hit=source.getHitTestResult();if(hit==null)return false;
@@ -436,17 +491,25 @@ public final class MainActivity extends Activity {
         if(type==WebView.HitTestResult.SRC_ANCHOR_TYPE&&allowed(hit.getExtra())){
             linkMenu(source,hit.getExtra());return true;
         }
-        // Linked images need the anchor URL, not the image's src.
+        if(type==WebView.HitTestResult.IMAGE_TYPE){
+            String image=hit.getExtra();
+            if(allowed(image)){imageMenu(source,image,null);return true;}
+            return false;
+        }
         if(type==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE||type==WebView.HitTestResult.SRC_ANCHOR_TYPE){
             final String original=source.getUrl();
+            final boolean linkedImage=type==WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE;
             Handler answer=new Handler(Looper.getMainLooper(),msg->{
+                if(destroyed||source!=current()||!Objects.equals(original,source.getUrl()))return true;
                 String url=msg.getData().getString("url");
-                if(!destroyed&&source==current()&&Objects.equals(original,source.getUrl())&&allowed(url))linkMenu(source,url);
+                String image=msg.getData().getString("src");
+                if(linkedImage&&allowed(image))imageMenu(source,image,url);
+                else if(allowed(url))linkMenu(source,url);
                 return true;
             });
             source.requestFocusNodeHref(Message.obtain(answer,1));return true;
         }
-        // Leave selection, text input and ordinary images to WebView.
+        // Leave ordinary selection and text input to WebView.
         return false;
     }
     private void buildFindPanel(LinearLayout root){
@@ -528,7 +591,7 @@ public final class MainActivity extends Activity {
                 case 14:showLibrary(false);break;
                 case 15:showDownloads();break;
                 case 16:panelSettings();break;
-                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38.1").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
+                case 7:new AlertDialog.Builder(this).setTitle("Rowser 0.38.2").setMessage("Rust + Android System WebView (Chromium). Фоновые вкладки могут выгружаться при нехватке памяти.").setPositiveButton("OK",null).show();break;
             }return true;
         });popup.show();
     }
@@ -658,5 +721,5 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(chromeHidden){setChromeHidden(false);return;}if(findTarget!=null){closeFind(true);return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}WebView w=current();if(w!=null&&w.canGoBack())w.goBack();else super.onBackPressed();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null)w.onPause();CookieManager.getInstance().flush();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();}
-    @Override protected void onDestroy(){exitVideo();cancelChromeAnimation();destroyed=true;closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
+    @Override protected void onDestroy(){exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);for(WebView w:views.values()){content.removeView(w);w.stopLoading();w.destroy();}views.clear();super.onDestroy();}
 }
