@@ -37,13 +37,13 @@ public final class GoogleProbe extends Instrumentation{
     // Accept only a real, visible (possibly below the fold) HTTPS anchor for the requested domain.
     private String findLinkScript(String expected){
         return "(function(){const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',external=0,hidden=0;"+
-          "const hosts=new Set();for(const link of a){try{let u=new URL(link.href,location.href);"+
+          "const hosts=new Set(),samples=[];let errors=0;for(const link of a){try{let u=new URL(link.href,location.href);if(samples.length<40)samples.push({host:u.hostname,path:u.pathname.slice(0,100),label:(link.innerText||'').trim().slice(0,80),params:Array.from(u.searchParams.keys()).slice(0,10)});"+
           "if(u.hostname==='www.google.com'&&u.pathname==='/url'){const dest=u.searchParams.get('q')||u.searchParams.get('url');if(!dest)continue;u=new URL(dest);}"+
           "if(u.protocol!=='https:')continue;const host=u.hostname;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
           "if(host!==want&&!host.endsWith('.'+want))continue;const r=link.getBoundingClientRect();const style=getComputedStyle(link);"+
           "if(r.width<=0||r.height<=0||style.visibility==='hidden'||style.display==='none'){hidden++;continue;}"+
           "if(!link.innerText.trim()&&!link.getAttribute('aria-label')&&!link.querySelector('img[alt]'))continue;match=u.href;break;"+
-          "}catch(e){}}return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.length,external:external,hosts:Array.from(hosts),hidden: hidden,destination:match,text:document.body?document.body.innerText.slice(0,700):''});})()";
+          "}catch(e){errors++;}}return JSON.stringify({url:location.href,title:document.title,ready:document.readyState,links:a.length,external:external,hosts:Array.from(hosts),hidden: hidden,errors:errors,samples:samples,destination:match,text:document.body?document.body.innerText.slice(0,700):''});})()";
     }
     private JSONObject waitFor(String expected,boolean search)throws Exception{
         long deadline=SystemClock.elapsedRealtime()+45000;
@@ -141,6 +141,13 @@ public final class GoogleProbe extends Instrumentation{
         awaitValue("getComputedStyle(document.getElementById('r')).color","\"rgb(12, 34, 56)\"");
         awaitValue("localStorage.getItem('rowser-fixture')","\"ready\"");
         awaitValue("document.readyState","\"complete\"");
+        // Test the same result-link detector used against Google before going online.
+        JSONObject direct=json(findLinkScript("example.com"));
+        JSONObject redirected=json(findLinkScript("rust-lang.org"));
+        if(!"https://example.com/".equals(direct.optString("destination"))||
+           !"https://www.rust-lang.org/".equals(redirected.optString("destination"))||
+           !json(findLinkScript("not-a-result.invalid")).optString("destination").isEmpty())
+            throw new Exception("Result detector regression: "+direct+" / "+redirected);
         tapElement("document.getElementById('next')");
         awaitValue("location.href",JSONObject.quote(FIXTURE+"next.html"));
         awaitValue("document.title","\"Rowser next\"");
@@ -163,6 +170,18 @@ public final class GoogleProbe extends Instrumentation{
         localPassed=true;
         System.out.println("ROWSER_LOCAL_PASS js css storage link back forward form");
     }
+    // The test process exits at finish(); collect evidence while WebView is alive.
+    private void capture(){
+        if(activity==null)return;
+        try{
+            for(String cmd:new String[]{"screencap -p /data/local/tmp/rowser-probe.png","dumpsys meminfo org.rowser.compat > /data/local/tmp/rowser-probe-mem.txt"}){
+                try(android.os.ParcelFileDescriptor fd=getUiAutomation().executeShellCommand(cmd);
+                    java.io.InputStream in=new java.io.FileInputStream(fd.getFileDescriptor())){
+                    byte[] buf=new byte[512];while(in.read(buf)!=-1){}
+                }
+            }
+        }catch(Exception e){System.out.println("ROWSER_CAPTURE "+e);}
+    }
     @Override public void onStart(){
         Bundle out=new Bundle();
         try{
@@ -173,6 +192,9 @@ public final class GoogleProbe extends Instrumentation{
             localAcceptance();
             for(String[] pair:new String[][]{{"rust programming language","rust-lang.org"},{"Википедия","wikipedia.org"}}){
                 navigate(pair[0]);JSONObject result=waitFor(pair[1],true);
+                android.net.Uri searchUri=android.net.Uri.parse(result.optString("url"));
+                if(!"14".equals(searchUri.getQueryParameter("udm")))
+                    throw new Exception("Google Web search filter not retained: "+searchUri);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
                 String needle=JSONObject.quote(result.getString("destination"));
                 String expression="Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);if(u.hostname==='www.google.com'&&u.pathname==='/url'){let q=u.searchParams.get('q')||u.searchParams.get('url');if(q)u=new URL(q);}let r=x.getBoundingClientRect();return u.href==="+needle+"&&r.width>0&&r.height>0;}catch(e){return false}})";
@@ -180,12 +202,12 @@ public final class GoogleProbe extends Instrumentation{
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
             }
-            out.putString("stream","\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
+            capture();out.putString("stream","\nROWSER_LOCAL_PASS\nROWSER_DEVICE_PASS\n");finish(Activity.RESULT_OK,out);
         }catch(GoogleBlocked e){
-            out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_GOOGLE_BLOCKED: "+e.getMessage()+"\n");finish(Activity.RESULT_CANCELED,out);
         }catch(Throwable e){
             String h="";try{if(web!=null)h=history();}catch(Throwable ignored){}
-            out.putString("stream","\nROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
+            capture();out.putString("stream","\n"+(localPassed?"ROWSER_LOCAL_PASS\n":"")+"ROWSER_DEVICE_FAIL: "+e+"\nROWSER_HISTORY "+h+"\n");finish(Activity.RESULT_CANCELED,out);
         }
     }
 }

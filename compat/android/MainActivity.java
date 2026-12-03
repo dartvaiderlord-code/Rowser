@@ -18,7 +18,7 @@ public final class MainActivity extends Activity {
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
     private final Map<Integer,Button> tabButtons=new HashMap<>();
     private final Map<Integer,String> lastUrls=new HashMap<>(),lastTitles=new HashMap<>();
-    private boolean webOnly=false;
+    private boolean webOnly=true;
     private int active=0;
     private LinearLayout tabs;
     private FrameLayout content;
@@ -69,7 +69,7 @@ public final class MainActivity extends Activity {
         progress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);progress.setMax(100);
         root.addView(progress,new LinearLayout.LayoutParams(-1,dp(3)));
         content=new FrameLayout(this);root.addView(content,new LinearLayout.LayoutParams(-1,0,1));
-        setContentView(root);webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",false);CookieManager.getInstance().setAcceptCookie(true);
+        setContentView(root);webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);CookieManager.getInstance().setAcceptCookie(true);
         apply(command("reset",0,""),true);
     }
     private WebView current(){return views.get(active);}
