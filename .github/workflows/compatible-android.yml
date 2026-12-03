@@ -10,7 +10,8 @@ concurrency:
   group: compat-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  android:
+  apk:
+    name: Build and verify ARM64 APK
     runs-on: ubuntu-24.04
     timeout-minutes: 18
     steps:
@@ -43,6 +44,24 @@ jobs:
           name: rowser-compatible-0.35-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
+  device:
+    name: Android device and Google acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+      - uses: actions/checkout@v5
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,x86_64-linux-android
+      - name: Install Android SDK and NDK
+        run: |
+          SDK="$ANDROID_HOME"
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" 'platforms;android-34' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Build emulator APK
         run: bash compat/build.sh x86_64
       - name: Enable KVM

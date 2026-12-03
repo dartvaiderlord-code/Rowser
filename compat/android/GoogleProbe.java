@@ -35,11 +35,12 @@ public final class GoogleProbe extends Instrumentation{
     }
     // Search all anchors in the rendered document, not the first 500 links.
     // Accept only a real, visible (possibly below the fold) HTTPS anchor for the requested domain.
+    // Shared resolver for discovery AND click selection. Google currently serves /goto.
+    private static final String LINK_RESOLVER="function resultUrl(link){let u=new URL(link.href,location.href);if(u.hostname==='www.google.com'&&u.protocol==='https:'&&(u.pathname==='/url'||u.pathname==='/goto')){const dest=u.searchParams.get('url')||u.searchParams.get('q');if(!dest)return null;u=new URL(dest);}return u.protocol==='https:'?u:null;}";
     private String findLinkScript(String expected){
-        return "(function(){const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',external=0,hidden=0;"+
+        return "(function(){"+LINK_RESOLVER+"const want="+JSONObject.quote(expected)+";const a=document.querySelectorAll('a[href]');let match='',external=0,hidden=0;"+
           "const hosts=new Set(),samples=[];let errors=0;for(const link of a){try{let u=new URL(link.href,location.href);if(samples.length<40)samples.push({host:u.hostname,path:u.pathname.slice(0,100),label:(link.innerText||'').trim().slice(0,80),params:Array.from(u.searchParams.keys()).slice(0,10)});"+
-          "if(u.hostname==='www.google.com'&&u.pathname==='/url'){const dest=u.searchParams.get('q')||u.searchParams.get('url');if(!dest)continue;u=new URL(dest);}"+
-          "if(u.protocol!=='https:')continue;const host=u.hostname;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
+          "u=resultUrl(link);if(!u)continue;const host=u.hostname;if(!host.endsWith('.google.com')&&host!=='google.com'){external++;if(hosts.size<25)hosts.add(host);}"+
           "if(host!==want&&!host.endsWith('.'+want))continue;const r=link.getBoundingClientRect();const style=getComputedStyle(link);"+
           "if(r.width<=0||r.height<=0||style.visibility==='hidden'||style.display==='none'){hidden++;continue;}"+
           "if(!link.innerText.trim()&&!link.getAttribute('aria-label')&&!link.querySelector('img[alt]'))continue;match=u.href;break;"+
@@ -144,8 +145,10 @@ public final class GoogleProbe extends Instrumentation{
         // Test the same result-link detector used against Google before going online.
         JSONObject direct=json(findLinkScript("example.com"));
         JSONObject redirected=json(findLinkScript("rust-lang.org"));
+        JSONObject gotoResult=json(findLinkScript("wikipedia.org"));
         if(!"https://example.com/".equals(direct.optString("destination"))||
            !"https://www.rust-lang.org/".equals(redirected.optString("destination"))||
+           !"https://ru.wikipedia.org/wiki/Википедия".equals(java.net.URLDecoder.decode(gotoResult.optString("destination"),"UTF-8"))||
            !json(findLinkScript("not-a-result.invalid")).optString("destination").isEmpty())
             throw new Exception("Result detector regression: "+direct+" / "+redirected);
         tapElement("document.getElementById('next')");
@@ -197,7 +200,7 @@ public final class GoogleProbe extends Instrumentation{
                     throw new Exception("Google Web search filter not retained: "+searchUri);
                 System.out.println("ROWSER_DEVICE Google query="+pair[0]+" result="+result.optString("destination"));
                 String needle=JSONObject.quote(result.getString("destination"));
-                String expression="Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=new URL(x.href);if(u.hostname==='www.google.com'&&u.pathname==='/url'){let q=u.searchParams.get('q')||u.searchParams.get('url');if(q)u=new URL(q);}let r=x.getBoundingClientRect();return u.href==="+needle+"&&r.width>0&&r.height>0;}catch(e){return false}})";
+                String expression="(function(){"+LINK_RESOLVER+"return Array.from(document.querySelectorAll('a[href]')).find(x=>{try{let u=resultUrl(x);let r=x.getBoundingClientRect();return u&&u.href==="+needle+"&&r.width>0&&r.height>0;}catch(e){return false}});})()";
                 tapElement(expression);
                 JSONObject followed=waitFor(pair[1],false);
                 System.out.println("ROWSER_DEVICE followed="+followed.optString("url"));
