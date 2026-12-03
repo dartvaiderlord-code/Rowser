@@ -91,3 +91,36 @@ jobs:
           name: rowser-device-acceptance
           path: compat/device-report
           if-no-files-found: warn
+
+  release:
+    name: Publish Rusty 0.48 preview APK
+    needs: [apk, device]
+    if: ${{ always() && needs.apk.result == 'success' && github.ref == 'refs/heads/compat-0.48' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: rusty-0.48-android-arm64
+          path: release
+      - name: Publish verified build as prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          DEVICE_RESULT: ${{ needs.device.result }}
+        run: |
+          set -euo pipefail
+          tag=v0.48.0
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists; preserving its original assets."
+            exit 0
+          fi
+          mv release/rowser-arm64-v8a.apk release/Rusty-0.48.0-arm64.apk
+          (
+            cd release
+            sha256sum Rusty-0.48.0-arm64.apk > SHA256SUMS.txt
+          )
+          printf 'Rusty 0.48.0 — Android ARM64 preview.\n\nAPK build, Rust tests and APK signature verification: passed.\nAndroid device acceptance: %s.\n\nDebug-signed build; installation over an older build may require the same signing key. Back up data before uninstalling.\n\nSource commit: %s\nCI: https://github.com/%s/actions/runs/%s\n' "$DEVICE_RESULT" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
+          gh release create "$tag" release/Rusty-0.48.0-arm64.apk release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Rusty 0.48.0 (preview)" --notes-file release-notes.md --prerelease --latest=false
