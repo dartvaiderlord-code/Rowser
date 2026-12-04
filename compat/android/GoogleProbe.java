@@ -530,7 +530,7 @@ public final class GoogleProbe extends Instrumentation{
             for(int i=0;i<100;i++){JSONObject row=new JSONObject();row.put("title","Widget "+i);row.put("url",FIXTURE+"next.html?widget="+i);rows.put(row);}
             prefs.edit().putString("bookmarks",rows.toString()).commit();
             java.util.List<?> data=(java.util.List<?>)snapshot.invoke(null,activity,2);
-            if(data.size()!=100)throw new Exception("Bookmarks widget truncated");
+            if(data.size()!=100||((java.util.List<?>)snapshot.invoke(null,activity,3)).size()!=100)throw new Exception("Bookmarks widget truncated");
             Object first=data.get(0);java.lang.reflect.Field key=first.getClass().getDeclaredField("key");key.setAccessible(true);
             Intent click=new Intent("org.rowser.compat.widget.LINK").putExtra("widget_kind",2).putExtra("widget_key",(String)key.get(first));
             if(!(FIXTURE+"next.html?widget=0").equals(resolve.invoke(null,activity,click)))throw new Exception("Widget click did not resolve saved URL");
@@ -539,12 +539,21 @@ public final class GoogleProbe extends Instrumentation{
             click.putExtra("widget_key",(String)key.get(first));
             final int count=residentViews();
             runOnMainSync(()->{try{
-                for(int kind=0;kind<3;kind++){
+                for(int kind=0;kind<4;kind++){
                     android.widget.RemoteViews rv=(android.widget.RemoteViews)render.invoke(null,activity,4200+kind,kind);
                     if(rv==null)throw new AssertionError("Widget layout missing");
                     android.os.Parcel parcel=android.os.Parcel.obtain();
                     try{rv.writeToParcel(parcel,0);if(parcel.dataSize()>900000)throw new AssertionError("Widget binder payload too large");}finally{parcel.recycle();}
-                    if(kind==0&&rv.apply(activity,new android.widget.FrameLayout(activity))==null)throw new AssertionError("Search widget inflate failed");
+                    if(kind==0){
+                        View root=rv.apply(activity,new android.widget.FrameLayout(activity));
+                        int width=(int)(320*activity.getResources().getDisplayMetrics().density);
+                        int height=(int)(96*activity.getResources().getDisplayMetrics().density);
+                        root.measure(View.MeasureSpec.makeMeasureSpec(width,View.MeasureSpec.EXACTLY),View.MeasureSpec.makeMeasureSpec(height,View.MeasureSpec.EXACTLY));
+                        root.layout(0,0,width,height);
+                        int barId=activity.getResources().getIdentifier("widget_search_bar","id",activity.getPackageName());
+                        View bar=root.findViewById(barId);
+                        if(bar==null||Math.abs(bar.getHeight()-46*activity.getResources().getDisplayMetrics().density)>2)throw new AssertionError("Search bar expanded to host height");
+                    }
                 }
             }catch(Exception e){throw new AssertionError(e);}});
             if(residentViews()!=count)throw new Exception("Rendering widgets allocated WebView");
@@ -557,7 +566,7 @@ public final class GoogleProbe extends Instrumentation{
                 ((android.view.inputmethod.InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);
                 address.clearFocus();web.requestFocus();
             }catch(Exception e){throw new AssertionError(e);}});
-            extraReport+="ROWSER_WIDGETS_PASS three_layouts=PASS bookmarks=100 click=PASS search=PASS no_extra_webview=PASS\n";
+            extraReport+="ROWSER_WIDGETS_PASS four_layouts=PASS thin_search=PASS compact_list=PASS bookmarks=100 click=PASS search=PASS no_extra_webview=PASS\n";
         }finally{
             android.content.SharedPreferences.Editor restore=prefs.edit();if(old==null)restore.remove("bookmarks");else restore.putString("bookmarks",old);restore.commit();
         }

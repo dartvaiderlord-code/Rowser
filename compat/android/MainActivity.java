@@ -944,7 +944,7 @@ public final class MainActivity extends Activity {
         if(bookmarksDirty){edit.putString("bookmarks",bookmarks.toString());bookmarksDirty=false;changed=true;}
         if(historyDirty){edit.putString("history",historyEntries.toString());historyDirty=false;changed=true;}
         if(changed)edit.apply();
-        if(refreshBookmarks)RustyWidgets.refresh(this,RustyWidgets.BOOKMARKS);
+        if(refreshBookmarks)RustyWidgets.refreshBookmarks(this);
     }
     private void sessionChanged(){sessionDirty=true;queueSave();}
     private void historyChanged(){historyDirty=true;queueSave();}
@@ -1627,7 +1627,7 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.54.2").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.54.3").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
             case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;

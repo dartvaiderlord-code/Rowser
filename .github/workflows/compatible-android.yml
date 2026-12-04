@@ -1,5 +1,5 @@
 name: Rusty Android
-run-name: Rusty 0.54.2 - ${{ github.ref_name }}
+run-name: Rusty 0.54.3 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -52,7 +52,7 @@ jobs:
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rusty-0.54.2-android-arm64
+          name: rusty-0.54.3-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:
@@ -99,9 +99,9 @@ jobs:
           if-no-files-found: warn
 
   release:
-    name: Publish Rusty 0.54.2 preview APK
+    name: Publish Rusty 0.54.3 preview APK
     needs: [apk, device]
-    if: ${{ always() && needs.apk.result == 'success' && github.ref == 'refs/heads/compat-0.54.2' }}
+    if: ${{ always() && needs.apk.result == 'success' && github.ref == 'refs/heads/compat-0.54.3' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -109,7 +109,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rusty-0.54.2-android-arm64
+          name: rusty-0.54.3-android-arm64
           path: release
       - name: Publish verified build as prerelease
         env:
@@ -118,15 +118,15 @@ jobs:
           DEVICE_RESULT: ${{ needs.device.result }}
         run: |
           set -euo pipefail
-          tag=v0.54.2
+          tag=v0.54.3
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release already exists; preserving its original assets."
             exit 0
           fi
-          mv release/rowser-arm64-v8a.apk release/Rusty-0.54.2-arm64.apk
+          mv release/rowser-arm64-v8a.apk release/Rusty-0.54.3-arm64.apk
           (
             cd release
-            sha256sum Rusty-0.54.2-arm64.apk > SHA256SUMS.txt
+            sha256sum Rusty-0.54.3-arm64.apk > SHA256SUMS.txt
           )
-          printf 'Rusty 0.54.2 — Android ARM64 preview.\n\nAPK build, Rust tests and APK signature verification: passed.\nAndroid device acceptance: %s.\n\nDebug-signed build; installation over an older build may require the same signing key. Back up data before uninstalling.\n\nSource commit: %s\nCI: https://github.com/%s/actions/runs/%s\n' "$DEVICE_RESULT" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
-          gh release create "$tag" release/Rusty-0.54.2-arm64.apk release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Rusty 0.54.2 (preview)" --notes-file release-notes.md --prerelease --latest=false
+          printf 'Rusty 0.54.3 — Android ARM64 preview.\n\nAPK build, Rust tests and APK signature verification: passed.\nAndroid device acceptance: %s.\n\nDebug-signed build; installation over an older build may require the same signing key. Back up data before uninstalling.\n\nSource commit: %s\nCI: https://github.com/%s/actions/runs/%s\n' "$DEVICE_RESULT" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
+          gh release create "$tag" release/Rusty-0.54.3-arm64.apk release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Rusty 0.54.3 (preview)" --notes-file release-notes.md --prerelease --latest=false

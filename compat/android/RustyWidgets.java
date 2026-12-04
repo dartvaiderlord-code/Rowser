@@ -24,7 +24,7 @@ import java.util.Locale;
 
 /** Native launcher widgets. Never initializes Rust, WebView or a network client. */
 public final class RustyWidgets {
-    static final int SEARCH=0, EXPRESS=1, BOOKMARKS=2;
+    static final int SEARCH=0, EXPRESS=1, BOOKMARKS=2, COMPACT_BOOKMARKS=3;
     static final String ACTION_SEARCH="org.rowser.compat.widget.SEARCH";
     static final String ACTION_EXPRESS="org.rowser.compat.widget.EXPRESS";
     static final String ACTION_BOOKMARKS="org.rowser.compat.widget.BOOKMARKS";
@@ -69,7 +69,7 @@ public final class RustyWidgets {
         }catch(java.security.NoSuchAlgorithmException e){throw new AssertionError(e);}
     }
     static List<Entry> snapshot(Context c,int kind){
-        if(kind!=EXPRESS&&kind!=BOOKMARKS)return Collections.emptyList();
+        if(kind!=EXPRESS&&kind!=BOOKMARKS&&kind!=COMPACT_BOOKMARKS)return Collections.emptyList();
         ArrayList<Entry> list=new ArrayList<>();
         String raw=prefs(c).getString(kind==EXPRESS?"express_shortcuts":"bookmarks",kind==EXPRESS?"":"[]");
         if(kind==EXPRESS&&raw.isEmpty()){
@@ -116,16 +116,19 @@ public final class RustyWidgets {
         else flags|=PendingIntent.FLAG_IMMUTABLE;
         return PendingIntent.getActivity(c,widgetId,i,flags);
     }
-    private static RemoteViews row(Context c,Entry item,Palette p){
-        RemoteViews v=new RemoteViews(c.getPackageName(),R.layout.widget_item);
+    private static RemoteViews row(Context c,Entry item,Palette p,int kind){
+        boolean compact=kind==COMPACT_BOOKMARKS;
+        RemoteViews v=new RemoteViews(c.getPackageName(),compact?R.layout.widget_compact_item:R.layout.widget_item);
         String mark=item.host.isEmpty()?"?":item.host.substring(0,item.host.offsetByCodePoints(0,1)).toUpperCase(Locale.ROOT);
         v.setTextViewText(R.id.widget_mark,mark);
         v.setTextColor(R.id.widget_mark,p.accent);
         v.setTextViewText(R.id.widget_item_title,item.title);
         v.setTextColor(R.id.widget_item_title,p.ink);
-        v.setTextViewText(R.id.widget_host,item.host);
-        v.setTextColor(R.id.widget_host,p.muted);
-        v.setInt(R.id.widget_item_root,"setBackgroundColor",p.field);
+        if(!compact){
+            v.setTextViewText(R.id.widget_host,item.host);
+            v.setTextColor(R.id.widget_host,p.muted);
+            v.setInt(R.id.widget_item_root,"setBackgroundColor",p.field);
+        }
         v.setOnClickFillInIntent(R.id.widget_item_root,new Intent().putExtra(KEY,item.key));
         return v;
     }
@@ -133,24 +136,26 @@ public final class RustyWidgets {
         Palette p=new Palette(c);
         if(kind==SEARCH){
             RemoteViews v=new RemoteViews(c.getPackageName(),R.layout.widget_search);
-            v.setInt(R.id.widget_root,"setBackgroundResource",p.background);
+            v.setInt(R.id.widget_search_bar,"setBackgroundResource",p.background);
             v.setTextColor(R.id.widget_title,p.ink);
             v.setTextColor(R.id.widget_action,p.accent);
-            v.setOnClickPendingIntent(R.id.widget_root,launch(c,id,kind,ACTION_SEARCH,false));
+            v.setOnClickPendingIntent(R.id.widget_search_bar,launch(c,id,kind,ACTION_SEARCH,false));
             v.setOnClickPendingIntent(R.id.widget_action,launch(c,id,kind,ACTION_SEARCH,false));
             return v;
         }
-        RemoteViews v=new RemoteViews(c.getPackageName(),R.layout.widget_collection);
+        boolean compact=kind==COMPACT_BOOKMARKS;
+        RemoteViews v=new RemoteViews(c.getPackageName(),compact?R.layout.widget_compact_bookmarks:R.layout.widget_collection);
         v.setInt(R.id.widget_root,"setBackgroundResource",p.background);
-        v.setTextViewText(R.id.widget_title,kind==EXPRESS?"Экспресс-панель":"Закладки");
-        v.setTextColor(R.id.widget_title,p.ink);
-        v.setTextColor(R.id.widget_action,p.accent);
+        if(!compact){
+            v.setTextViewText(R.id.widget_title,kind==EXPRESS?"Экспресс-панель":"Закладки");
+            v.setTextColor(R.id.widget_title,p.ink);
+            v.setTextColor(R.id.widget_action,p.accent);
+        }
         v.setTextColor(R.id.widget_empty,p.muted);
         v.setTextViewText(R.id.widget_empty,kind==EXPRESS?"Добавьте ярлыки в Rusty":"Добавьте закладки в Rusty");
         String action=kind==EXPRESS?ACTION_EXPRESS:ACTION_BOOKMARKS;
         PendingIntent open=launch(c,id,kind,action,false);
-        v.setOnClickPendingIntent(R.id.widget_header,open);
-        v.setOnClickPendingIntent(R.id.widget_action,open);
+        if(!compact){v.setOnClickPendingIntent(R.id.widget_header,open);v.setOnClickPendingIntent(R.id.widget_action,open);}
         v.setOnClickPendingIntent(R.id.widget_empty,open);
         v.setPendingIntentTemplate(R.id.widget_grid,launch(c,id,kind,ACTION_LINK,true));
         v.setEmptyView(R.id.widget_grid,R.id.widget_empty);
@@ -158,7 +163,7 @@ public final class RustyWidgets {
             // No bound service on Android 12+: the launcher receives a bounded collection.
             RemoteViews.RemoteCollectionItems.Builder items=new RemoteViews.RemoteCollectionItems.Builder().setViewTypeCount(1);
             long index=0;
-            for(Entry item:snapshot(c,kind))items.addItem(index++,row(c,item,p));
+            for(Entry item:snapshot(c,kind))items.addItem(index++,row(c,item,p,kind));
             v.setRemoteAdapter(R.id.widget_grid,items.build());
         }else{
             Intent service=new Intent(c,CollectionService.class).putExtra(KIND,kind)
@@ -175,13 +180,14 @@ public final class RustyWidgets {
     }
     static void refresh(Context c,int kind){
         AppWidgetManager manager=AppWidgetManager.getInstance(c);
-        Class<?> provider=kind==SEARCH?Search.class:kind==EXPRESS?Express.class:Bookmarks.class;
+        Class<?> provider=kind==SEARCH?Search.class:kind==EXPRESS?Express.class:kind==COMPACT_BOOKMARKS?CompactBookmarks.class:Bookmarks.class;
         int[] ids=manager.getAppWidgetIds(new ComponentName(c,provider));
         for(int id:ids)update(c,manager,id,kind);
     }
     static void refreshAll(Context c){
-        refresh(c,SEARCH);refresh(c,EXPRESS);refresh(c,BOOKMARKS);
+        refresh(c,SEARCH);refresh(c,EXPRESS);refreshBookmarks(c);
     }
+    static void refreshBookmarks(Context c){refresh(c,BOOKMARKS);refresh(c,COMPACT_BOOKMARKS);}
     public abstract static class Provider extends AppWidgetProvider {
         protected abstract int kind();
         @Override public void onUpdate(Context c,AppWidgetManager m,int[] ids){
@@ -198,6 +204,7 @@ public final class RustyWidgets {
     public static final class Search extends Provider {protected int kind(){return SEARCH;}}
     public static final class Express extends Provider {protected int kind(){return EXPRESS;}}
     public static final class Bookmarks extends Provider {protected int kind(){return BOOKMARKS;}}
+    public static final class CompactBookmarks extends Provider {protected int kind(){return COMPACT_BOOKMARKS;}}
     /** Compatibility only, bound by the launcher on Android 8–11. No started service. */
     public static final class CollectionService extends RemoteViewsService {
         @Override public RemoteViewsFactory onGetViewFactory(Intent intent){
@@ -209,7 +216,7 @@ public final class RustyWidgets {
                 public void onDataSetChanged(){palette=new Palette(c);data=snapshot(c,kind);}
                 public void onDestroy(){data=Collections.emptyList();}
                 public int getCount(){return data.size();}
-                public RemoteViews getViewAt(int position){List<Entry> current=data;return position>=0&&position<current.size()?row(c,current.get(position),palette):null;}
+                public RemoteViews getViewAt(int position){List<Entry> current=data;return position>=0&&position<current.size()?row(c,current.get(position),palette,kind):null;}
                 public RemoteViews getLoadingView(){return null;}
                 public int getViewTypeCount(){return 1;}
                 public long getItemId(int position){return position;}
