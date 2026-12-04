@@ -61,16 +61,18 @@ public final class MainActivity extends Activity {
     private LinearLayout compactStrip,compactItems;
     private HorizontalScrollView compactScroller;
     private JSONArray compactTabs=new JSONArray();
-    private final Map<Integer,android.graphics.Bitmap> compactIcons=new HashMap<>();
+    private final Map<Integer,android.graphics.Bitmap> compactIcons=new LinkedHashMap<>(16,0.75f,true);
     private AlertDialog settingsRoot,settingsCategory;
     private EditText settingsSearch;
     private int settingsCategoryIndex=-1;
-    private final Runnable compactRenderTask=this::renderCompactTabs;
+    private boolean compactRenderPending=false;
+    private final Runnable compactRenderTask=()->{compactRenderPending=false;renderCompactTabs(false);};
     private LinearLayout toolbar;
     private ChromeButton home,go,tabCount,overflow;
     private String addressUrl="";
     private boolean changingFocus=false;
-    private int shownCount=0;
+    private int shownCount=0,tabLimit=6;
+    private static final int COMPACT_HEIGHT_DP=46;
     private FrameLayout content;
     private EditText address;
     private ProgressBar progress;
@@ -625,7 +627,7 @@ public final class MainActivity extends Activity {
         expressView.addView(panel);content.addView(expressView,new FrameLayout.LayoutParams(-1,-1));
         root.requestFocus();
     }
-    private int compactHeight(){return compactTabsEnabled&&videoView==null?dp(54):0;}
+    private int compactHeight(){return compactTabsEnabled&&shownCount>=2&&videoView==null?dp(COMPACT_HEIGHT_DP):0;}
     private void updateChromeInsets(){
         if(content==null||chromeLayer==null)return;
         int strip=compactHeight();
@@ -638,7 +640,7 @@ public final class MainActivity extends Activity {
         }
         // Only change viewport geometry at a settled transition, not every animation frame.
         FrameLayout.LayoutParams page=(FrameLayout.LayoutParams)content.getLayoutParams();
-        int bottom=strip+((bottomAddress||compactTabsEnabled)&&!chromeHidden&&videoView==null?chromeHeight():0);
+        int bottom=strip+((bottomAddress||strip>0)&&!chromeHidden&&videoView==null?chromeHeight():0);
         if(page.bottomMargin!=bottom){page.bottomMargin=bottom;content.setLayoutParams(page);}
     }
     private void configureChromePlacement(){
@@ -669,14 +671,14 @@ public final class MainActivity extends Activity {
             if(list!=null)updateCompactTabs(list);
         }else{
             if(compactStrip!=null)root.removeView(compactStrip);
-            uiHandler.removeCallbacks(compactRenderTask);
+            uiHandler.removeCallbacks(compactRenderTask);compactRenderPending=false;
             compactStrip=null;compactItems=null;compactScroller=null;compactTabs=new JSONArray();compactIcons.clear();
         }
         updateChromeInsets();settleChrome();
     }
     private void compactTabsSettings(){
         dialogBuilder().setTitle("Нижняя панель вкладок")
-            .setSingleChoiceItems(new String[]{"Выключена","Показывать компактные вкладки"},compactTabsEnabled?1:0,(d,i)->setCompactTabs(i==1))
+            .setSingleChoiceItems(new String[]{"Выключена","Показывать при двух и более вкладках"},compactTabsEnabled?1:0,(d,i)->setCompactTabs(i==1))
             .setPositiveButton("Готово",null).show();
     }
     private void ensureCompactStrip(){
@@ -687,7 +689,7 @@ public final class MainActivity extends Activity {
         compactItems=new LinearLayout(uiContext());compactItems.setGravity(Gravity.CENTER_VERTICAL);
         compactScroller.addView(compactItems,new FrameLayout.LayoutParams(-2,-1));
         compactStrip.addView(compactScroller,new LinearLayout.LayoutParams(0,-1,1));
-        root.addView(compactStrip,new FrameLayout.LayoutParams(-1,dp(54),Gravity.BOTTOM));
+        root.addView(compactStrip,new FrameLayout.LayoutParams(-1,dp(COMPACT_HEIGHT_DP),Gravity.BOTTOM));
     }
     private void updateCompactTabs(JSONArray tabs){
         if(!compactTabsEnabled)return;
@@ -697,7 +699,7 @@ public final class MainActivity extends Activity {
         HashSet<Integer> ids=new HashSet<>();
         for(int i=0;i<tabs.length();i++){JSONObject t=tabs.optJSONObject(i);if(t!=null){int id=t.optInt("id");ids.add(id);if(!Objects.equals(oldOrigins.get(id),tabOrigin(t.optString("url"))))compactIcons.remove(id);}}
         compactIcons.keySet().retainAll(ids);
-        renderCompactTabs();
+        updateChromeInsets();renderCompactTabs();
     }
     private String tabOrigin(String url){
         if(url==null||EXPRESS.equals(url))return "";
@@ -721,54 +723,58 @@ public final class MainActivity extends Activity {
             // Do not retain a provider-owned mutable bitmap or a full-size icon.
             android.graphics.Bitmap copy=small.copy(android.graphics.Bitmap.Config.ARGB_8888,false);
             if(copy==null)return;
-            compactIcons.put(id,copy);requestCompactRender();
+            compactIcons.put(id,copy);
+            while(compactIcons.size()>16){Iterator<Integer> it=compactIcons.keySet().iterator();it.next();it.remove();}
+            requestCompactRender();
         }catch(RuntimeException ignored){}
     }
-    private void requestCompactRender(){uiHandler.removeCallbacks(compactRenderTask);uiHandler.postDelayed(compactRenderTask,50);}
-    private void renderCompactTabs(){
-        uiHandler.removeCallbacks(compactRenderTask);
+    private void requestCompactRender(){if(!compactRenderPending){compactRenderPending=true;uiHandler.postDelayed(compactRenderTask,100);}}
+    private void renderCompactTabs(){renderCompactTabs(true);}
+    private void renderCompactTabs(boolean revealActive){
+        uiHandler.removeCallbacks(compactRenderTask);compactRenderPending=false;
         if(destroyed||!compactTabsEnabled||compactStrip==null||compactItems==null)return;
         int scrollX=compactScroller.getScrollX();
         compactStrip.setBackgroundColor(PAPER);compactItems.removeAllViews();
         while(compactStrip.getChildCount()>1)compactStrip.removeViewAt(compactStrip.getChildCount()-1);
+        if(shownCount<2)return;
         View selected=null;
         for(int i=0;i<compactTabs.length();i++){
             JSONObject tab=compactTabs.optJSONObject(i);if(tab==null)continue;
             final int id=tab.optInt("id");String url=tab.optString("url"),title=tab.optString("title","Вкладка");
             boolean isActive=id==active;
-            FrameLayout cell=new FrameLayout(uiContext());cell.setPadding(dp(4),dp(3),dp(4),dp(3));
+            FrameLayout cell=new FrameLayout(uiContext());cell.setPadding(dp(3),dp(3),dp(3),dp(3));
             GradientDrawable circle=shape(isActive?SELECTED:FIELD,24);
             if(isActive)circle.setStroke(dp(2),ACCENT);
             FrameLayout iconBox=new FrameLayout(uiContext());iconBox.setBackground(circle);
             android.graphics.Bitmap favicon=compactIcons.get(id);
             if(favicon!=null){
                 ImageView image=new ImageView(uiContext());image.setImageBitmap(favicon);image.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                iconBox.addView(image,new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.CENTER));
+                iconBox.addView(image,new FrameLayout.LayoutParams(dp(20),dp(20),Gravity.CENTER));
             }else{
                 String host=Uri.parse(url).getHost();String initial=EXPRESS.equals(url)?"⌂":host==null||host.isEmpty()?"?":host.substring(0,1).toUpperCase(Locale.ROOT);
                 TextView letter=label(initial,18,isActive?ACCENT:INK);letter.setGravity(Gravity.CENTER);
                 iconBox.addView(letter,new FrameLayout.LayoutParams(-1,-1));
             }
-            cell.addView(iconBox,new FrameLayout.LayoutParams(dp(42),dp(42),Gravity.CENTER));
+            cell.addView(iconBox,new FrameLayout.LayoutParams(dp(34),dp(34),Gravity.CENTER));
             cell.setContentDescription((isActive?"Активная вкладка: ":"Вкладка: ")+title);
             cell.setOnClickListener(v->{if(id!=active)apply(command("select",id,""),false);});
             cell.setOnLongClickListener(v->{if(shownCount>1)dialogBuilder().setTitle(title).setMessage("Закрыть вкладку?").setPositiveButton("Закрыть",(d,k)->apply(command("close",id,""),false)).setNegativeButton("Отмена",null).show();return true;});
-            compactItems.addView(cell,new LinearLayout.LayoutParams(dp(52),dp(52)));
+            compactItems.addView(cell,new LinearLayout.LayoutParams(dp(46),dp(COMPACT_HEIGHT_DP)));
             if(isActive){
                 selected=cell;
                 if(shownCount>1){
                     TextView close=label("×",16,INK);close.setGravity(Gravity.CENTER);close.setBackground(shape(FIELD,14));
                     close.setContentDescription("Закрыть активную вкладку");
                     close.setOnClickListener(v->apply(command("close",id,""),false));
-                    FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.TOP|Gravity.RIGHT);cell.addView(close,cp);
+                    FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(dp(22),dp(22),Gravity.TOP|Gravity.RIGHT);cell.addView(close,cp);
                 }
             }
         }
-        ChromeButton add=icon("plus","Новая вкладка",()->apply(command("new",0,""),true));add.setEnabled(shownCount<6);
+        ChromeButton add=icon("plus","Новая вкладка",()->apply(command("new",0,""),true));add.setEnabled(shownCount<tabLimit);
         compactStrip.addView(add,new LinearLayout.LayoutParams(dp(44),-1));
         compactStrip.addView(icon("up","Все вкладки",this::showTabs),new LinearLayout.LayoutParams(dp(44),-1));
         final View focus=selected;final HorizontalScrollView scroller=compactScroller;
-        scroller.post(()->{if(compactScroller!=scroller)return;scroller.scrollTo(scrollX,0);if(focus!=null){int left=focus.getLeft(),right=focus.getRight();if(left<scroller.getScrollX())scroller.scrollTo(left,0);else if(right>scroller.getScrollX()+scroller.getWidth())scroller.scrollTo(right-scroller.getWidth(),0);}});
+        scroller.post(()->{if(compactScroller!=scroller)return;scroller.scrollTo(scrollX,0);if(revealActive&&focus!=null){int left=focus.getLeft(),right=focus.getRight();if(left<scroller.getScrollX())scroller.scrollTo(left,0);else if(right>scroller.getScrollX()+scroller.getWidth())scroller.scrollTo(right-scroller.getWidth(),0);}});
     }
     private int chromeHeight(){
         return dp(56)+dp(2)+(findPanel!=null&&findPanel.getVisibility()==View.VISIBLE?dp(50):0);
@@ -1045,6 +1051,7 @@ public final class MainActivity extends Activity {
         JSONArray list=state.optJSONArray("tabs");if(list==null||list.length()==0)return;
         JSONObject tab=list.optJSONObject(list.length()-1);if(tab==null)return;
         int id=tab.optInt("id");String target=tab.optString("url");
+        tabLimit=state.optInt("max_tabs",tabLimit);
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         updateCompactTabs(list);
         // Leave focus, scroll, chrome and active page untouched.
@@ -1574,7 +1581,7 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.54").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.54.1").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
             case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;
@@ -1690,13 +1697,13 @@ public final class MainActivity extends Activity {
         View handle=new View(uiContext());handle.setBackground(shape(MUTED,3));LinearLayout.LayoutParams hp=new LinearLayout.LayoutParams(dp(36),dp(4));hp.gravity=Gravity.CENTER;hp.setMargins(0,dp(4),0,dp(8));sheet.addView(handle,hp);
         ScrollView scroll=new ScrollView(uiContext());LinearLayout panel=new LinearLayout(uiContext());panel.setOrientation(LinearLayout.VERTICAL);scroll.addView(panel);sheet.addView(scroll,new LinearLayout.LayoutParams(-1,Math.min(dp(440),Math.round(getResources().getDisplayMetrics().heightPixels*0.68f))));
         menuGridRow(panel,dialog,new String[]{"Назад","Вперёд","Обновить","Главная"},new String[]{"←","→","↻","⌂"},new int[]{24,1,25,2},new boolean[]{back,forward,w!=null,true});
-        menuGridRow(panel,dialog,new String[]{"Новая вкладка","Закладки","История","Загрузки"},new String[]{"+","☆","◷","↓"},new int[]{3,13,14,15},new boolean[]{shownCount<6,true,true,true});
+        menuGridRow(panel,dialog,new String[]{"Новая вкладка","Закладки","История","Загрузки"},new String[]{"+","☆","◷","↓"},new int[]{3,13,14,15},new boolean[]{shownCount<tabLimit,true,true,true});
         menuRow(panel,dialog,"Настройки",20,true);
         menuRow(panel,dialog,"Действия со страницей",28,true);
         menuRow(panel,dialog,"Тема оформления",26,true);
         menuRow(panel,dialog,"Вкладки",27,true);
         menuRow(panel,dialog,"Экспресс-панель",21,true);
-        menuRow(panel,dialog,"Вернуть закрытую вкладку",11,shownCount<6&&command("state",0,"").optBoolean("can_reopen"));
+        menuRow(panel,dialog,"Вернуть закрытую вкладку",11,shownCount<tabLimit&&command("state",0,"").optBoolean("can_reopen"));
         dialog.setContentView(sheet);dialog.setCanceledOnTouchOutside(true);dialog.show();
         Window window=dialog.getWindow();if(window!=null){window.setBackgroundDrawableResource(android.R.color.transparent);window.setGravity(Gravity.BOTTOM);window.setLayout(-1,-2);}
     }
@@ -1722,7 +1729,7 @@ public final class MainActivity extends Activity {
             close.setEnabled(list.length()>1);row.addView(close,new LinearLayout.LayoutParams(dp(48),dp(48)));
             LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-1,-2);lp.setMargins(0,dp(4),0,dp(4));rows.addView(row,lp);
         }
-        dialog.show();dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(list.length()<6);
+        dialog.show();dialog.getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(list.length()<tabLimit);
     }
     private String savedUrl(JSONObject state,int id){
         JSONArray list=state.optJSONArray("tabs");if(list!=null)for(int i=0;i<list.length();i++){JSONObject t=list.optJSONObject(i);if(t!=null&&t.optInt("id")==id)return t.optString("url");}
@@ -1755,6 +1762,7 @@ public final class MainActivity extends Activity {
             if(show){loadingInBackground.remove(w);if(w.getVisibility()!=View.VISIBLE)w.setVisibility(View.VISIBLE);if(previous!=active||created)w.onResume();((PageView)w).resumePosition();}
             else if(w.getVisibility()!=View.INVISIBLE){((PageView)w).savePosition();if(!loadingInBackground.contains(w))w.onPause();w.setVisibility(View.INVISIBLE);}
         }
+        tabLimit=state.optInt("max_tabs",tabLimit);
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
         if(address.hasFocus()){changingFocus=true;address.clearFocus();changingFocus=false;go.setGlyph("reload","Обновить");}
         if(changingPage&&swipeReveal){chromeHidden=true;settleChrome();}

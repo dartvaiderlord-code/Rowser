@@ -4,7 +4,9 @@ use url::Url;
 const HOME:&str="https://www.google.com/";
 const EXPRESS:&str="rowser://start";
 fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
-const MAX_TABS:usize=6;
+const MAX_TABS:usize=50;
+// Bound persisted session size independently of resident renderer count.
+const MAX_SESSION_BYTES:usize=3*1024*1024;
 // Total resident WebViews, including the foreground, not extra documents.
 // Android's heap class is only a conservative device tier, not renderer RAM.
 fn memory_budget(mode:i32,memory_class:i32,low_ram:bool,available_mib:i32,threshold_mib:i32,pss_mib:i32,total_mib:i32,low:bool)->i32 {
@@ -101,7 +103,7 @@ fn target_engine(raw:&str,web_only:bool,engine:i32,home:&str)->Result<String,&'s
 #[derive(Clone,Serialize,Deserialize)]
 struct Tab{id:i32,url:String,title:String}
 #[derive(Serialize)]
-struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool,can_reopen:bool}
+struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,allowed:bool,can_reopen:bool,max_tabs:usize}
 #[derive(Deserialize)]
 struct Session{tabs:Vec<Tab>,active:i32}
 struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>,home:String,engine:i32,web_only:bool}
@@ -110,7 +112,7 @@ impl Default for Browser{
 }
 impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
-        Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some()}
+        Reply{active:self.active,tabs:self.tabs.clone(),load,error,allowed:permit,can_reopen:self.closed.is_some(),max_tabs:MAX_TABS}
     }
     fn title_for(url:&str)->String{
         if url==EXPRESS{return "Экспресс-панель".into()}
@@ -121,7 +123,7 @@ impl Browser{
         self.tabs=vec![Tab{id:1,url,title}];self.active=1;self.next=2;self.closed=None;
     }
     fn restore(&mut self,value:&str)->bool{
-        if value.len()>128*1024{return false}
+        if value.len()>MAX_SESSION_BYTES{return false}
         let Ok(session)=serde_json::from_str::<Session>(value)else{return false};
         if session.tabs.is_empty()||session.tabs.len()>MAX_TABS{return false}
         let mut ids=std::collections::HashSet::new();
@@ -156,7 +158,7 @@ impl Browser{
                 self.engine=id;self.web_only=value=="web";
             },
             "new"|"open_link"|"open_background"|"reopen"=>{
-                if self.tabs.len()>=MAX_TABS{return self.reply(None,Some("Не более шести вкладок".into()),false)}
+                if self.tabs.len()>=MAX_TABS{return self.reply(None,Some(format!("Не более {} вкладок",MAX_TABS)),false)}
                 let Some(next)=self.next.checked_add(1)else{return self.reply(None,Some("Лимит вкладок".into()),false)};
                 let (url,title)=match cmd{
                     "new"=>(self.home.clone(),Self::title_for(&self.home)),
@@ -386,8 +388,8 @@ mod tests{
         assert!(!reopened.can_reopen);assert_ne!(reopened.active,foreground);
         assert_eq!(reopened.load.as_deref(),Some("https://example.org/"));
         assert_eq!(b.command("select",background,"").active,background);
-        for _ in 0..3{b.command("new",0,"");}
-        assert_eq!(b.tabs.len(),6);
+        while b.tabs.len()<MAX_TABS{assert!(b.command("new",0,"").error.is_none());}
+        assert_eq!(b.tabs.len(),MAX_TABS);
         assert!(b.command("open_background",0,"https://example.net/").error.is_some());
     }
     #[test] fn metadata_fast_path_does_not_change_other_tabs(){
@@ -440,14 +442,35 @@ mod tests{
         let fresh=b.command("new",0,"");assert_eq!(fresh.load.as_deref(),Some("https://www.youtube.com/"));
         assert_ne!(fresh.active,second);assert_eq!(b.tabs.len(),3);
     }
+    #[test] fn fifty_tabs_restore_without_old_session_limit(){
+        let mut b=Browser::default();
+        for i in 1..MAX_TABS{
+            let url=format!("https://example.com/{}/{}",i,"a".repeat(6000));
+            assert!(b.command("open_background",0,&url).error.is_none());
+        }
+        let last=b.tabs.last().unwrap().id;
+        assert_eq!(b.command("select",last,"").active,last);
+        let reply=b.command("state",0,"");
+        assert_eq!(reply.max_tabs,50);
+        let saved=serde_json::to_string(&reply).unwrap();
+        assert!(saved.len()>128*1024);
+        let mut restored=Browser::default();
+        assert!(restored.restore(&saved));
+        assert_eq!(restored.tabs.len(),MAX_TABS);
+        assert_eq!(restored.active,last);
+        assert!(restored.command("new",0,"").error.is_some());
+        restored.command("close",last,"");
+        assert!(restored.command("reopen",0,"").error.is_none());
+        assert_eq!(restored.tabs.len(),MAX_TABS);
+    }
     #[test] fn tabs_are_isolated_and_bounded(){
         let mut b=Browser::default();b.command("navigate",0,"rust language");let old=b.tabs[0].url.clone();
         let reply=b.command("new",0,"");assert_eq!(reply.active,2);
         b.command("url",2,"https://example.com/");assert_eq!(b.tabs[0].url,old);
         b.command("select",1,"");assert_eq!(b.active,1);
-        for _ in 0..4{b.command("new",0,"");}
-        assert_eq!(b.tabs.len(),6);assert!(b.command("new",0,"").error.is_some());
-        b.command("close",b.active,"");assert_eq!(b.tabs.len(),5);
+        while b.tabs.len()<MAX_TABS{assert!(b.command("new",0,"").error.is_none());}
+        assert_eq!(b.tabs.len(),MAX_TABS);assert!(b.command("new",0,"").error.is_some());
+        b.command("close",b.active,"");assert_eq!(b.tabs.len(),MAX_TABS-1);
         assert!(b.tabs.iter().any(|t|t.id==b.active));
     }
 }

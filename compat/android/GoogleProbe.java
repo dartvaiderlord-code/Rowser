@@ -455,8 +455,16 @@ public final class GoogleProbe extends Instrumentation{
         navigate(FIXTURE+"next.html?comfort2");runOnMainSync(()->web=activity.findViewById(0x1020103));
         awaitValue("location.search","\"?comfort2\"");awaitValue("document.readyState","\"complete\"");
         final WebView original=web;evaluate("window.comfortTwoMarker=54;true");
+        java.lang.reflect.Method cmd=activity.getClass().getDeclaredMethod("command",String.class,int.class,String.class);cmd.setAccessible(true);
+        java.lang.reflect.Method apply=activity.getClass().getDeclaredMethod("apply",JSONObject.class,boolean.class);apply.setAccessible(true);
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        final int[] extra={0};
         try{
-            runOnMainSync(()->{try{bottom.invoke(activity,true);compact.invoke(activity,true);webTheme.invoke(activity,3);}catch(Exception e){throw new AssertionError(e);}});
+            runOnMainSync(()->{try{
+                bottom.invoke(activity,true);compact.invoke(activity,true);webTheme.invoke(activity,3);
+                JSONObject state=(JSONObject)cmd.invoke(activity,"state",0,"");
+                if(state.getJSONArray("tabs").length()==1){JSONObject added=(JSONObject)cmd.invoke(activity,"open_background",0,FIXTURE+"next.html?compact-test");extra[0]=added.getJSONArray("tabs").getJSONObject(1).getInt("id");apply.invoke(activity,added,false);}
+            }catch(Exception e){throw new AssertionError(e);}});
             waitForIdleSync();
             runOnMainSync(()->{
                 View strip=activity.findViewById(0x1020110),address=activity.findViewById(0x1020101);
@@ -468,8 +476,46 @@ public final class GoogleProbe extends Instrumentation{
             awaitValue("window.comfortTwoMarker","54");
             extraReport+="ROWSER_COMFORT_TWO_PASS bottom_address=PASS tab_strip=PASS state=PASS\n";
         }finally{
-            runOnMainSync(()->{try{webTheme.invoke(activity,1);compact.invoke(activity,false);bottom.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
+            runOnMainSync(()->{try{if(extra[0]!=0)apply.invoke(activity,cmd.invoke(activity,"close",extra[0],""),false);webTheme.invoke(activity,1);compact.invoke(activity,false);bottom.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
         }
+    }
+    private void compactLimitAcceptance()throws Exception{
+        java.lang.reflect.Method cmd=activity.getClass().getDeclaredMethod("command",String.class,int.class,String.class);cmd.setAccessible(true);
+        java.lang.reflect.Method apply=activity.getClass().getDeclaredMethod("apply",JSONObject.class,boolean.class);apply.setAccessible(true);
+        java.lang.reflect.Method compact=activity.getClass().getDeclaredMethod("setCompactTabs",boolean.class);compact.setAccessible(true);
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        java.lang.reflect.Method open=activity.getClass().getDeclaredMethod("openBackground",String.class);open.setAccessible(true);
+        final WebView original=web;
+        final java.util.ArrayList<Integer> added=new java.util.ArrayList<>();
+        final int[] start={0};
+        try{
+            runOnMainSync(()->{try{
+                JSONObject before=(JSONObject)cmd.invoke(activity,"state",0,"");start[0]=before.getJSONArray("tabs").length();
+                if(before.getInt("max_tabs")!=50)throw new AssertionError("Unexpected Rust tab limit");
+                mode.invoke(activity,1);compact.invoke(activity,true);
+                View strip=activity.findViewById(0x1020110);
+                if(start[0]==1&&(strip==null||strip.getVisibility()!=View.GONE))throw new AssertionError("Strip visible for one tab");
+                for(int i=start[0];i<50;i++){
+                    open.invoke(activity,FIXTURE+"next.html?many="+i);
+                    JSONObject state=(JSONObject)cmd.invoke(activity,"state",0,"");
+                    added.add(state.getJSONArray("tabs").getJSONObject(i).getInt("id"));
+                    if(state.getJSONArray("tabs").length()!=i+1)throw new AssertionError("Tab creation failed");
+                }
+                JSONObject full=(JSONObject)cmd.invoke(activity,"state",0,"");
+                if(full.getJSONArray("tabs").length()!=50||activity.findViewById(0x1020103)!=original)throw new AssertionError("50 tabs or active page not retained");
+                if(((JSONObject)cmd.invoke(activity,"new",0,"")).isNull("error"))throw new AssertionError("Tab cap exceeded");
+                if(strip.getVisibility()!=View.VISIBLE)throw new AssertionError("Strip hidden with multiple tabs");
+            }catch(Exception e){throw new AssertionError(e);}});
+            if(residentViews()!=1)throw new Exception("Metadata tabs allocated additional WebViews");
+        }finally{
+            runOnMainSync(()->{try{
+                for(Integer id:added)apply.invoke(activity,cmd.invoke(activity,"close",id,""),false);
+                View strip=activity.findViewById(0x1020110);
+                if(start[0]==1&&strip!=null&&strip.getVisibility()!=View.GONE)throw new AssertionError("Strip remained visible after closing tabs");
+                compact.invoke(activity,false);mode.invoke(activity,0);web=activity.findViewById(0x1020103);
+            }catch(Exception e){throw new AssertionError(e);}});
+        }
+        extraReport+="ROWSER_COMPACT_LIMIT_PASS tabs=50 resident=1 visibility=PASS\n";
     }
     private void comfortAcceptance()throws Exception{
         java.lang.reflect.Method theme=activity.getClass().getDeclaredMethod("applyTheme",int.class);theme.setAccessible(true);
@@ -898,6 +944,7 @@ public final class GoogleProbe extends Instrumentation{
             scrollAcceptance();
             comfortAcceptance();
             comfortTwoAcceptance();
+            compactLimitAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();
