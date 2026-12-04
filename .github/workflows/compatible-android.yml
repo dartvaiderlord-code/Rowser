@@ -45,6 +45,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+          cache-read-only: false
       - name: Install Android SDK and NDK
         run: |
           SDK="$ANDROID_HOME"
@@ -59,6 +60,7 @@ jobs:
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:
+    needs: apk
     name: Android device and Google acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -74,6 +76,7 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.13'
+          cache-read-only: true
       - name: Install Android SDK and NDK
         run: |
           SDK="$ANDROID_HOME"

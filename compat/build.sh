@@ -23,7 +23,20 @@ if [ ! -f "$KEY" ]; then
   keytool -genkeypair -keystore "$KEY" -storepass android -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Rowser CI,O=Development,C=US"
 fi
 # Gradle resolves and packages the official AndroidX transitive dependencies.
-gradle --no-daemon -p android-build -ProwserAbi="$ABI" assembleRelease
+# Retry temporary repository/network failures only. A compilation error still fails CI.
+gradle_log="$OUT/gradle-build.log"
+for attempt in 1 2 3; do
+  if gradle --no-daemon --console=plain -p android-build -ProwserAbi="$ABI" assembleRelease 2>&1 | tee "$gradle_log"; then
+    break
+  fi
+  if [ "$attempt" -eq 3 ] || ! grep -Eiq 'status code (429|502|503|504)|Too Many Requests|Connection (reset|timed out)|Read timed out|Temporary failure in name resolution' "$gradle_log"; then
+    echo "Gradle failed; see $gradle_log" >&2
+    exit 1
+  fi
+  delay=$((attempt * 30))
+  echo "Temporary repository/network failure. Retry $((attempt + 1))/3 after ${delay}s."
+  sleep "$delay"
+done
 cp android-build/build/outputs/apk/release/android-build-release.apk "dist/rowser-$ABI.apk"
 "$BT/apksigner" verify --verbose "dist/rowser-$ABI.apk"
 "$BT/zipalign" -c -P 16 4 "dist/rowser-$ABI.apk"
