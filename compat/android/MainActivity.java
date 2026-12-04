@@ -63,7 +63,6 @@ public final class MainActivity extends Activity {
     private NativeTurbo nativeTurbo;
     private int nativeHistoryReserved=0;
     private long lastPreconnect=-30000;
-    private String lastPreconnectOrigin="";
     private LinearLayout compactStrip,compactItems;
     private HorizontalScrollView compactScroller;
     private JSONArray compactTabs=new JSONArray();
@@ -1450,7 +1449,7 @@ public final class MainActivity extends Activity {
         if(origin==null||!origin.startsWith("https://"))return;
         long now=android.os.SystemClock.elapsedRealtime();
         if(now-lastPreconnect<30000)return;
-        if(nativeTurbo.preconnect(page,origin)){lastPreconnect=now;lastPreconnectOrigin=origin;}
+        if(nativeTurbo.preconnect(page,origin))lastPreconnect=now;
     }
     private void runMemoryTick(){
         memorySampleScheduled=false;
@@ -1644,9 +1643,10 @@ public final class MainActivity extends Activity {
     }
     private void clearHttpCache(){
         nativeRecent(2,"");evictParked(0);
-        for(WebView page:views.values())normalCache(page);
+        for(WebView page:views.values()){configureNativeSlots(page,0);normalCache(page);}
+        nativeHistoryReserved=0;
         WebView page=timerAnchor();
-        if(page!=null){page.clearCache(true);return;}
+        if(page!=null){page.clearCache(true);enforceMemoryBudget();return;}
         // Explicit cache clearing from the native start page may initialize WebView.
         ensureWebEngine();WebView temporary=new WebView(this);
         try{temporary.clearCache(true);}finally{temporary.destroy();}
