@@ -52,11 +52,19 @@ public final class MainActivity extends Activity {
     private int active=0;
     private int PAPER=0xfffafbfc, INK=0xff18232f, MUTED=0xff64748b, FIELD=0xffedf1f5, ACCENT=0xff186b91, SELECTED=0xffe6f0f7;
     private static final String[] THEME_NAMES={"Системная","Светлая","Тёмная","AMOLED"};
-    private static final String[] WEB_THEME_NAMES={"Светлое оформление","Как браузер","Как браузер + затемнение"};
+    private static final String[] WEB_THEME_NAMES={"Светлое оформление","Как браузер","Как браузер + затемнение","Всегда тёмное (если поддерживается)"};
     private int themeMode=0,webThemeMode=1;
     private boolean darkUi;
     private android.view.ContextThemeWrapper controlsTheme,webThemeContext;
     private LinearLayout addressField;
+    private boolean bottomAddress=false,compactTabsEnabled=false;
+    private LinearLayout compactStrip,compactItems;
+    private HorizontalScrollView compactScroller;
+    private JSONArray compactTabs=new JSONArray();
+    private final Map<Integer,android.graphics.Bitmap> compactIcons=new HashMap<>();
+    private AlertDialog settingsRoot,settingsCategory;
+    private EditText settingsSearch;
+    private int settingsCategoryIndex=-1;
     private LinearLayout toolbar;
     private ChromeButton home,go,tabCount,overflow;
     private String addressUrl="";
@@ -153,7 +161,8 @@ public final class MainActivity extends Activity {
         return webThemeContext;
     }
     private int themeResource(boolean dark){return dark?android.R.style.Theme_Material_NoActionBar:android.R.style.Theme_Material_Light_NoActionBar;}
-    private int webThemeResource(){return themeResource(webThemeMode!=0&&darkUi);}
+    private boolean webDark(){return webThemeMode==3||(webThemeMode!=0&&darkUi);}
+    private int webThemeResource(){return themeResource(webDark());}
     private AlertDialog.Builder dialogBuilder(){return new AlertDialog.Builder(uiContext());}
     private void readPalette(){
         boolean systemDark=(getResources().getConfiguration().uiMode&android.content.res.Configuration.UI_MODE_NIGHT_MASK)==android.content.res.Configuration.UI_MODE_NIGHT_YES;
@@ -173,7 +182,7 @@ public final class MainActivity extends Activity {
         // Framework support begins at API 33. No CSS injection, reload or renderer recreation.
         if(Build.VERSION.SDK_INT>=33){
             // Some OEM WebView providers may not implement the framework API yet.
-            try{page.getSettings().setAlgorithmicDarkeningAllowed(webThemeMode==2&&darkUi);}catch(UnsupportedOperationException ignored){}
+            try{page.getSettings().setAlgorithmicDarkeningAllowed(webDark()&&webThemeMode>=2);}catch(UnsupportedOperationException ignored){}
         }
         if(Build.VERSION.SDK_INT>=29)page.setForceDarkAllowed(false);
     }
@@ -198,19 +207,25 @@ public final class MainActivity extends Activity {
         }
         for(WebView page:views.values())applyWebAppearance(page);
         for(LivePage page:parked)if(page.view!=null)applyWebAppearance(page.view);
+        renderCompactTabs();
+        refreshSettingsTheme();
     }
     private void themeSettings(){
         dialogBuilder().setTitle("Тема оформления").setSingleChoiceItems(THEME_NAMES,themeMode,(d,i)->{d.dismiss();applyTheme(i);}).setNegativeButton("Отмена",null).show();
     }
+    private void setWebThemeMode(int choice){
+        webThemeMode=Math.max(0,Math.min(3,choice));
+        getPreferences(MODE_PRIVATE).edit().putInt("web_theme_mode",webThemeMode).apply();
+        if(webThemeContext!=null)webThemeContext.setTheme(webThemeResource());
+        for(WebView page:views.values())applyWebAppearance(page);
+        for(LivePage page:parked)if(page.view!=null)applyWebAppearance(page.view);
+    }
     private void webThemeSettings(){
-        String note=Build.VERSION.SDK_INT>=33?"Затемнение поддерживается WebView на Android 13 и новее.":"Автоматическое затемнение недоступно через системный API этой версии Android.";
+        String note=Build.VERSION.SDK_INT>=33?"На Android 13 и новее WebView может затемнять сайты без собственной тёмной темы.":"На Android 8–12 принудительное затемнение в этой сборке недоступно.";
         dialogBuilder().setTitle("Оформление сайтов").setSingleChoiceItems(WEB_THEME_NAMES,webThemeMode,(d,i)->{
-            d.dismiss();webThemeMode=i;getPreferences(MODE_PRIVATE).edit().putInt("web_theme_mode",i).apply();
-            if(webThemeContext!=null)webThemeContext.setTheme(webThemeResource());
-            for(WebView page:views.values())applyWebAppearance(page);
-            for(LivePage page:parked)if(page.view!=null)applyWebAppearance(page.view);
-            Toast.makeText(this,"Настройка применена. Некоторые сайты изменят оформление при следующей загрузке.",Toast.LENGTH_SHORT).show();
-        }).setNegativeButton("Отмена",null).setNeutralButton("Справка",(d,i)->dialogBuilder().setTitle("Оформление сайтов").setMessage(note+" Сайты могут использовать собственную тему. Rusty не перезагружает их при переключении.").setPositiveButton("OK",null).show()).show();
+            setWebThemeMode(i);
+            Toast.makeText(this,"Некоторые сайты изменят оформление при следующей загрузке.",Toast.LENGTH_SHORT).show();
+        }).setPositiveButton("Готово",null).setNeutralButton("Справка",(d,i)->dialogBuilder().setTitle("Оформление сайтов").setMessage(note+" Сайты могут запрещать затемнение или использовать собственную тему. Rusty не перезагружает страницы при переключении.").setPositiveButton("OK",null).show()).show();
     }
     @Override public void onConfigurationChanged(android.content.res.Configuration configuration){
         super.onConfigurationChanged(configuration);
@@ -257,6 +272,7 @@ public final class MainActivity extends Activity {
                 case "reload":c.drawArc(4,4,20,20,40,295,false,pen);path.moveTo(19,3.8f);path.lineTo(19.6f,10);path.lineTo(13.5f,9.7f);c.drawPath(path,pen);break;
                 case "tabs":c.drawRoundRect(4,4,20,20,4,4,pen);pen.setStyle(Paint.Style.FILL);pen.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));pen.setTextSize(11);pen.setTextAlign(Paint.Align.CENTER);c.drawText(Integer.toString(count),12,16,pen);break;
                 case "more":pen.setStyle(Paint.Style.FILL);for(int y=6;y<=18;y+=6)c.drawCircle(12,y,1.5f,pen);break;
+                case "plus":c.drawLine(4,12,20,12,pen);c.drawLine(12,4,12,20,pen);break;
                 case "close":c.drawLine(7,7,17,17,pen);c.drawLine(17,7,7,17,pen);break;
                 case "up":path.moveTo(6,15);path.lineTo(12,9);path.lineTo(18,15);c.drawPath(path,pen);break;
                 case "down":path.moveTo(6,9);path.lineTo(12,15);path.lineTo(18,9);c.drawPath(path,pen);break;
@@ -286,7 +302,9 @@ public final class MainActivity extends Activity {
     @Override public void onCreate(Bundle state){
         super.onCreate(state);
         themeMode=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("theme_mode",0)));
-        webThemeMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("web_theme_mode",1)));
+        webThemeMode=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("web_theme_mode",1)));
+        bottomAddress=getPreferences(MODE_PRIVATE).getBoolean("bottom_address",false);
+        compactTabsEnabled=getPreferences(MODE_PRIVATE).getBoolean("compact_tabs",false);
         readPalette();updateSystemBars();
         root=new FrameLayout(this);root.setBackgroundColor(PAPER);if(Build.VERSION.SDK_INT>=29)root.setForceDarkAllowed(false);
         chromeLayer=new LinearLayout(uiContext());chromeLayer.setOrientation(LinearLayout.VERTICAL);chromeLayer.setBackgroundColor(PAPER);
@@ -332,6 +350,8 @@ public final class MainActivity extends Activity {
         content=new FrameLayout(this);
         root.addView(content,new FrameLayout.LayoutParams(-1,-1));
         root.addView(chromeLayer,new FrameLayout.LayoutParams(-1,-2,Gravity.TOP));
+        if(compactTabsEnabled)ensureCompactStrip();
+        configureChromePlacement();
         positionChrome(1f);
         setContentView(root);root.requestFocus();
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
@@ -604,24 +624,164 @@ public final class MainActivity extends Activity {
         expressView.addView(panel);content.addView(expressView,new FrameLayout.LayoutParams(-1,-1));
         root.requestFocus();
     }
+    private int compactHeight(){return compactTabsEnabled&&videoView==null?dp(54):0;}
+    private void updateChromeInsets(){
+        if(content==null||chromeLayer==null)return;
+        int strip=compactHeight();
+        if(compactStrip!=null)compactStrip.setVisibility(strip>0?View.VISIBLE:View.GONE);
+        FrameLayout.LayoutParams chrome=(FrameLayout.LayoutParams)chromeLayer.getLayoutParams();
+        int gravity=bottomAddress?Gravity.BOTTOM:Gravity.TOP;
+        int margin=bottomAddress?strip:0;
+        if(chrome.gravity!=gravity||chrome.bottomMargin!=margin){
+            chrome.gravity=gravity;chrome.bottomMargin=margin;chromeLayer.setLayoutParams(chrome);
+        }
+        // Only change viewport geometry at a settled transition, not every animation frame.
+        FrameLayout.LayoutParams page=(FrameLayout.LayoutParams)content.getLayoutParams();
+        int bottom=strip+(bottomAddress&&!chromeHidden&&videoView==null?chromeHeight():0);
+        if(page.bottomMargin!=bottom){page.bottomMargin=bottom;content.setLayoutParams(page);}
+    }
+    private void configureChromePlacement(){
+        if(root==null)return;
+        cancelChromeAnimation();
+        // Keep the address/progress/find widgets and their listeners; reorder
+        // existing children rather than recreating the WebView or chrome.
+        if(chromeLayer.getChildCount()>1){
+            chromeLayer.removeView(progress);
+            chromeLayer.addView(progress,bottomAddress?0:1,new LinearLayout.LayoutParams(-1,dp(2)));
+        }
+        updateChromeInsets();settleChrome();
+    }
+    private void setBottomAddress(boolean bottom){
+        bottomAddress=bottom;getPreferences(MODE_PRIVATE).edit().putBoolean("bottom_address",bottom).apply();
+        configureChromePlacement();
+    }
+    private void addressPlacementSettings(){
+        dialogBuilder().setTitle("Расположение адресной строки")
+            .setSingleChoiceItems(new String[]{"Сверху","Снизу"},bottomAddress?1:0,(d,i)->setBottomAddress(i==1))
+            .setPositiveButton("Готово",null).show();
+    }
+    private void setCompactTabs(boolean enabled){
+        compactTabsEnabled=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("compact_tabs",enabled).apply();
+        if(enabled){
+            ensureCompactStrip();
+            JSONArray list=command("state",0,"").optJSONArray("tabs");
+            if(list!=null)updateCompactTabs(list);
+        }else{
+            if(compactStrip!=null)root.removeView(compactStrip);
+            compactStrip=null;compactItems=null;compactScroller=null;compactTabs=new JSONArray();compactIcons.clear();
+        }
+        updateChromeInsets();settleChrome();
+    }
+    private void compactTabsSettings(){
+        dialogBuilder().setTitle("Нижняя панель вкладок")
+            .setSingleChoiceItems(new String[]{"Выключена","Показывать компактные вкладки"},compactTabsEnabled?1:0,(d,i)->setCompactTabs(i==1))
+            .setPositiveButton("Готово",null).show();
+    }
+    private void ensureCompactStrip(){
+        if(compactStrip!=null)return;
+        compactStrip=new LinearLayout(uiContext());compactStrip.setId(0x1020110);compactStrip.setGravity(Gravity.CENTER_VERTICAL);compactStrip.setPadding(dp(6),0,dp(4),0);
+        compactStrip.setBackgroundColor(PAPER);
+        compactScroller=new HorizontalScrollView(uiContext());compactScroller.setHorizontalScrollBarEnabled(false);
+        compactItems=new LinearLayout(uiContext());compactItems.setGravity(Gravity.CENTER_VERTICAL);
+        compactScroller.addView(compactItems,new FrameLayout.LayoutParams(-2,-1));
+        compactStrip.addView(compactScroller,new LinearLayout.LayoutParams(0,-1,1));
+        root.addView(compactStrip,new FrameLayout.LayoutParams(-1,dp(54),Gravity.BOTTOM));
+    }
+    private void updateCompactTabs(JSONArray tabs){
+        if(!compactTabsEnabled)return;
+        compactTabs=tabs;
+        HashSet<Integer> ids=new HashSet<>();
+        for(int i=0;i<tabs.length();i++){JSONObject t=tabs.optJSONObject(i);if(t!=null)ids.add(t.optInt("id"));}
+        compactIcons.keySet().retainAll(ids);
+        renderCompactTabs();
+    }
+    private String tabOrigin(String url){
+        if(url==null||EXPRESS.equals(url))return "";
+        String origin=nativeCacheOrigin(url);return origin==null?"":origin;
+    }
+    private void updateCompactMetadata(int id,String key,String value){
+        if(!compactTabsEnabled||value==null)return;
+        for(int i=0;i<compactTabs.length();i++){
+            JSONObject t=compactTabs.optJSONObject(i);if(t==null||t.optInt("id")!=id)continue;
+            String old=t.optString(key);
+            if(old.equals(value))return;
+            if("url".equals(key)&&!tabOrigin(old).equals(tabOrigin(value)))compactIcons.remove(id);
+            try{t.put(key,value);}catch(JSONException ignored){}
+            renderCompactTabs();return;
+        }
+    }
+    private void updateCompactIcon(int id,WebView page,android.graphics.Bitmap icon){
+        if(!compactTabsEnabled||icon==null||icon.isRecycled()||views.get(id)!=page)return;
+        try{
+            int size=32;android.graphics.Bitmap small=android.graphics.Bitmap.createScaledBitmap(icon,size,size,true);
+            // Do not retain a provider-owned mutable bitmap or a full-size icon.
+            android.graphics.Bitmap copy=small.copy(android.graphics.Bitmap.Config.ARGB_8888,false);
+            if(copy==null)return;
+            compactIcons.put(id,copy);renderCompactTabs();
+        }catch(RuntimeException ignored){}
+    }
+    private void renderCompactTabs(){
+        if(!compactTabsEnabled||compactStrip==null||compactItems==null)return;
+        int scrollX=compactScroller.getScrollX();
+        compactStrip.setBackgroundColor(PAPER);compactItems.removeAllViews();
+        while(compactStrip.getChildCount()>1)compactStrip.removeViewAt(compactStrip.getChildCount()-1);
+        View selected=null;
+        for(int i=0;i<compactTabs.length();i++){
+            JSONObject tab=compactTabs.optJSONObject(i);if(tab==null)continue;
+            final int id=tab.optInt("id");String url=tab.optString("url"),title=tab.optString("title","Вкладка");
+            boolean isActive=id==active;
+            FrameLayout cell=new FrameLayout(uiContext());cell.setPadding(dp(4),dp(3),dp(4),dp(3));
+            GradientDrawable circle=shape(isActive?SELECTED:FIELD,24);
+            if(isActive)circle.setStroke(dp(2),ACCENT);
+            FrameLayout iconBox=new FrameLayout(uiContext());iconBox.setBackground(circle);
+            android.graphics.Bitmap favicon=compactIcons.get(id);
+            if(favicon!=null){
+                ImageView image=new ImageView(uiContext());image.setImageBitmap(favicon);image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                iconBox.addView(image,new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.CENTER));
+            }else{
+                String host=Uri.parse(url).getHost();String initial=EXPRESS.equals(url)?"⌂":host==null||host.isEmpty()?"?":host.substring(0,1).toUpperCase(Locale.ROOT);
+                TextView letter=label(initial,18,isActive?ACCENT:INK);letter.setGravity(Gravity.CENTER);
+                iconBox.addView(letter,new FrameLayout.LayoutParams(-1,-1));
+            }
+            cell.addView(iconBox,new FrameLayout.LayoutParams(dp(42),dp(42),Gravity.CENTER));
+            cell.setContentDescription((isActive?"Активная вкладка: ":"Вкладка: ")+title);
+            cell.setOnClickListener(v->{if(id!=active)apply(command("select",id,""),false);});
+            cell.setOnLongClickListener(v->{if(shownCount>1)dialogBuilder().setTitle(title).setMessage("Закрыть вкладку?").setPositiveButton("Закрыть",(d,k)->apply(command("close",id,""),false)).setNegativeButton("Отмена",null).show();return true;});
+            compactItems.addView(cell,new LinearLayout.LayoutParams(dp(52),dp(52)));
+            if(isActive){
+                selected=cell;
+                if(shownCount>1){
+                    TextView close=label("×",16,INK);close.setGravity(Gravity.CENTER);close.setBackground(shape(FIELD,14));
+                    close.setContentDescription("Закрыть активную вкладку");
+                    close.setOnClickListener(v->apply(command("close",id,""),false));
+                    FrameLayout.LayoutParams cp=new FrameLayout.LayoutParams(dp(24),dp(24),Gravity.TOP|Gravity.RIGHT);cell.addView(close,cp);
+                }
+            }
+        }
+        ChromeButton add=icon("plus","Новая вкладка",()->apply(command("new",0,""),true));add.setEnabled(shownCount<6);
+        compactStrip.addView(add,new LinearLayout.LayoutParams(dp(44),-1));
+        compactStrip.addView(icon("up","Все вкладки",this::showTabs),new LinearLayout.LayoutParams(dp(44),-1));
+        final View focus=selected;final HorizontalScrollView scroller=compactScroller;
+        scroller.post(()->{if(compactScroller!=scroller)return;scroller.scrollTo(scrollX,0);if(focus!=null){int left=focus.getLeft(),right=focus.getRight();if(left<scroller.getScrollX())scroller.scrollTo(left,0);else if(right>scroller.getScrollX()+scroller.getWidth())scroller.scrollTo(right-scroller.getWidth(),0);}});
+    }
     private int chromeHeight(){
         return dp(56)+dp(2)+(findPanel!=null&&findPanel.getVisibility()==View.VISIBLE?dp(50):0);
     }
     private void positionChrome(float fraction){
         chromeFraction=Math.max(0f,Math.min(1f,fraction));
         float offset=chromeHeight();
-        chromeLayer.setTranslationY((chromeFraction-1f)*offset);
-        content.setTranslationY(chromeFraction*offset);
+        chromeLayer.setTranslationY((bottomAddress?1f-chromeFraction:chromeFraction-1f)*offset);
+        content.setTranslationY(bottomAddress?0:chromeFraction*offset);
     }
     private void cancelChromeAnimation(){
         ValueAnimator old=chromeAnimation;chromeAnimation=null;if(old!=null)old.cancel();
     }
     private void settleChrome(){
         cancelChromeAnimation();
-        if(videoView!=null){chromeLayer.setVisibility(View.INVISIBLE);content.setTranslationY(0);return;}
+        if(videoView!=null){chromeLayer.setVisibility(View.INVISIBLE);content.setTranslationY(0);updateChromeInsets();return;}
         positionChrome(chromeHidden?0f:1f);
         chromeLayer.setVisibility(chromeHidden?View.INVISIBLE:View.VISIBLE);
-        updateNav();
+        updateChromeInsets();updateNav();
     }
     private void setChromeHidden(boolean hide){
         if(videoView!=null||destroyed)return;
@@ -629,6 +789,7 @@ public final class MainActivity extends Activity {
         if(chromeHidden==hide)return;
         chromeHidden=hide;cancelChromeAnimation();
         chromeLayer.setVisibility(View.VISIBLE);
+        if(!hide)updateChromeInsets();
         updateNav();
         float target=hide?0f:1f;
         if(Math.abs(target-chromeFraction)<0.001f){settleChrome();return;}
@@ -642,7 +803,7 @@ public final class MainActivity extends Activity {
                 if(chromeAnimation!=a)return;
                 chromeAnimation=null;
                 positionChrome(target);
-                chromeLayer.setVisibility(chromeHidden?View.INVISIBLE:View.VISIBLE);
+                chromeLayer.setVisibility(chromeHidden?View.INVISIBLE:View.VISIBLE);updateChromeInsets();
             }
         });
         animation.start();
@@ -872,6 +1033,7 @@ public final class MainActivity extends Activity {
         JSONObject tab=list.optJSONObject(list.length()-1);if(tab==null)return;
         int id=tab.optInt("id");String target=tab.optString("url");
         if(shownCount!=list.length()){shownCount=list.length();tabCount.setCount(shownCount);}
+        updateCompactTabs(list);
         // Leave focus, scroll, chrome and active page untouched.
         if(!memorySaver&&liveBudget>1&&allowed(target)&&!views.containsKey(id)){
             trimResidents(liveBudget-1);
@@ -1387,9 +1549,9 @@ public final class MainActivity extends Activity {
     }
     private static final String[] CATEGORY_NAMES={"Внешний вид","Навигация","Главная и поиск","Производительность","Кэш и данные","Конфиденциальность","Диагностика","О браузере"};
     private static final String[] CATEGORY_DETAILS={"Темы браузера и сайтов","Адресная строка, вкладки","Старт, запуск, поисковик","Скорость, память, аккумулятор","Правила сайтов и быстрое открытие","Реклама, cookies и кэш","ОЗУ и время загрузки","Версия и обновления"};
-    private static final int[][] CATEGORY_ITEMS={{15,16},{3,4},{0,1,2,9},{6,7},{10,13},{5,8},{12,14},{11}};
+    private static final int[][] CATEGORY_ITEMS={{15,16},{3,4,17,18},{0,1,2,9},{6,7},{10,13},{5,8},{12,14},{11}};
     private String settingName(int id){
-        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память","Кэш отдельных сайтов","Диагностика загрузки","Тема оформления","Оформление сайтов"};
+        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память","Кэш отдельных сайтов","Диагностика загрузки","Тема оформления","Оформление сайтов","Расположение адресной строки","Нижняя панель вкладок"};
         return names[id];
     }
     private void openSetting(int id){
@@ -1399,16 +1561,34 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.53").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.54").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
+            case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;
         }
+    }
+    private void closeSettings(){
+        AlertDialog child=settingsCategory,parent=settingsRoot;
+        settingsCategory=null;settingsRoot=null;settingsCategoryIndex=-1;settingsSearch=null;
+        if(child!=null)child.dismiss();if(parent!=null)parent.dismiss();
+    }
+    private void refreshSettingsTheme(){
+        if(settingsRoot==null||!settingsRoot.isShowing())return;
+        int category=settingsCategoryIndex;String query=settingsSearch==null?"":settingsSearch.getText().toString();
+        closeSettings();settings();
+        if(settingsSearch!=null)settingsSearch.setText(query);
+        if(category>=0)openCategory(category);
     }
     private void openCategory(int category){
         int[] ids=CATEGORY_ITEMS[category];String[] labels=new String[ids.length];
         for(int i=0;i<ids.length;i++)labels[i]=settingName(ids[i]);
-        dialogBuilder().setTitle("Раздел · "+CATEGORY_NAMES[category]).setItems(labels,(d,i)->openSetting(ids[i]))
-            .setNeutralButton("К категориям",(d,i)->settings()).setNegativeButton("Закрыть",null).show();
+        AlertDialog dialog=dialogBuilder().setTitle("Раздел · "+CATEGORY_NAMES[category]).setSingleChoiceItems(labels,-1,(d,i)->{
+            ((AlertDialog)d).getListView().setItemChecked(i,false);
+            openSetting(ids[i]);
+        }).setNeutralButton("К категориям",null).setNegativeButton("Закрыть",(d,i)->closeSettings()).create();
+        settingsCategory=dialog;settingsCategoryIndex=category;
+        dialog.setOnDismissListener(d->{if(settingsCategory==dialog){settingsCategory=null;settingsCategoryIndex=-1;}});
+        dialog.show();
     }
     private void settingsRow(LinearLayout rows,String title,String subtitle,Runnable action){
         LinearLayout row=new LinearLayout(uiContext());row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(16),dp(10),dp(12),dp(10));row.setMinimumHeight(dp(62));row.setBackground(ripple(Color.TRANSPARENT,12));
@@ -1419,20 +1599,23 @@ public final class MainActivity extends Activity {
         row.setOnClickListener(v->action.run());rows.addView(row,new LinearLayout.LayoutParams(-1,-2));
     }
     private void settings(){
+        if(settingsRoot!=null&&settingsRoot.isShowing())return;
         LinearLayout panel=new LinearLayout(uiContext());panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(8),dp(4),dp(8),dp(4));
         EditText search=new EditText(uiContext());search.setSingleLine(true);search.setTextColor(INK);search.setHintTextColor(MUTED);search.setHint("Поиск по настройкам");search.setTextSize(15);search.setPadding(dp(14),0,dp(14),0);search.setBackground(shape(FIELD,16));
         LinearLayout.LayoutParams inputParams=new LinearLayout.LayoutParams(-1,dp(48));inputParams.setMargins(dp(8),dp(4),dp(8),dp(6));panel.addView(search,inputParams);
         ScrollView scroll=new ScrollView(uiContext());LinearLayout rows=new LinearLayout(uiContext());rows.setOrientation(LinearLayout.VERTICAL);scroll.addView(rows);panel.addView(scroll,new LinearLayout.LayoutParams(-1,Math.min(dp(500),getResources().getDisplayMetrics().heightPixels/2)));
-        AlertDialog dialog=dialogBuilder().setTitle("Настройки").setView(panel).setNegativeButton("Закрыть",null).create();
+        AlertDialog dialog=dialogBuilder().setTitle("Настройки").setView(panel).setNegativeButton("Закрыть",(d,i)->closeSettings()).create();
+        settingsRoot=dialog;settingsSearch=search;
+        dialog.setOnDismissListener(d->{if(settingsRoot==dialog){settingsRoot=null;settingsSearch=null;}});
         Runnable rebuild=()->{
             rows.removeAllViews();String query=search.getText().toString().trim().toLowerCase(Locale.ROOT);
             if(query.isEmpty()){
-                for(int i=0;i<CATEGORY_NAMES.length;i++){final int category=i;settingsRow(rows,CATEGORY_NAMES[i],CATEGORY_DETAILS[i],()->{dialog.dismiss();openCategory(category);});}
+                for(int i=0;i<CATEGORY_NAMES.length;i++){final int category=i;settingsRow(rows,CATEGORY_NAMES[i],CATEGORY_DETAILS[i],()->{((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);search.clearFocus();openCategory(category);});}
             }else{
                 for(int c=0;c<CATEGORY_ITEMS.length;c++)for(int id:CATEGORY_ITEMS[c]){
                     String name=settingName(id);
                     if(name.toLowerCase(Locale.ROOT).contains(query)||CATEGORY_NAMES[c].toLowerCase(Locale.ROOT).contains(query)){
-                        final int choice=id;settingsRow(rows,name,CATEGORY_NAMES[c],()->{dialog.dismiss();openSetting(choice);});
+                        final int choice=id;settingsRow(rows,name,CATEGORY_NAMES[c],()->{((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(search.getWindowToken(),0);search.clearFocus();openSetting(choice);});
                     }
                 }
                 if(rows.getChildCount()==0)settingsRow(rows,"Ничего не найдено",null,()->search.setText(""));
@@ -1574,6 +1757,7 @@ public final class MainActivity extends Activity {
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
         if(current()!=null)touchTab(active);
+        updateCompactTabs(list);
         enforceMemoryBudget();scheduleMemorySample();updateNav();sessionChanged();
     }
     private void releaseView(int id){
@@ -1606,7 +1790,7 @@ public final class MainActivity extends Activity {
     }
     private void pageChanged(int id,String url){
         if(destroyed||!views.containsKey(id))return;
-        if(url!=null&&!url.equals(lastUrls.get(id))&&nativeUpdateTab(id,0,url)){lastUrls.put(id,url);sessionChanged();}
+        if(url!=null&&!url.equals(lastUrls.get(id))&&nativeUpdateTab(id,0,url)){lastUrls.put(id,url);updateCompactMetadata(id,"url",url);sessionChanged();}
         if(id==active){if(url!=null&&url.equals(lastUrls.get(id))&&!url.equals(addressUrl))showAddress(url);updateNav();}
     }
     private void loadPositioned(WebView page,String url,boolean restore){
@@ -1854,9 +2038,10 @@ public final class MainActivity extends Activity {
         });
         w.setWebChromeClient(new WebChromeClient(){
             @Override public void onProgressChanged(WebView view,int n){if(!destroyed&&!activityStopped&&view==current())updateProgress(n);}
+            @Override public void onReceivedIcon(WebView view,android.graphics.Bitmap icon){updateCompactIcon(id,view,icon);}
             @Override public void onReceivedTitle(WebView view,String title){
                 if(destroyed||views.get(id)!=view||title==null||title.equals(lastTitles.get(id)))return;
-                if(nativeUpdateTab(id,1,title)){lastTitles.put(id,title);sessionChanged();}
+                if(nativeUpdateTab(id,1,title)){lastTitles.put(id,title);updateCompactMetadata(id,"title",title);sessionChanged();}
                 // Titles are read from Rust only when the tab list is opened.
             }
             @Override public void onShowCustomView(View view,CustomViewCallback callback){enterVideo(w,view,callback);}
@@ -1871,5 +2056,5 @@ public final class MainActivity extends Activity {
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null){((PageView)w).savePosition();w.onPause();}if(webEngineInitialized)flushCookiesAsync();}
     @Override protected void onStop(){activityStopped=true;cancelMemorySample();if(!isChangingConfigurations())suspendTimers();super.onStop();}
     @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();scheduleMemorySample();updateNav();}
-    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();scrollMemory.clear();super.onDestroy();}
+    @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;closeSettings();compactIcons.clear();imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();scrollMemory.clear();super.onDestroy();}
 }

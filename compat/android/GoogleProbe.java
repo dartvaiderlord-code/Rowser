@@ -173,6 +173,8 @@ public final class GoogleProbe extends Instrumentation{
         }
     }
     private void tapToolbar(int id)throws Exception{
+        java.lang.reflect.Method close=activity.getClass().getDeclaredMethod("closeSettings");close.setAccessible(true);
+        runOnMainSync(()->{try{close.invoke(activity);}catch(Exception e){throw new AssertionError(e);}});
         awaitVisible(id);
         int[] location=new int[2];boolean[] enabled={false};
         runOnMainSync(()->{
@@ -443,6 +445,29 @@ public final class GoogleProbe extends Instrumentation{
         }
         throw new Exception("Timer lifecycle did not reach suspended="+expected);
     }
+    private void comfortTwoAcceptance()throws Exception{
+        java.lang.reflect.Method bottom=activity.getClass().getDeclaredMethod("setBottomAddress",boolean.class);bottom.setAccessible(true);
+        java.lang.reflect.Method compact=activity.getClass().getDeclaredMethod("setCompactTabs",boolean.class);compact.setAccessible(true);
+        java.lang.reflect.Method webTheme=activity.getClass().getDeclaredMethod("setWebThemeMode",int.class);webTheme.setAccessible(true);
+        navigate(FIXTURE+"next.html?comfort2");runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.search","\"?comfort2\"");awaitValue("document.readyState","\"complete\"");
+        final WebView original=web;evaluate("window.comfortTwoMarker=54;true");
+        try{
+            runOnMainSync(()->{try{bottom.invoke(activity,true);compact.invoke(activity,true);webTheme.invoke(activity,3);}catch(Exception e){throw new AssertionError(e);}});
+            waitForIdleSync();
+            runOnMainSync(()->{
+                View strip=activity.findViewById(0x1020110),address=activity.findViewById(0x1020101);
+                if(strip==null||!strip.isShown()||address==null||activity.findViewById(0x1020103)!=original)throw new AssertionError("Bottom controls or resident WebView missing");
+                int[] a=new int[2],b=new int[2];address.getLocationOnScreen(a);strip.getLocationOnScreen(b);
+                if(a[1]<=original.getHeight()/2||b[1]<=a[1])throw new AssertionError("Bottom control placement");
+                if(android.os.Build.VERSION.SDK_INT>=33&&!original.getSettings().getAlgorithmicDarkeningAllowed())throw new AssertionError("Independent site darkening not enabled");
+            });
+            awaitValue("window.comfortTwoMarker","54");
+            extraReport+="ROWSER_COMFORT_TWO_PASS bottom_address=PASS tab_strip=PASS state=PASS\\n";
+        }finally{
+            runOnMainSync(()->{try{webTheme.invoke(activity,1);compact.invoke(activity,false);bottom.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
+        }
+    }
     private void comfortAcceptance()throws Exception{
         java.lang.reflect.Method theme=activity.getClass().getDeclaredMethod("applyTheme",int.class);theme.setAccessible(true);
         navigate(FIXTURE+"next.html?comfort");runOnMainSync(()->web=activity.findViewById(0x1020103));
@@ -459,6 +484,8 @@ public final class GoogleProbe extends Instrumentation{
     }
     private void settingsAcceptance()throws Exception{
         tapMenuItem("Стартовая страница");tapText("Экспресс-панель");
+        java.lang.reflect.Field parent=activity.getClass().getDeclaredField("settingsRoot");parent.setAccessible(true);
+        runOnMainSync(()->{try{AlertDialog d=(AlertDialog)parent.get(activity);if(d==null||!d.isShowing())throw new AssertionError("Settings closed after option");}catch(IllegalAccessException e){throw new AssertionError(e);}});
         tapToolbar(0x1020104);awaitVisible(0x102010c);
         tapMenuItem("Стартовая страница");tapText("Google");
         tapToolbar(0x1020104);awaitVisible(0x1020103);
@@ -867,6 +894,7 @@ public final class GoogleProbe extends Instrumentation{
             smartMemoryAcceptance();
             scrollAcceptance();
             comfortAcceptance();
+            comfortTwoAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();
