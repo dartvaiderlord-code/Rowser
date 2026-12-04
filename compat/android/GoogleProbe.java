@@ -571,6 +571,46 @@ public final class GoogleProbe extends Instrumentation{
             android.content.SharedPreferences.Editor restore=prefs.edit();if(old==null)restore.remove("bookmarks");else restore.putString("bookmarks",old);restore.commit();
         }
     }
+    private android.webkit.WebResourceRequest adRequest(String url,boolean main){
+        return new android.webkit.WebResourceRequest(){
+            public android.net.Uri getUrl(){return android.net.Uri.parse(url);}
+            public boolean isForMainFrame(){return main;}
+            public boolean isRedirect(){return false;}
+            public boolean hasGesture(){return false;}
+            public String getMethod(){return "GET";}
+            public java.util.Map<String,String> getRequestHeaders(){return java.util.Collections.emptyMap();}
+        };
+    }
+    private void adBlockAcceptance()throws Exception{
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setAdMode",int.class);mode.setAccessible(true);
+        java.lang.reflect.Method except=activity.getClass().getDeclaredMethod("setAdException",String.class,boolean.class);except.setAccessible(true);
+        java.lang.reflect.Method cosmetic=activity.getClass().getDeclaredMethod("setCosmeticAds",boolean.class);cosmetic.setAccessible(true);
+        String url=FIXTURE+"next.html?adblock";
+        navigate(url);runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.search","\"?adblock\"");awaitValue("document.readyState","\"complete\"");
+        final android.webkit.WebViewClient[] client={null};
+        runOnMainSync(()->{try{mode.invoke(activity,1);except.invoke(activity,url,false);client[0]=web.getWebViewClient();}catch(Exception e){throw new AssertionError(e);}});
+        String ad="https://pagead2.googlesyndication.com/pagead/x",tracker="https://www.google-analytics.com/collect";
+        try{
+            android.webkit.WebResourceResponse blocked=client[0].shouldInterceptRequest(web,adRequest(ad,false));
+            if(blocked==null||blocked.getStatusCode()!=204)throw new Exception("Ad request not blocked");
+            if(client[0].shouldInterceptRequest(web,adRequest(ad,true))!=null||client[0].shouldInterceptRequest(web,adRequest(tracker,false))!=null)throw new Exception("Main frame or optional tracker wrongly blocked");
+            runOnMainSync(()->{try{mode.invoke(activity,2);}catch(Exception e){throw new AssertionError(e);}});
+            if(client[0].shouldInterceptRequest(web,adRequest(tracker,false))==null||client[0].shouldInterceptRequest(web,adRequest("https://example.org/ads/banner",false))!=null)throw new Exception("Strict filter or false positive");
+            runOnMainSync(()->{try{except.invoke(activity,url,true);}catch(Exception e){throw new AssertionError(e);}});
+            if(client[0].shouldInterceptRequest(web,adRequest(ad,false))!=null)throw new Exception("Site exception not honored");
+            runOnMainSync(()->{try{except.invoke(activity,url,false);mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
+            if(client[0].shouldInterceptRequest(web,adRequest(ad,false))!=null)throw new Exception("Disabled filter still blocks");
+            evaluate("var a=document.createElement('ins');a.className='adsbygoogle';a.id='rustyAdProbe';document.body.appendChild(a);true");
+            runOnMainSync(()->{try{mode.invoke(activity,1);cosmetic.invoke(activity,true);}catch(Exception e){throw new AssertionError(e);}});
+            awaitValue("getComputedStyle(document.getElementById('rustyAdProbe')).display","\"none\"");
+            runOnMainSync(()->{try{cosmetic.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
+            awaitValue("document.getElementById('__rusty_adblock_style')===null","true");
+            extraReport+="ROWSER_ADBLOCK2_PASS network_callback=PASS strict=PASS exceptions=PASS cosmetic=PASS main_frame=PASS\n";
+        }finally{
+            runOnMainSync(()->{try{except.invoke(activity,url,false);mode.invoke(activity,1);cosmetic.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
+        }
+    }
     private void nativeTurboAcceptance()throws Exception{
         java.lang.reflect.Field flag=activity.getClass().getDeclaredField("nativeHistoryEnabled");flag.setAccessible(true);
         java.lang.reflect.Field reserve=activity.getClass().getDeclaredField("nativeHistoryReserved");reserve.setAccessible(true);
@@ -1034,6 +1074,7 @@ public final class GoogleProbe extends Instrumentation{
             compactLimitAcceptance();
             widgetsAcceptance();
             nativeTurboAcceptance();
+            adBlockAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

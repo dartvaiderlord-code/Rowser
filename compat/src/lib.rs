@@ -1,6 +1,7 @@
 //! Native browser controller. Android WebView handles web standards.
 use serde::{Serialize,Deserialize};
 use url::Url;
+mod adblock;
 const HOME:&str="https://www.google.com/";
 const EXPRESS:&str="rowser://start";
 fn tab_url(raw:&str)->bool{raw==EXPRESS||allowed(raw)}
@@ -221,6 +222,14 @@ mod android{
     use std::{sync::{Mutex,OnceLock},ptr};
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
     static RECENT:OnceLock<Mutex<RecentPages>>=OnceLock::new();
+    #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeAdClassify(
+        mut env:JNIEnv<'_>,_:JClass<'_>,host:JString<'_>,path:JString<'_>,strict:jboolean
+    )->jint {
+        let host:String=match env.get_string(&host){Ok(s)=>s.into(),Err(_)=>return 0};
+        let path:String=match env.get_string(&path){Ok(s)=>s.into(),Err(_)=>return 0};
+        adblock::classify(&host,&path,strict!=0)
+    }
     #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeHistorySlots(
         _:JNIEnv<'_>,_:JClass<'_>,mode:jint,budget:jint,enabled:jboolean,foreground:jboolean

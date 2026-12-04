@@ -43,6 +43,7 @@ public final class MainActivity extends Activity {
     private static native String nativeCacheOrigin(String url);
     private static native int nativeCachePolicy(int site,boolean quick,boolean recent,boolean saver,boolean explicit);
     private static native boolean nativeRecent(int operation,String url);
+    private static native int nativeAdClassify(String host,String path,boolean strict);
     private static native int nativeHistorySlots(int mode,int budget,boolean enabled,boolean foreground);
     private static native int nativeMemoryBudget(int mode,int memoryClass,boolean lowRam,int available,int threshold,int pss,int total,boolean low);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
@@ -145,8 +146,11 @@ public final class MainActivity extends Activity {
     private final Set<WebView> loadingInBackground=Collections.newSetFromMap(new IdentityHashMap<WebView,Boolean>());
     private boolean webEngineInitialized=false;
     private final Set<Integer> fromExpress=new HashSet<>();
-    private volatile boolean adBlocking=true;
-    private final java.util.concurrent.atomic.AtomicLong blockedAds=new java.util.concurrent.atomic.AtomicLong();
+    private volatile int adMode=1;
+    private volatile Set<String> adExceptions=Collections.emptySet();
+    private boolean cosmeticAds=false;
+    private static final int AD_EXCEPTION_LIMIT=64;
+    private final java.util.concurrent.atomic.AtomicLong blockedAds=new java.util.concurrent.atomic.AtomicLong(),blockedTrackers=new java.util.concurrent.atomic.AtomicLong();
     private static boolean timersSuspended=false;
     private boolean activityStopped=false,bookmarksLoaded=false,historyLoaded=false;
     private static final java.util.concurrent.atomic.AtomicBoolean cookieFlushQueued=new java.util.concurrent.atomic.AtomicBoolean();
@@ -370,7 +374,9 @@ public final class MainActivity extends Activity {
         if(!EXPRESS.equals(homeUrl)&&!allowed(homeUrl))homeUrl=DEFAULT_HOME;
         searchEngine=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("search_engine",0)));
         startupMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("startup_mode",getPreferences(MODE_PRIVATE).getBoolean("restore_session",true)?0:1)));
-        adBlocking=getPreferences(MODE_PRIVATE).getBoolean("ad_block",true);
+        adMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("ad_mode",getPreferences(MODE_PRIVATE).getBoolean("ad_block",true)?1:0)));
+        cosmeticAds=getPreferences(MODE_PRIVATE).getBoolean("ad_cosmetic",false);
+        loadAdExceptions();
         reuseTabs=getPreferences(MODE_PRIVATE).getBoolean("reuse_tabs",true);
         command("home_setting",0,homeUrl);command("search_setting",searchEngine,webOnly?"web":"normal");
         swipeReveal=getPreferences(MODE_PRIVATE).getBoolean("swipe_reveal",false);
@@ -569,7 +575,7 @@ public final class MainActivity extends Activity {
     private void reloadFresh(WebView page){
         // Native reload with standard cache validation, rather than carrying the
         // cache-first override into the refresh. Cacheable new responses can be stored.
-        PageView tracked=(PageView)page;tracked.preparePosition(page.getUrl(),true);
+        PageView tracked=(PageView)page;tracked.adDocument(page.getUrl());tracked.preparePosition(page.getUrl(),true);
         normalCache(page);page.reload();
     }
     private void ensureWebEngine(){
@@ -1628,13 +1634,87 @@ public final class MainActivity extends Activity {
                 reuseTabs=i==1;getPreferences(MODE_PRIVATE).edit().putBoolean("reuse_tabs",reuseTabs).apply();d.dismiss();
             }).setNegativeButton("Отмена",null).show();
     }
+    private void loadAdExceptions(){
+        HashSet<String> origins=new HashSet<>();
+        for(String origin:getPreferences(MODE_PRIVATE).getStringSet("ad_exceptions",Collections.emptySet())){
+            if(origins.size()>=AD_EXCEPTION_LIMIT)break;
+            if(origin!=null&&origin.equals(nativeCacheOrigin(origin)))origins.add(origin);
+        }
+        adExceptions=Collections.unmodifiableSet(origins);
+    }
+    private boolean adException(String url){
+        String origin=nativeCacheOrigin(url==null?"":url);
+        return origin!=null&&adExceptions.contains(origin);
+    }
+    private void refreshAdPolicy(){
+        // Previously cached documents may have loaded under different rules.
+        // Do not automatically reload a page (it may contain a submitted form).
+        evictParked(0);
+        for(WebView page:views.values())configureNativeSlots(page,0);
+        nativeHistoryReserved=0;
+        WebView page=current();if(page!=null)applyCosmeticAds(page);
+        enforceMemoryBudget();
+    }
+    private void setAdMode(int mode){
+        adMode=Math.max(0,Math.min(2,mode));
+        getPreferences(MODE_PRIVATE).edit().putInt("ad_mode",adMode).putBoolean("ad_block",adMode!=0).apply();
+        refreshAdPolicy();
+    }
+    private void setCosmeticAds(boolean enabled){
+        cosmeticAds=enabled;getPreferences(MODE_PRIVATE).edit().putBoolean("ad_cosmetic",enabled).apply();
+        refreshAdPolicy();
+    }
+    private void setAdException(String url,boolean disabled){
+        String origin=nativeCacheOrigin(url==null?"":url);if(origin==null)return;
+        HashSet<String> next=new HashSet<>(adExceptions);
+        if(disabled){
+            if(!next.contains(origin)&&next.size()>=AD_EXCEPTION_LIMIT){Toast.makeText(this,"Лимит исключений: 64 сайта",Toast.LENGTH_SHORT).show();return;}
+            next.add(origin);
+        }else next.remove(origin);
+        adExceptions=Collections.unmodifiableSet(next);
+        getPreferences(MODE_PRIVATE).edit().putStringSet("ad_exceptions",next).apply();
+        refreshAdPolicy();
+    }
+    private void toggleAdException(){
+        if(!allowed(addressUrl))return;
+        boolean disabled=!adException(addressUrl);
+        setAdException(addressUrl,disabled);
+        Toast.makeText(this,adException(addressUrl)?"Фильтр отключён для сайта. Обновите страницу вручную.":"Фильтр включён для сайта. Обновите страницу вручную.",Toast.LENGTH_LONG).show();
+    }
+    private void adExceptionsSettings(){
+        ArrayList<String> origins=new ArrayList<>(adExceptions);Collections.sort(origins);
+        if(origins.isEmpty()){dialogBuilder().setTitle("Исключения AdBlock").setMessage("Список пуст. Отключить фильтр для текущего сайта можно через действия со страницей.").setPositiveButton("OK",null).show();return;}
+        dialogBuilder().setTitle("Исключения · нажмите для удаления").setItems(origins.toArray(new String[0]),(d,i)->setAdException(origins.get(i),false)).setNegativeButton("Закрыть",null).show();
+    }
     private void adSettings(){
-        dialogBuilder().setTitle("Блокировка рекламы")
-            .setMessage("Блокируются запросы к известным рекламным и некоторым отслеживающим доменам. Встроенная реклама, включая рекламу внутри видео, может остаться. Заблокировано за текущий запуск: "+blockedAds.get()+"\nИзменение применяется при следующих загрузках.")
-            .setPositiveButton(adBlocking?"Выключить":"Включить",(d,i)->{
-                adBlocking=!adBlocking;getPreferences(MODE_PRIVATE).edit().putBoolean("ad_block",adBlocking).apply();
-                WebView page=current();if(page!=null)reloadFresh(page);
-            }).setNegativeButton("Закрыть",null).show();
+        LinearLayout panel=new LinearLayout(uiContext());panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
+        panel.addView(label("Заблокировано за сеанс: реклама "+blockedAds.get()+" · трекеры "+blockedTrackers.get(),14,INK));
+        RadioGroup modes=new RadioGroup(uiContext());modes.setOrientation(RadioGroup.VERTICAL);
+        String[] names={"Выключено","Обычный — реклама","Строгий — реклама и трекеры"};
+        for(int i=0;i<names.length;i++){RadioButton choice=new RadioButton(uiContext());choice.setId(100+i);choice.setText(names[i]);choice.setTextColor(INK);modes.addView(choice);}
+        modes.check(100+adMode);modes.setOnCheckedChangeListener((group,id)->setAdMode(id-100));panel.addView(modes);
+        CheckBox cosmetic=new CheckBox(uiContext());cosmetic.setText("Скрывать известные рекламные блоки");cosmetic.setTextColor(INK);cosmetic.setChecked(cosmeticAds);cosmetic.setOnCheckedChangeListener((v,checked)->setCosmeticAds(checked));panel.addView(cosmetic);
+        String url=addressUrl;
+        if(allowed(url)){
+            CheckBox exception=new CheckBox(uiContext());exception.setText("Не блокировать на текущем сайте");exception.setTextColor(INK);exception.setChecked(adException(url));
+            exception.setOnCheckedChangeListener((v,checked)->{setAdException(url,checked);if(exception.isChecked()!=adException(url))exception.setChecked(adException(url));});panel.addView(exception);
+        }
+        Button exceptions=new Button(uiContext());exceptions.setText("Исключения ("+adExceptions.size()+")");exceptions.setOnClickListener(v->adExceptionsSettings());panel.addView(exceptions);
+        panel.addView(label("Фильтр не блокирует открытие основных страниц. Строгий режим может нарушать работу отдельных сайтов. Изменения действуют для новых запросов; при необходимости обновите страницу вручную. Видеореклама и реклама с неизвестных адресов могут остаться.",13,MUTED));
+        ScrollView scroll=new ScrollView(uiContext());scroll.addView(panel);
+        dialogBuilder().setTitle("AdBlock 2.0").setView(scroll).setPositiveButton("Готово",null).show();
+    }
+    private void applyCosmeticAds(WebView w){
+        if(w==null||destroyed)return;
+        PageView page=(PageView)w;
+        boolean hide=adMode!=0&&cosmeticAds&&!page.adOrigin.isEmpty()&&!adExceptions.contains(page.adOrigin);
+        // Only a fixed set of recognizable ad slots, no generic class matching,
+        // script bridge, polling or mutation observer.
+        if(!hide&&!page.cosmeticApplied)return;
+        page.cosmeticApplied=hide;
+        String script=hide?"(function(){if(document.getElementById('__rusty_adblock_style'))return;var s=document.createElement('style');s.id='__rusty_adblock_style';s.textContent='ins.adsbygoogle,div[id^=\"google_ads_iframe_\"]{display:none!important}';(document.head||document.documentElement).appendChild(s);})()"
+            :"(function(){var s=document.getElementById('__rusty_adblock_style');if(s)s.remove();})()";
+        w.evaluateJavascript(script,null);
     }
     private void quickSettings(){
         if(quickSites.isEmpty()){dialogBuilder().setTitle("Быстрое открытие").setMessage("Включите ⚡ через меню сайта или долгим нажатием на ярлык.").setPositiveButton("OK",null).show();return;}
@@ -1676,7 +1756,7 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.55").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.56").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
             case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;case 19:nativeTurboSettings();break;
@@ -1755,7 +1835,7 @@ public final class MainActivity extends Activity {
             case 19:setLightLoading(false);break;case 20:settings();break;case 21:apply(command("express",0,""),true);break;
             case 22:editShortcut(-1);break;case 23:toggleQuick(addressUrl);break;
             case 25:if(current()!=null)reloadFresh(current());break;case 26:themeSettings();break;case 27:showTabs();break;
-            case 28:pageActions();break;
+            case 28:pageActions();break;case 29:toggleAdException();break;
         }
     }
     private void menuSelect(Dialog dialog,int id){dialog.dismiss();uiHandler.post(()->menuAction(id));}
@@ -1781,6 +1861,7 @@ public final class MainActivity extends Activity {
         titles.add("Вставить и перейти");ids.add(8);
         if(w!=null){titles.add("Найти на странице");ids.add(10);}
         if(w!=null&&site){titles.add("Добавить на экспресс-панель");ids.add(22);titles.add(quickKey(addressUrl)==null?"⚡ Быстрое открытие":"⚡ Отключить быстрое открытие");ids.add(23);}
+        if(site){titles.add(adException(addressUrl)?"Включить AdBlock для сайта":"Отключить AdBlock для сайта");ids.add(29);}
         if(lightLoading){titles.add("Показать изображения");ids.add(19);}
         dialogBuilder().setTitle("Действия со страницей").setItems(titles.toArray(new String[0]),(d,i)->menuAction(ids.get(i))).setNeutralButton("В меню",(d,i)->menu()).setNegativeButton("Закрыть",null).show();
     }
@@ -1877,7 +1958,7 @@ public final class MainActivity extends Activity {
                 selected.requestFocus();
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
-        if(current()!=null)touchTab(active);
+        if(current()!=null){touchTab(active);if(previous!=active||liveNavigation)applyCosmeticAds(current());}
         updateCompactTabs(list);
         enforceMemoryBudget();scheduleMemorySample();updateNav();sessionChanged();
     }
@@ -1915,6 +1996,7 @@ public final class MainActivity extends Activity {
         if(id==active){if(url!=null&&url.equals(lastUrls.get(id))&&!url.equals(addressUrl))showAddress(url);updateNav();}
     }
     private void loadPositioned(WebView page,String url,boolean restore){
+        ((PageView)page).adDocument(url);
         ((PageView)page).preparePosition(url,restore);
         prepareCache(page,url);page.loadUrl(url);
     }
@@ -1940,10 +2022,14 @@ public final class MainActivity extends Activity {
         // Fragment and SPA history stay native where possible.
         if(sameDocument(page.getUrl(),target)){tracked.savePosition();tracked.cancelPosition();}
         else {tracked.preparePosition(target,true);tracked.historyAwaitingStart=true;}
+        tracked.adDocument(target);
         normalCache(page);page.goBackOrForward(direction);
     }
     private final class PageView extends WebView {
         final int tabId;
+        volatile String adOrigin="";
+        boolean cosmeticApplied;
+        void adDocument(String url){String origin=nativeCacheOrigin(url==null?"":url);adOrigin=origin==null?"":origin;}
         String displayedUrl,restoreUrl;
         ScrollMemory.Point requestedPosition;
         boolean positionLoading,historyAwaitingStart;
@@ -2064,15 +2150,20 @@ public final class MainActivity extends Activity {
         // Keep the installed WebView's genuine user agent. No script bridge.
         w.setWebViewClient(new WebViewClient(){
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request){
-                // Runs off the UI thread. Never block main-frame navigation.
-                if(adBlocking&&!request.isForMainFrame()){
-                    Uri uri=request.getUrl();String scheme=uri.getScheme();
-                    if(("https".equals(scheme)||"http".equals(scheme))&&AdBlock.blocks(uri.getHost())){
-                        blockedAds.incrementAndGet();
-                        return new WebResourceResponse("text/plain","UTF-8",204,"No Content",Collections.emptyMap(),new java.io.ByteArrayInputStream(new byte[0]));
-                    }
-                }
-                return null;
+                // Background callback: only volatile snapshots and immutable Rust rules.
+                // No WebView getters, UI collections, global Rust controller lock or network.
+                if(request.isForMainFrame())return null;
+                int mode=adMode;
+                if(mode==0)return null;
+                String origin=((PageView)view).adOrigin;
+                if(origin.isEmpty()||adExceptions.contains(origin))return null;
+                Uri uri=request.getUrl();String scheme=uri.getScheme(),host=uri.getHost();
+                if(host==null||!("https".equals(scheme)||"http".equals(scheme)))return null;
+                String path=uri.getEncodedPath();
+                int kind=nativeAdClassify(host,path==null?"":path,mode==2);
+                if(kind==0)return null;
+                if(kind==1)blockedAds.incrementAndGet();else blockedTrackers.incrementAndGet();
+                return new WebResourceResponse("text/plain","UTF-8",204,"No Content",Collections.emptyMap(),new java.io.ByteArrayInputStream(new byte[0]));
             }
             @Override public boolean shouldOverrideUrlLoading(WebView view,WebResourceRequest request){
                 if(!request.isForMainFrame())return false;
@@ -2081,6 +2172,7 @@ public final class MainActivity extends Activity {
                 String currentUrl=view.getUrl();
                 int policy=nativeNavigationPolicy(currentUrl==null?"":currentUrl,url);
                 if(policy==0)return true;
+                ((PageView)view).adDocument(url);
                 if(request.isRedirect()){
                     if("GET".equals(request.getMethod()))knownGet.put(view,url);else knownGet.remove(view);
                 }else if(view==current()){
@@ -2115,6 +2207,8 @@ public final class MainActivity extends Activity {
             }
             @Override public void onPageStarted(WebView view,String url,android.graphics.Bitmap icon){
                 if(views.get(id)!=view)return;
+                ((PageView)view).adDocument(url);
+                ((PageView)view).cosmeticApplied=false;
                 ((PageView)view).timingStart(url);
                 ((PageView)view).positionStarted(url);
                 if(!Objects.equals(url,knownGet.get(view)))knownGet.remove(view);
@@ -2134,6 +2228,7 @@ public final class MainActivity extends Activity {
                     if(loadingInBackground.remove(view)&&view!=current())view.onPause();
                     ((PageView)view).timingFinished(url);
                     ((PageView)view).positionFinished(url);
+                    applyCosmeticAds(view);
                     rememberPage(view,url);
                 }
             }
