@@ -1958,7 +1958,7 @@ public final class MainActivity extends Activity {
                 selected.requestFocus();
             }
         }else if(selected!=null){showAddress(selected.getUrl()==null?savedUrl(state,active):selected.getUrl());}
-        if(current()!=null){touchTab(active);if(previous!=active||liveNavigation)applyCosmeticAds(current());}
+        if(current()!=null){touchTab(active);if(!created&&(!doLoad||liveNavigation)&&(previous!=active||liveNavigation))applyCosmeticAds(current());}
         updateCompactTabs(list);
         enforceMemoryBudget();scheduleMemorySample();updateNav();sessionChanged();
     }
@@ -2152,15 +2152,14 @@ public final class MainActivity extends Activity {
             @Override public WebResourceResponse shouldInterceptRequest(WebView view,WebResourceRequest request){
                 // Background callback: only volatile snapshots and immutable Rust rules.
                 // No WebView getters, UI collections, global Rust controller lock or network.
-                if(request.isForMainFrame())return null;
                 int mode=adMode;
-                if(mode==0)return null;
+                if(mode==0||request.isForMainFrame())return null;
                 String origin=((PageView)view).adOrigin;
                 if(origin.isEmpty()||adExceptions.contains(origin))return null;
                 Uri uri=request.getUrl();String scheme=uri.getScheme(),host=uri.getHost();
-                if(host==null||!("https".equals(scheme)||"http".equals(scheme)))return null;
+                if(host==null||host.length()>254||!("https".equals(scheme)||"http".equals(scheme)))return null;
                 String path=uri.getEncodedPath();
-                int kind=nativeAdClassify(host,path==null?"":path,mode==2);
+                int kind=nativeAdClassify(host,path==null||path.length()>4096?"":path,mode==2);
                 if(kind==0)return null;
                 if(kind==1)blockedAds.incrementAndGet();else blockedTrackers.incrementAndGet();
                 return new WebResourceResponse("text/plain","UTF-8",204,"No Content",Collections.emptyMap(),new java.io.ByteArrayInputStream(new byte[0]));
@@ -2172,7 +2171,6 @@ public final class MainActivity extends Activity {
                 String currentUrl=view.getUrl();
                 int policy=nativeNavigationPolicy(currentUrl==null?"":currentUrl,url);
                 if(policy==0)return true;
-                ((PageView)view).adDocument(url);
                 if(request.isRedirect()){
                     if("GET".equals(request.getMethod()))knownGet.put(view,url);else knownGet.remove(view);
                 }else if(view==current()){
@@ -2189,6 +2187,9 @@ public final class MainActivity extends Activity {
                     LiveHistory h=liveHistory.get(id);if(h!=null&&newDocument)discardForward(h);
                 }
                 PageView tracked=(PageView)view;
+                // Only change the origin after a navigation remains in this WebView.
+                // A custom live-history switch leaves the outgoing document untouched.
+                tracked.adDocument(url);
                 if(!request.isRedirect()&&!sameDocument(currentUrl,url)&&!tracked.positionLoading)tracked.preparePosition(url,false);
                 // Keep cache preference only for explicitly selected GET pages.
                 // Redirects may retain it only for the same normalized address.
@@ -2217,7 +2218,7 @@ public final class MainActivity extends Activity {
                 if(pendingGet.containsKey(view)&&!Objects.equals(pendingGet.get(view),cacheAddress(url)))pendingGet.remove(view);
                 if(findTarget==view)closeFind(false);pageChanged(id,url);
             }
-            @Override public void onPageCommitVisible(WebView view,String url){if(views.get(id)==view)((PageView)view).timingVisible(url);}
+            @Override public void onPageCommitVisible(WebView view,String url){if(views.get(id)==view){PageView page=(PageView)view;page.adDocument(url);page.timingVisible(url);}}
             @Override public void doUpdateVisitedHistory(WebView view,String url,boolean reload){if(views.get(id)==view){((PageView)view).positionHistory(url);pageChanged(id,url);}}
             @Override public void onPageFinished(WebView view,String url){
                 if(views.get(id)!=view)return;pageChanged(id,url);
