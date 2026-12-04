@@ -65,6 +65,7 @@ public final class MainActivity extends Activity {
     private AlertDialog settingsRoot,settingsCategory;
     private EditText settingsSearch;
     private int settingsCategoryIndex=-1;
+    private final Runnable compactRenderTask=this::renderCompactTabs;
     private LinearLayout toolbar;
     private ChromeButton home,go,tabCount,overflow;
     private String addressUrl="";
@@ -172,7 +173,7 @@ public final class MainActivity extends Activity {
         FIELD=themeMode==3?0xff151515:darkUi?0xff252c35:0xffedf1f5;
         ACCENT=darkUi?0xff00b4f0:0xff186b91;SELECTED=darkUi?0xff193b4a:0xffe6f0f7;
         controlsTheme=new android.view.ContextThemeWrapper(this,themeResource(darkUi));
-        if(webThemeContext!=null)webThemeContext.setTheme(webThemeResource());
+        if(webThemeContext!=null)webThemeContext.getTheme().setTo(new android.view.ContextThemeWrapper(this,webThemeResource()).getTheme());
     }
     private void updateSystemBars(){
         getWindow().setStatusBarColor(PAPER);getWindow().setNavigationBarColor(PAPER);
@@ -216,7 +217,7 @@ public final class MainActivity extends Activity {
     private void setWebThemeMode(int choice){
         webThemeMode=Math.max(0,Math.min(3,choice));
         getPreferences(MODE_PRIVATE).edit().putInt("web_theme_mode",webThemeMode).apply();
-        if(webThemeContext!=null)webThemeContext.setTheme(webThemeResource());
+        if(webThemeContext!=null)webThemeContext.getTheme().setTo(new android.view.ContextThemeWrapper(this,webThemeResource()).getTheme());
         for(WebView page:views.values())applyWebAppearance(page);
         for(LivePage page:parked)if(page.view!=null)applyWebAppearance(page.view);
     }
@@ -637,7 +638,7 @@ public final class MainActivity extends Activity {
         }
         // Only change viewport geometry at a settled transition, not every animation frame.
         FrameLayout.LayoutParams page=(FrameLayout.LayoutParams)content.getLayoutParams();
-        int bottom=strip+(bottomAddress&&!chromeHidden&&videoView==null?chromeHeight():0);
+        int bottom=strip+((bottomAddress||compactTabsEnabled)&&!chromeHidden&&videoView==null?chromeHeight():0);
         if(page.bottomMargin!=bottom){page.bottomMargin=bottom;content.setLayoutParams(page);}
     }
     private void configureChromePlacement(){
@@ -668,6 +669,7 @@ public final class MainActivity extends Activity {
             if(list!=null)updateCompactTabs(list);
         }else{
             if(compactStrip!=null)root.removeView(compactStrip);
+            uiHandler.removeCallbacks(compactRenderTask);
             compactStrip=null;compactItems=null;compactScroller=null;compactTabs=new JSONArray();compactIcons.clear();
         }
         updateChromeInsets();settleChrome();
@@ -689,9 +691,11 @@ public final class MainActivity extends Activity {
     }
     private void updateCompactTabs(JSONArray tabs){
         if(!compactTabsEnabled)return;
+        HashMap<Integer,String> oldOrigins=new HashMap<>();
+        for(int i=0;i<compactTabs.length();i++){JSONObject t=compactTabs.optJSONObject(i);if(t!=null)oldOrigins.put(t.optInt("id"),tabOrigin(t.optString("url")));}
         compactTabs=tabs;
         HashSet<Integer> ids=new HashSet<>();
-        for(int i=0;i<tabs.length();i++){JSONObject t=tabs.optJSONObject(i);if(t!=null)ids.add(t.optInt("id"));}
+        for(int i=0;i<tabs.length();i++){JSONObject t=tabs.optJSONObject(i);if(t!=null){int id=t.optInt("id");ids.add(id);if(!Objects.equals(oldOrigins.get(id),tabOrigin(t.optString("url"))))compactIcons.remove(id);}}
         compactIcons.keySet().retainAll(ids);
         renderCompactTabs();
     }
@@ -707,7 +711,7 @@ public final class MainActivity extends Activity {
             if(old.equals(value))return;
             if("url".equals(key)&&!tabOrigin(old).equals(tabOrigin(value)))compactIcons.remove(id);
             try{t.put(key,value);}catch(JSONException ignored){}
-            renderCompactTabs();return;
+            requestCompactRender();return;
         }
     }
     private void updateCompactIcon(int id,WebView page,android.graphics.Bitmap icon){
@@ -717,11 +721,13 @@ public final class MainActivity extends Activity {
             // Do not retain a provider-owned mutable bitmap or a full-size icon.
             android.graphics.Bitmap copy=small.copy(android.graphics.Bitmap.Config.ARGB_8888,false);
             if(copy==null)return;
-            compactIcons.put(id,copy);renderCompactTabs();
+            compactIcons.put(id,copy);requestCompactRender();
         }catch(RuntimeException ignored){}
     }
+    private void requestCompactRender(){uiHandler.removeCallbacks(compactRenderTask);uiHandler.postDelayed(compactRenderTask,50);}
     private void renderCompactTabs(){
-        if(!compactTabsEnabled||compactStrip==null||compactItems==null)return;
+        uiHandler.removeCallbacks(compactRenderTask);
+        if(destroyed||!compactTabsEnabled||compactStrip==null||compactItems==null)return;
         int scrollX=compactScroller.getScrollX();
         compactStrip.setBackgroundColor(PAPER);compactItems.removeAllViews();
         while(compactStrip.getChildCount()>1)compactStrip.removeViewAt(compactStrip.getChildCount()-1);
@@ -816,6 +822,13 @@ public final class MainActivity extends Activity {
                 if(swipeReveal)Toast.makeText(this,"Свайп влево или вправо переключает видимость панели",Toast.LENGTH_LONG).show();
             }).setNegativeButton("Отмена",null).show();
     }
+    private boolean touchesChrome(float x,float y){
+        for(View control:new View[]{chromeLayer,compactStrip})if(control!=null&&control.isShown()){
+            int[] p=new int[2];control.getLocationOnScreen(p);
+            if(x>=p[0]&&x<p[0]+control.getWidth()&&y>=p[1]&&y<p[1]+control.getHeight())return true;
+        }
+        return false;
+    }
     @Override public boolean dispatchTouchEvent(MotionEvent event){
         int action=event.getActionMasked();
         if(action==MotionEvent.ACTION_DOWN){
@@ -823,7 +836,7 @@ public final class MainActivity extends Activity {
             if(videoView==null&&page!=null&&findTarget==null&&!address.hasFocus()&&(expressSearch==null||!expressSearch.hasFocus())){
                 int[] location=new int[2];page.getLocationOnScreen(location);
                 float x=event.getRawX(),y=event.getRawY();
-                if(x>=location[0]&&x<location[0]+page.getWidth()&&y>=location[1]&&y<location[1]+page.getHeight()){
+                if(x>=location[0]&&x<location[0]+page.getWidth()&&y>=location[1]&&y<location[1]+page.getHeight()&&!touchesChrome(x,y)){
                     trackingGesture=true;touchView=page;touchX=x;touchY=y;touchStarted=event.getEventTime();
                 }
             }
@@ -1582,13 +1595,11 @@ public final class MainActivity extends Activity {
     private void openCategory(int category){
         int[] ids=CATEGORY_ITEMS[category];String[] labels=new String[ids.length];
         for(int i=0;i<ids.length;i++)labels[i]=settingName(ids[i]);
-        AlertDialog dialog=dialogBuilder().setTitle("Раздел · "+CATEGORY_NAMES[category]).setSingleChoiceItems(labels,-1,(d,i)->{
-            ((AlertDialog)d).getListView().setItemChecked(i,false);
-            openSetting(ids[i]);
-        }).setNeutralButton("К категориям",null).setNegativeButton("Закрыть",(d,i)->closeSettings()).create();
+        AlertDialog dialog=dialogBuilder().setTitle("Раздел · "+CATEGORY_NAMES[category]).setItems(labels,null)
+            .setNeutralButton("К категориям",null).setNegativeButton("Закрыть",(d,i)->closeSettings()).create();
         settingsCategory=dialog;settingsCategoryIndex=category;
         dialog.setOnDismissListener(d->{if(settingsCategory==dialog){settingsCategory=null;settingsCategoryIndex=-1;}});
-        dialog.show();
+        dialog.show();dialog.getListView().setOnItemClickListener((parent,view,position,id)->openSetting(ids[position]));
     }
     private void settingsRow(LinearLayout rows,String title,String subtitle,Runnable action){
         LinearLayout row=new LinearLayout(uiContext());row.setGravity(Gravity.CENTER_VERTICAL);row.setPadding(dp(16),dp(10),dp(12),dp(10));row.setMinimumHeight(dp(62));row.setBackground(ripple(Color.TRANSPARENT,12));

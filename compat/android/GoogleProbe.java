@@ -28,6 +28,7 @@ public final class GoogleProbe extends Instrumentation{
     }
     private JSONObject json(String js)throws Exception{return new JSONObject(new JSONTokener(evaluate(js)).nextValue().toString());}
     private void navigate(String input){
+        dismissSettingsForProbe();
         runOnMainSync(()->{
             EditText address=activity.findViewById(0x1020101);
             address.requestFocus();address.setText(input);activity.findViewById(0x1020102).performClick();
@@ -99,7 +100,7 @@ public final class GoogleProbe extends Instrumentation{
         waitForIdleSync();
     }
     private void tapMenuItem(String title)throws Exception{
-        SystemClock.sleep(350);revealToolbarIfNeeded();tapToolbar(0x1020107);
+        dismissSettingsForProbe();SystemClock.sleep(350);revealToolbarIfNeeded();tapToolbar(0x1020107);
         String category=null;
         if(java.util.Arrays.asList("Адресная строка","Вкладки и быстрый доступ").contains(title))category="Навигация";
         else if(java.util.Arrays.asList("Стартовая страница","Поисковик по умолчанию","При запуске").contains(title))category="Главная и поиск";
@@ -172,9 +173,11 @@ public final class GoogleProbe extends Instrumentation{
             SystemClock.sleep(400);
         }
     }
+    private void dismissSettingsForProbe(){
+        runOnMainSync(()->{try{java.lang.reflect.Method close=activity.getClass().getDeclaredMethod("closeSettings");close.setAccessible(true);close.invoke(activity);}catch(Exception e){throw new AssertionError(e);}});
+    }
     private void tapToolbar(int id)throws Exception{
-        java.lang.reflect.Method close=activity.getClass().getDeclaredMethod("closeSettings");close.setAccessible(true);
-        runOnMainSync(()->{try{close.invoke(activity);}catch(Exception e){throw new AssertionError(e);}});
+        dismissSettingsForProbe();
         awaitVisible(id);
         int[] location=new int[2];boolean[] enabled={false};
         runOnMainSync(()->{
@@ -460,10 +463,10 @@ public final class GoogleProbe extends Instrumentation{
                 if(strip==null||!strip.isShown()||address==null||activity.findViewById(0x1020103)!=original)throw new AssertionError("Bottom controls or resident WebView missing");
                 int[] a=new int[2],b=new int[2];address.getLocationOnScreen(a);strip.getLocationOnScreen(b);
                 if(a[1]<=original.getHeight()/2||b[1]<=a[1])throw new AssertionError("Bottom control placement");
-                if(android.os.Build.VERSION.SDK_INT>=33&&!original.getSettings().getAlgorithmicDarkeningAllowed())throw new AssertionError("Independent site darkening not enabled");
+                if(android.os.Build.VERSION.SDK_INT>=33&&!original.getSettings().isAlgorithmicDarkeningAllowed())throw new AssertionError("Independent site darkening not enabled");
             });
             awaitValue("window.comfortTwoMarker","54");
-            extraReport+="ROWSER_COMFORT_TWO_PASS bottom_address=PASS tab_strip=PASS state=PASS\\n";
+            extraReport+="ROWSER_COMFORT_TWO_PASS bottom_address=PASS tab_strip=PASS state=PASS\n";
         }finally{
             runOnMainSync(()->{try{webTheme.invoke(activity,1);compact.invoke(activity,false);bottom.invoke(activity,false);}catch(Exception e){throw new AssertionError(e);}});
         }
