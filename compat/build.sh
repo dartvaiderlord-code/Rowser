@@ -17,11 +17,12 @@ export RUSTFLAGS="-C link-arg=-Wl,-z,max-page-size=16384"
 cargo --config "target.$TRIPLE.linker=\"$LINKER\"" build --release --target "$TRIPLE" --lib
 OUT="$PWD/build/$ABI"
 mkdir -p "$OUT/classes" "$OUT/dex" "$OUT/lib/$ABI" "$PWD/dist"
-javac --release 8 -cp "$JAR" -d "$OUT/classes" android/MainActivity.java android/ImageClipboardProvider.java android/ImageFiles.java android/AdBlock.java android/ScrollMemory.java
-"$BT/d8" --min-api 26 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
+mkdir -p "$OUT/generated"
 "$BT/aapt2" compile --dir android/res -o "$OUT/resources.zip"
-# The compiled resource archive contains new resources, not overrides.
-"$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --auto-add-overlay -R "$OUT/resources.zip" -o "$OUT/unsigned.apk"
+# Generate R.java before javac; widgets use actual linked resource IDs.
+"$BT/aapt2" link -I "$JAR" --manifest android/AndroidManifest.xml --auto-add-overlay -R "$OUT/resources.zip" --java "$OUT/generated" -o "$OUT/unsigned.apk"
+javac --release 8 -cp "$JAR" -d "$OUT/classes" android/MainActivity.java android/ImageClipboardProvider.java android/ImageFiles.java android/AdBlock.java android/ScrollMemory.java android/RustyWidgets.java "$OUT/generated/org/rowser/compat/R.java"
+"$BT/d8" --min-api 26 --lib "$JAR" --output "$OUT/dex" $(find "$OUT/classes" -name '*.class')
 cp "target/$TRIPLE/release/librowser_core.so" "$OUT/lib/$ABI/"
 (cd "$OUT/dex"; zip -q -0 ../unsigned.apk classes.dex)
 (cd "$OUT"; zip -q -0 unsigned.apk "lib/$ABI/librowser_core.so")

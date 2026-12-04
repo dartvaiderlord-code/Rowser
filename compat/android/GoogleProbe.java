@@ -517,6 +517,51 @@ public final class GoogleProbe extends Instrumentation{
         }
         extraReport+="ROWSER_COMPACT_LIMIT_PASS tabs=50 resident=1 visibility=PASS\n";
     }
+    private void widgetsAcceptance()throws Exception{
+        Class<?> widgets=Class.forName("org.rowser.compat.RustyWidgets",true,activity.getClassLoader());
+        java.lang.reflect.Method snapshot=widgets.getDeclaredMethod("snapshot",Context.class,int.class);snapshot.setAccessible(true);
+        java.lang.reflect.Method render=widgets.getDeclaredMethod("render",Context.class,int.class,int.class);render.setAccessible(true);
+        java.lang.reflect.Method resolve=widgets.getDeclaredMethod("resolveLink",Context.class,Intent.class);resolve.setAccessible(true);
+        java.lang.reflect.Method handle=activity.getClass().getDeclaredMethod("handleWidgetIntent",Intent.class);handle.setAccessible(true);
+        android.content.SharedPreferences prefs=activity.getPreferences(Context.MODE_PRIVATE);
+        String old=prefs.getString("bookmarks",null);
+        try{
+            JSONArray rows=new JSONArray();
+            for(int i=0;i<100;i++){JSONObject row=new JSONObject();row.put("title","Widget "+i);row.put("url",FIXTURE+"next.html?widget="+i);rows.put(row);}
+            prefs.edit().putString("bookmarks",rows.toString()).commit();
+            java.util.List<?> data=(java.util.List<?>)snapshot.invoke(null,activity,2);
+            if(data.size()!=100)throw new Exception("Bookmarks widget truncated");
+            Object first=data.get(0);java.lang.reflect.Field key=first.getClass().getDeclaredField("key");key.setAccessible(true);
+            Intent click=new Intent("org.rowser.compat.widget.LINK").putExtra("widget_kind",2).putExtra("widget_key",(String)key.get(first));
+            if(!(FIXTURE+"next.html?widget=0").equals(resolve.invoke(null,activity,click)))throw new Exception("Widget click did not resolve saved URL");
+            click.putExtra("widget_key","invalid");
+            if(resolve.invoke(null,activity,click)!=null)throw new Exception("Widget accepted stale or invalid key");
+            click.putExtra("widget_key",(String)key.get(first));
+            final int count=residentViews();
+            runOnMainSync(()->{try{
+                for(int kind=0;kind<3;kind++){
+                    android.widget.RemoteViews rv=(android.widget.RemoteViews)render.invoke(null,activity,4200+kind,kind);
+                    if(rv==null)throw new AssertionError("Widget layout missing");
+                    android.os.Parcel parcel=android.os.Parcel.obtain();
+                    try{rv.writeToParcel(parcel,0);if(parcel.dataSize()>900000)throw new AssertionError("Widget binder payload too large");}finally{parcel.recycle();}
+                    if(kind==0&&rv.apply(activity,new android.widget.FrameLayout(activity))==null)throw new AssertionError("Search widget inflate failed");
+                }
+            }catch(Exception e){throw new AssertionError(e);}});
+            if(residentViews()!=count)throw new Exception("Rendering widgets allocated WebView");
+            runOnMainSync(()->{try{handle.invoke(activity,click);web=activity.findViewById(0x1020103);}catch(Exception e){throw new AssertionError(e);}});
+            awaitValue("location.search","\"?widget=0\"");
+            runOnMainSync(()->{try{
+                handle.invoke(activity,new Intent("org.rowser.compat.widget.SEARCH"));
+                EditText address=activity.findViewById(0x1020101);
+                if(!address.hasFocus()||address.length()!=0)throw new AssertionError("Widget search did not focus empty address");
+                ((android.view.inputmethod.InputMethodManager)activity.getSystemService(Context.INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(address.getWindowToken(),0);
+                address.clearFocus();web.requestFocus();
+            }catch(Exception e){throw new AssertionError(e);}});
+            extraReport+="ROWSER_WIDGETS_PASS three_layouts=PASS bookmarks=100 click=PASS search=PASS no_extra_webview=PASS\n";
+        }finally{
+            android.content.SharedPreferences.Editor restore=prefs.edit();if(old==null)restore.remove("bookmarks");else restore.putString("bookmarks",old);restore.commit();
+        }
+    }
     private void comfortAcceptance()throws Exception{
         java.lang.reflect.Method theme=activity.getClass().getDeclaredMethod("applyTheme",int.class);theme.setAccessible(true);
         navigate(FIXTURE+"next.html?comfort");runOnMainSync(()->web=activity.findViewById(0x1020103));
@@ -945,6 +990,7 @@ public final class GoogleProbe extends Instrumentation{
             comfortAcceptance();
             comfortTwoAcceptance();
             compactLimitAcceptance();
+            widgetsAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

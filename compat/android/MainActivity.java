@@ -212,6 +212,7 @@ public final class MainActivity extends Activity {
         for(LivePage page:parked)if(page.view!=null)applyWebAppearance(page.view);
         renderCompactTabs();
         refreshSettingsTheme();
+        RustyWidgets.refreshAll(this);
     }
     private void themeSettings(){
         dialogBuilder().setTitle("Тема оформления").setSingleChoiceItems(THEME_NAMES,themeMode,(d,i)->{d.dismiss();applyTheme(i);}).setNegativeButton("Отмена",null).show();
@@ -380,7 +381,23 @@ public final class MainActivity extends Activity {
         lightLoading=getPreferences(MODE_PRIVATE).getBoolean("light_loading",false);
         // Defer reading and validating the saved library until first use.
         // The active page can start navigating without parsing up to 220 records.
-        if(startupMode==2)apply(command("reset_express",0,""),true);
+        Intent launchIntent=getIntent();
+        boolean widgetLaunch=RustyWidgets.widgetIntent(launchIntent);
+        String widgetUrl=widgetLaunch?RustyWidgets.resolveLink(this,launchIntent):null;
+        if(widgetLaunch){
+            JSONObject initial=startupMode==0?command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")):command("reset_express",0,"");
+            if(widgetUrl!=null&&allowed(widgetUrl)){
+                JSONObject next=command(reuseTabs?"navigate_reuse":"navigate",initial.optInt("active"),widgetUrl);
+                apply(next,true);
+            }else if(RustyWidgets.ACTION_EXPRESS.equals(launchIntent.getAction())){
+                apply(command("express",0,""),true);
+            }else{
+                apply(initial,false);
+                if(RustyWidgets.ACTION_LINK.equals(launchIntent.getAction()))Toast.makeText(this,"Ссылка больше не сохранена",Toast.LENGTH_SHORT).show();
+                else root.post(()->handleWidgetIntent(launchIntent));
+            }
+            setIntent(new Intent(this,MainActivity.class).setAction(Intent.ACTION_MAIN));
+        }else if(startupMode==2)apply(command("reset_express",0,""),true);
         else if(startupMode==1)apply(command("reset",0,""),true);
         else apply(command("restore",0,getPreferences(MODE_PRIVATE).getString("session","")),false);
         // Migration only: remove legacy screenshot files off the UI path.
@@ -393,6 +410,33 @@ public final class MainActivity extends Activity {
             },"rowser-cache-migration").start();
         });
         if(expressView!=null)root.post(()->{if(!destroyed&&expressView!=null)reportFullyDrawn();});
+    }
+    @Override protected void onNewIntent(Intent intent){
+        super.onNewIntent(intent);
+        if(RustyWidgets.widgetIntent(intent)){
+            handleWidgetIntent(intent);
+            setIntent(new Intent(this,MainActivity.class).setAction(Intent.ACTION_MAIN));
+        }else setIntent(intent);
+    }
+    private void handleWidgetIntent(Intent intent){
+        if(destroyed||!RustyWidgets.widgetIntent(intent))return;
+        closeSettings();exitVideo();closeFind(false);
+        String action=intent.getAction();
+        if(RustyWidgets.ACTION_LINK.equals(action)){
+            String url=RustyWidgets.resolveLink(this,intent);
+            if(url!=null&&allowed(url))apply(command(reuseTabs?"navigate_reuse":"navigate",active,url),true);
+            else Toast.makeText(this,"Ссылка больше не сохранена",Toast.LENGTH_SHORT).show();
+        }else if(RustyWidgets.ACTION_EXPRESS.equals(action))apply(command("express",0,""),true);
+        else if(RustyWidgets.ACTION_BOOKMARKS.equals(action))showLibrary(true);
+        else if(RustyWidgets.ACTION_SEARCH.equals(action)){
+            chromeHidden=false;settleChrome();address.requestFocus();address.setText("");
+            address.post(()->{
+                if(!destroyed&&address.hasFocus()){
+                    InputMethodManager ime=(InputMethodManager)getSystemService(INPUT_METHOD_SERVICE);
+                    if(ime!=null)ime.showSoftInput(address,InputMethodManager.SHOW_IMPLICIT);
+                }
+            });
+        }
     }
     private WebView current(){return views.get(active);}
     private View gesturePage(){return expressView!=null?expressView:current();}
@@ -542,6 +586,7 @@ public final class MainActivity extends Activity {
     }
     private void saveShortcuts(){
         getPreferences(MODE_PRIVATE).edit().putString("express_shortcuts",shortcuts.toString()).apply();
+        RustyWidgets.refresh(this,RustyWidgets.EXPRESS);
         if(expressView!=null){removeExpress();showExpress();}
     }
     private void editShortcut(int index){
@@ -890,7 +935,7 @@ public final class MainActivity extends Activity {
     private void saveLocal(){
         if(root==null||(!sessionDirty&&!historyDirty&&!bookmarksDirty))return;
         android.content.SharedPreferences.Editor edit=getPreferences(MODE_PRIVATE).edit();
-        boolean changed=false;
+        boolean changed=false,refreshBookmarks=bookmarksDirty;
         if(sessionDirty){
             // Rust already returns valid JSON; no redundant Java decode/encode.
             String snapshot=nativeCommand("state",0,"");
@@ -899,6 +944,7 @@ public final class MainActivity extends Activity {
         if(bookmarksDirty){edit.putString("bookmarks",bookmarks.toString());bookmarksDirty=false;changed=true;}
         if(historyDirty){edit.putString("history",historyEntries.toString());historyDirty=false;changed=true;}
         if(changed)edit.apply();
+        if(refreshBookmarks)RustyWidgets.refresh(this,RustyWidgets.BOOKMARKS);
     }
     private void sessionChanged(){sessionDirty=true;queueSave();}
     private void historyChanged(){historyDirty=true;queueSave();}
@@ -1581,7 +1627,7 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.54.1").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.54.2").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
             case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;
