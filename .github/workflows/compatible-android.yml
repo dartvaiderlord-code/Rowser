@@ -1,5 +1,5 @@
 name: Rusty Android
-run-name: Rusty 0.54.3 - ${{ github.ref_name }}
+run-name: Rusty 0.55.0 - ${{ github.ref_name }}
 on:
   workflow_dispatch:
   push:
@@ -13,7 +13,7 @@ jobs:
   apk:
     name: Build and verify ARM64 APK
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -42,23 +42,26 @@ jobs:
           java -cp /tmp/rusty-scroll-test org.rowser.compat.ScrollMemory
       - name: Test Rust browser controller
         run: cargo test --manifest-path compat/Cargo.toml
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
       - name: Install Android SDK and NDK
         run: |
           SDK="$ANDROID_HOME"
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" 'platforms;android-34' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" 'platforms;android-34' 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.2.12479018'
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Build ARM64 APK
         run: bash compat/build.sh arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
-          name: rusty-0.54.3-android-arm64
+          name: rusty-0.55.0-android-arm64
           path: compat/dist/rowser-arm64-v8a.apk
           if-no-files-found: error
   device:
     name: Android device and Google acceptance
     runs-on: ubuntu-24.04
-    timeout-minutes: 18
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-java@v5
@@ -68,10 +71,13 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,x86_64-linux-android
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.13'
       - name: Install Android SDK and NDK
         run: |
           SDK="$ANDROID_HOME"
-          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" 'platforms;android-34' 'build-tools;35.0.0' 'ndk;27.2.12479018'
+          "$SDK/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$SDK" 'platforms;android-34' 'platforms;android-36' 'build-tools;35.0.0' 'ndk;27.2.12479018'
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - name: Build emulator APK
@@ -99,9 +105,9 @@ jobs:
           if-no-files-found: warn
 
   release:
-    name: Publish Rusty 0.54.3 preview APK
+    name: Publish Rusty 0.55.0 preview APK
     needs: [apk, device]
-    if: ${{ always() && needs.apk.result == 'success' && github.ref == 'refs/heads/compat-0.54.3' }}
+    if: ${{ always() && needs.apk.result == 'success' && github.ref == 'refs/heads/compat-0.55.0' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -109,7 +115,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          name: rusty-0.54.3-android-arm64
+          name: rusty-0.55.0-android-arm64
           path: release
       - name: Publish verified build as prerelease
         env:
@@ -118,15 +124,15 @@ jobs:
           DEVICE_RESULT: ${{ needs.device.result }}
         run: |
           set -euo pipefail
-          tag=v0.54.3
+          tag=v0.55.0
           if gh release view "$tag" >/dev/null 2>&1; then
             echo "Release already exists; preserving its original assets."
             exit 0
           fi
-          mv release/rowser-arm64-v8a.apk release/Rusty-0.54.3-arm64.apk
+          mv release/rowser-arm64-v8a.apk release/Rusty-0.55.0-arm64.apk
           (
             cd release
-            sha256sum Rusty-0.54.3-arm64.apk > SHA256SUMS.txt
+            sha256sum Rusty-0.55.0-arm64.apk > SHA256SUMS.txt
           )
-          printf 'Rusty 0.54.3 — Android ARM64 preview.\n\nAPK build, Rust tests and APK signature verification: passed.\nAndroid device acceptance: %s.\n\nDebug-signed build; installation over an older build may require the same signing key. Back up data before uninstalling.\n\nSource commit: %s\nCI: https://github.com/%s/actions/runs/%s\n' "$DEVICE_RESULT" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
-          gh release create "$tag" release/Rusty-0.54.3-arm64.apk release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Rusty 0.54.3 (preview)" --notes-file release-notes.md --prerelease --latest=false
+          printf 'Rusty 0.55.0 — Android ARM64 preview.\n\nAPK build, Rust tests and APK signature verification: passed.\nAndroid device acceptance: %s.\n\nDebug-signed build; installation over an older build may require the same signing key. Back up data before uninstalling.\n\nSource commit: %s\nCI: https://github.com/%s/actions/runs/%s\n' "$DEVICE_RESULT" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID" > release-notes.md
+          gh release create "$tag" release/Rusty-0.55.0-arm64.apk release/SHA256SUMS.txt --target "$GITHUB_SHA" --title "Rusty 0.55.0 (preview)" --notes-file release-notes.md --prerelease --latest=false

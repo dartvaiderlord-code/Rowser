@@ -571,6 +571,39 @@ public final class GoogleProbe extends Instrumentation{
             android.content.SharedPreferences.Editor restore=prefs.edit();if(old==null)restore.remove("bookmarks");else restore.putString("bookmarks",old);restore.commit();
         }
     }
+    private void nativeTurboAcceptance()throws Exception{
+        java.lang.reflect.Field flag=activity.getClass().getDeclaredField("nativeHistoryEnabled");flag.setAccessible(true);
+        java.lang.reflect.Field reserve=activity.getClass().getDeclaredField("nativeHistoryReserved");reserve.setAccessible(true);
+        java.lang.reflect.Field budget=activity.getClass().getDeclaredField("liveBudget");budget.setAccessible(true);
+        java.lang.reflect.Method mode=activity.getClass().getDeclaredMethod("setPerformanceMode",int.class);mode.setAccessible(true);
+        java.lang.reflect.Method sample=activity.getClass().getDeclaredMethod("applyMemorySample",int.class,int.class,int.class,int.class,boolean.class);sample.setAccessible(true);
+        navigate(FIXTURE+"turbo-probe.html?step=1");runOnMainSync(()->web=activity.findViewById(0x1020103));
+        awaitValue("location.search","\"?step=1\"");awaitValue("document.readyState","\"complete\"");
+        try{
+            runOnMainSync(()->{try{
+                flag.setBoolean(activity,true);mode.invoke(activity,2);
+                sample.invoke(activity,4096,128,100,8192,false);sample.invoke(activity,4096,128,100,8192,false);
+            }catch(Exception e){throw new AssertionError(e);}});
+            int slots=reserve.getInt(activity);
+            if(slots==0){extraReport+="ROWSER_NATIVE_TURBO_UNSUPPORTED bounded_provider=SKIP\n";return;}
+            if(slots>2||residentViews()+slots>budget.getInt(activity))throw new Exception("Native history exceeds shared budget");
+            final WebView first=web;
+            evaluate("window.turboMarker=55;true");
+            navigate(FIXTURE+"turbo-probe.html?step=2");runOnMainSync(()->web=activity.findViewById(0x1020103));
+            awaitValue("location.search","\"?step=2\"");awaitValue("document.readyState","\"complete\"");
+            if(web!=first)throw new Exception("Native navigation allocated another WebView");
+            long started=SystemClock.elapsedRealtime();
+            sendKeyDownUpSync(android.view.KeyEvent.KEYCODE_BACK);
+            awaitValue("location.search","\"?step=1\"");
+            String marker=evaluate("window.turboMarker||0");
+            long elapsed=SystemClock.elapsedRealtime()-started;
+            runOnMainSync(()->{try{sample.invoke(activity,140,128,100,8192,true);}catch(Exception e){throw new AssertionError(e);}});
+            if(reserve.getInt(activity)!=0||residentViews()!=1)throw new Exception("Pressure did not disable native history");
+            extraReport+="ROWSER_NATIVE_TURBO_PASS shared_budget=PASS same_renderer=PASS pressure=PASS bfcache_hit="+("55".equals(marker))+" back_ms="+elapsed+"\n";
+        }finally{
+            runOnMainSync(()->{try{flag.setBoolean(activity,false);sample.invoke(activity,4096,128,100,8192,false);mode.invoke(activity,0);}catch(Exception e){throw new AssertionError(e);}});
+        }
+    }
     private void comfortAcceptance()throws Exception{
         java.lang.reflect.Method theme=activity.getClass().getDeclaredMethod("applyTheme",int.class);theme.setAccessible(true);
         navigate(FIXTURE+"next.html?comfort");runOnMainSync(()->web=activity.findViewById(0x1020103));
@@ -954,7 +987,7 @@ public final class GoogleProbe extends Instrumentation{
             getUiAutomation().setServiceInfo(info);
             Intent i=new Intent();i.setClassName("org.rowser.compat","org.rowser.compat.MainActivity");i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             android.content.SharedPreferences prefs=getTargetContext().getSharedPreferences("MainActivity",android.content.Context.MODE_PRIVATE);
-            prefs.edit().putInt("startup_mode",2).putBoolean("swipe_reveal",false).putBoolean("reuse_tabs",false).commit();
+            prefs.edit().putInt("startup_mode",2).putBoolean("swipe_reveal",false).putBoolean("reuse_tabs",false).putBoolean("native_history",false).commit();
             long start=SystemClock.elapsedRealtime();
             activity=startActivitySync(i);waitForIdleSync();
             awaitVisible(0x102010c);
@@ -1000,6 +1033,7 @@ public final class GoogleProbe extends Instrumentation{
             comfortTwoAcceptance();
             compactLimitAcceptance();
             widgetsAcceptance();
+            nativeTurboAcceptance();
             settingsAcceptance();
             energyAcceptance();
             localAcceptance();

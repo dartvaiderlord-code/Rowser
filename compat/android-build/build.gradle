@@ -1,0 +1,43 @@
+plugins { id 'com.android.application' version '8.13.2' }
+def abi = providers.gradleProperty('rowserAbi').get()
+android {
+    namespace 'org.rowser.compat'
+    compileSdk 36
+    defaultConfig {
+        applicationId 'org.rowser.compat'
+        minSdk 26
+        targetSdk 34
+        versionCode 61
+        versionName '0.55.0'
+        ndk { abiFilters abi }
+    }
+    sourceSets {
+        main {
+            manifest.srcFile '../android/AndroidManifest.xml'
+            java.srcDirs = ['../android']
+            java.exclude 'GoogleProbe.java'
+            res.srcDirs = ['../android/res']
+            jniLibs.srcDirs = ["../build/${abi}/lib"]
+        }
+    }
+    compileOptions { sourceCompatibility JavaVersion.VERSION_1_8; targetCompatibility JavaVersion.VERSION_1_8 }
+    signingConfigs {
+        preview {
+            storeFile file('../build/debug.keystore')
+            storePassword 'android'
+            keyAlias 'androiddebugkey'
+            keyPassword 'android'
+        }
+    }
+    buildTypes {
+        release {
+            signingConfig signingConfigs.preview
+            minifyEnabled false
+        }
+    }
+    packaging {
+        jniLibs { useLegacyPackaging = true }
+        resources { excludes += ['META-INF/DEPENDENCIES','META-INF/LICENSE.md','META-INF/LICENSE-notice.md'] }
+    }
+}
+dependencies { implementation 'androidx.webkit:webkit:1.16.0' }

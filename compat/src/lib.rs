@@ -9,6 +9,12 @@ const MAX_TABS:usize=50;
 const MAX_SESSION_BYTES:usize=3*1024*1024;
 // Total resident WebViews, including the foreground, not extra documents.
 // Android's heap class is only a conservative device tier, not renderer RAM.
+// Reserve document slots from the same resident budget, not in addition to it.
+fn native_history_slots(mode:i32,budget:i32,enabled:bool,foreground:bool)->i32{
+    if !enabled||!foreground||mode==1||budget<=1{return 0}
+    let ceiling=if mode==2 {2}else{1};
+    ceiling.min(budget-1)
+}
 fn memory_budget(mode:i32,memory_class:i32,low_ram:bool,available_mib:i32,threshold_mib:i32,pss_mib:i32,total_mib:i32,low:bool)->i32 {
     if mode==1 || low {return 1}
     let ceiling=if low_ram || memory_class<192 {4}
@@ -216,6 +222,10 @@ mod android{
     static STATE:OnceLock<Mutex<Browser>>=OnceLock::new();
     static RECENT:OnceLock<Mutex<RecentPages>>=OnceLock::new();
     #[no_mangle]
+    pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeHistorySlots(
+        _:JNIEnv<'_>,_:JClass<'_>,mode:jint,budget:jint,enabled:jboolean,foreground:jboolean
+    )->jint {native_history_slots(mode,budget,enabled!=0,foreground!=0)}
+    #[no_mangle]
     pub extern "system" fn Java_org_rowser_compat_MainActivity_nativeMemoryBudget(
         _:JNIEnv<'_>,_:JClass<'_>,mode:jint,memory_class:jint,low_ram:jboolean,
         available:jint,threshold:jint,pss:jint,total:jint,low:jboolean
@@ -309,6 +319,18 @@ mod tests{
         assert_eq!(navigation_policy(a,"javascript:alert(1)"),0);
         assert_eq!(navigation_policy("","https://example.com/b"),1);
         assert_eq!(navigation_policy("http://[::1]:8765/a","http://[::1]:8765/b"),2);
+    }
+    #[test] fn native_history_shares_memory_budget(){
+        for cap in 1..=8{
+            assert_eq!(native_history_slots(1,cap,true,true),0);
+            assert_eq!(native_history_slots(2,cap,false,true),0);
+            assert_eq!(native_history_slots(2,cap,true,false),0);
+            assert!(native_history_slots(2,cap,true,true)<cap);
+            assert!(native_history_slots(0,cap,true,true)<=1);
+        }
+        assert_eq!(native_history_slots(2,1,true,true),0);
+        assert_eq!(native_history_slots(2,2,true,true),1);
+        assert_eq!(native_history_slots(2,8,true,true),2);
     }
     #[test] fn memory_budget_respects_device_tiers(){
         assert_eq!(memory_budget(2,128,false,4096,256,100,8192,false),4);

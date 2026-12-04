@@ -43,6 +43,7 @@ public final class MainActivity extends Activity {
     private static native String nativeCacheOrigin(String url);
     private static native int nativeCachePolicy(int site,boolean quick,boolean recent,boolean saver,boolean explicit);
     private static native boolean nativeRecent(int operation,String url);
+    private static native int nativeHistorySlots(int mode,int budget,boolean enabled,boolean foreground);
     private static native int nativeMemoryBudget(int mode,int memoryClass,boolean lowRam,int available,int threshold,int pss,int total,boolean low);
     private static native boolean nativeUpdateTab(int id,int kind,String value);
     private final Map<Integer,WebView> views=new LinkedHashMap<>();
@@ -58,6 +59,11 @@ public final class MainActivity extends Activity {
     private android.view.ContextThemeWrapper controlsTheme,webThemeContext;
     private LinearLayout addressField;
     private boolean bottomAddress=false,compactTabsEnabled=false;
+    private boolean nativeHistoryEnabled=true,preconnectEnabled=false;
+    private NativeTurbo nativeTurbo;
+    private int nativeHistoryReserved=0;
+    private long lastPreconnect=-30000;
+    private String lastPreconnectOrigin="";
     private LinearLayout compactStrip,compactItems;
     private HorizontalScrollView compactScroller;
     private JSONArray compactTabs=new JSONArray();
@@ -307,6 +313,8 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         themeMode=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("theme_mode",0)));
         webThemeMode=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("web_theme_mode",1)));
+        nativeHistoryEnabled=getPreferences(MODE_PRIVATE).getBoolean("native_history",true);
+        preconnectEnabled=getPreferences(MODE_PRIVATE).getBoolean("native_preconnect",false);
         bottomAddress=getPreferences(MODE_PRIVATE).getBoolean("bottom_address",false);
         compactTabsEnabled=getPreferences(MODE_PRIVATE).getBoolean("compact_tabs",false);
         readPalette();updateSystemBars();
@@ -661,6 +669,7 @@ public final class MainActivity extends Activity {
                 TextView mark=label(add?"+":initial,24,ACCENT);mark.setGravity(Gravity.CENTER);mark.setBackground(shape(SELECTED,16));tile.addView(mark,new LinearLayout.LayoutParams(dp(46),dp(46)));
                 TextView caption=label(!add&&quickKey(url)!=null?"⚡ "+title:title,14,INK);caption.setSingleLine(true);caption.setEllipsize(TextUtils.TruncateAt.END);caption.setGravity(Gravity.CENTER);tile.addView(caption,new LinearLayout.LayoutParams(-1,dp(28)));
                 tile.setContentDescription(title);tile.setOnClickListener(v->{if(add)editShortcut(-1);else apply(command(reuseTabs?"navigate_reuse":"navigate",active,url),true);});
+                if(!add)tile.setOnTouchListener((v,event)->{if(event.getActionMasked()==MotionEvent.ACTION_DOWN)preconnectShortcut(url);return false;});
                 if(!add)tile.setOnLongClickListener(v->{
                     dialogBuilder().setTitle(title).setItems(new String[]{"Изменить ярлык",quickKey(url)==null?"⚡ Включить быстрое открытие":"⚡ Выключить быстрое открытие"},(d,k)->{if(k==0)editShortcut(index);else toggleQuick(url);}).setNegativeButton("Отмена",null).show();return true;
                 });
@@ -1102,7 +1111,9 @@ public final class MainActivity extends Activity {
         updateCompactTabs(list);
         // Leave focus, scroll, chrome and active page untouched.
         if(!memorySaver&&liveBudget>1&&allowed(target)&&!views.containsKey(id)){
-            trimResidents(liveBudget-1);
+            int room=liveBudget-nativeHistoryReserved;
+            if(room<=1){scheduleMemorySample();sessionChanged();Toast.makeText(this,"Вкладка добавлена (экономия памяти)",Toast.LENGTH_SHORT).show();return;}
+            trimResidents(room-1);
             WebView page=createView(id);views.put(id,page);touchTab(id);loadingInBackground.add(page);
             page.setId(View.NO_ID);page.setVisibility(View.INVISIBLE);
             content.addView(page,0,new FrameLayout.LayoutParams(-1,-1));
@@ -1305,6 +1316,7 @@ public final class MainActivity extends Activity {
         LivePage slot=new LivePage(id,url,null);
         ((PageView)w).savePosition();
         if(speedMode&&liveBudget>1&&canPark(w)){
+            configureNativeSlots(w,0);
             w.clearFocus();w.setId(View.NO_ID);w.onPause();w.setVisibility(View.INVISIBLE);
             slot.view=w;parked.add(slot);
         }else disposePage(w);
@@ -1361,6 +1373,8 @@ public final class MainActivity extends Activity {
     }
     private boolean startLiveNavigation(int id,String target,boolean wasExpress){
         LiveHistory old=liveHistory.get(id);WebView w=views.get(id);
+        // Bounded Chromium BFCache replaces custom per-document WebViews when available.
+        if(w!=null&&allowed(target)&&((PageView)w).nativeSlots>0){if(old!=null)discardForward(old);return false;}
         if(!speedMode||liveBudget<=1){
             if(old!=null)discardForward(old);
             return false;
@@ -1399,9 +1413,44 @@ public final class MainActivity extends Activity {
             releaseView(victim);
         }
     }
+    private void configureNativeSlots(WebView w,int slots){
+        if(nativeTurbo==null||w==null)return;
+        PageView page=(PageView)w;
+        if(page.nativeSlots==slots&&page.nativeConfigured)return;
+        page.nativeConfigured=true;
+        page.nativeSlots=nativeTurbo.configure(w,slots)?slots:0;
+    }
     private void enforceMemoryBudget(){
+        WebView foreground=current();
+        int reserve=nativeHistorySlots(performanceMode(),liveBudget,nativeHistoryEnabled&&nativeTurbo!=null&&nativeTurbo.supportsBounded(),!activityStopped&&foreground!=null);
+        for(WebView w:views.values())if(w!=foreground)configureNativeSlots(w,0);
+        for(LivePage slot:parked)if(slot.view!=null)configureNativeSlots(slot.view,0);
+        // Reserve slots before enabling the native cache. No second renderer budget.
         if(!speedMode)evictParked(0);
-        trimResidents(memorySaver?1:liveBudget);
+        trimResidents(Math.max(1,liveBudget-reserve));
+        if(foreground!=null)configureNativeSlots(foreground,reserve);
+        nativeHistoryReserved=foreground==null?0:((PageView)foreground).nativeSlots;
+        trimResidents(Math.max(1,liveBudget-nativeHistoryReserved));
+    }
+    private void nativeTurboSettings(){
+        String status=nativeTurbo==null?"Проверка после открытия сайта":nativeTurbo.supportsBounded()?"BFCache поддерживается":"Ограниченный BFCache недоступен: используется прежний механизм";
+        LinearLayout panel=new LinearLayout(uiContext());panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(8),dp(20),dp(8));
+        panel.addView(label(status+"\nКэш Chromium: "+nativeHistoryReserved+" зарезервированных мест",13,MUTED));
+        CheckBox history=new CheckBox(uiContext());history.setText("Нативный Back-Forward Cache");history.setChecked(nativeHistoryEnabled);history.setTextColor(INK);panel.addView(history);
+        CheckBox connect=new CheckBox(uiContext());connect.setText("Предварительное подключение при нажатии на ярлык");connect.setChecked(preconnectEnabled);connect.setTextColor(INK);panel.addView(connect);
+        panel.addView(label("BFCache: только активная страница, до 1–2 документов на 60 секунд, внутри общего бюджета ОЗУ. Экономия памяти отключает кэш. Подключение только после касания ярлыка, без загрузки страницы и без запуска движка.",13,MUTED));
+        history.setOnCheckedChangeListener((v,checked)->{nativeHistoryEnabled=checked;getPreferences(MODE_PRIVATE).edit().putBoolean("native_history",checked).apply();enforceMemoryBudget();});
+        connect.setOnCheckedChangeListener((v,checked)->{preconnectEnabled=checked;getPreferences(MODE_PRIVATE).edit().putBoolean("native_preconnect",checked).apply();});
+        dialogBuilder().setTitle("Native Turbo").setView(panel).setPositiveButton("Готово",null).show();
+    }
+    private void preconnectShortcut(String url){
+        if(!preconnectEnabled||memorySaver||systemLowMemory||liveBudget<=1||activityStopped||nativeTurbo==null||!nativeTurbo.supportsPreconnect())return;
+        WebView page=timerAnchor();if(page==null)return;
+        String origin=nativeCacheOrigin(url);
+        if(origin==null||!origin.startsWith("https://"))return;
+        long now=android.os.SystemClock.elapsedRealtime();
+        if(now-lastPreconnect<30000)return;
+        if(nativeTurbo.preconnect(page,origin)){lastPreconnect=now;lastPreconnectOrigin=origin;}
     }
     private void runMemoryTick(){
         memorySampleScheduled=false;
@@ -1457,7 +1506,7 @@ public final class MainActivity extends Activity {
             +"\nСвободная память системы: "+(availableMiB<0?"—":availableMiB+" / "+totalMiB+" МиБ")
             +"\nЖивых WebView: "+residentCount()+" / "+liveBudget
             +"\nФоновые вкладки: "+(views.size()-(current()==null?0:1))
-            +"\nСохранённые документы: "+parked.size()
+            +"\nСохранённые документы: "+parked.size()+"\nBFCache: "+nativeHistoryReserved+" зарезервированных мест"
             +"\n\nPSS относится к основному процессу. Изолированные процессы Chromium не входят в этот показатель; свободная память системы учитывает их косвенно.";
     }
     private void memorySettings(){
@@ -1615,9 +1664,9 @@ public final class MainActivity extends Activity {
     }
     private static final String[] CATEGORY_NAMES={"Внешний вид","Навигация","Главная и поиск","Производительность","Кэш и данные","Конфиденциальность","Диагностика","О браузере"};
     private static final String[] CATEGORY_DETAILS={"Темы браузера и сайтов","Адресная строка, вкладки","Старт, запуск, поисковик","Скорость, память, аккумулятор","Правила сайтов и быстрое открытие","Реклама, cookies и кэш","ОЗУ и время загрузки","Версия и обновления"};
-    private static final int[][] CATEGORY_ITEMS={{15,16},{3,4,17,18},{0,1,2,9},{6,7},{10,13},{5,8},{12,14},{11}};
+    private static final int[][] CATEGORY_ITEMS={{15,16},{3,4,17,18},{0,1,2,9},{6,7,19},{10,13},{5,8},{12,14},{11}};
     private String settingName(int id){
-        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память","Кэш отдельных сайтов","Диагностика загрузки","Тема оформления","Оформление сайтов","Расположение адресной строки","Нижняя панель вкладок"};
+        String[] names={"Стартовая страница","Поисковик по умолчанию","При запуске","Вкладки и быстрый доступ","Адресная строка","Блокировка рекламы","Производительность","Аккумулятор и загрузка","Кэш и данные сайтов",webOnly?"Google: обычный поиск":"Google: режим Веб","Быстрое открытие","О браузере","Оперативная память","Кэш отдельных сайтов","Диагностика загрузки","Тема оформления","Оформление сайтов","Расположение адресной строки","Нижняя панель вкладок","Native Turbo"};
         return names[id];
     }
     private void openSetting(int id){
@@ -1627,10 +1676,10 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.54.3").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.55").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
-            case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;
+            case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;case 19:nativeTurboSettings();break;
         }
     }
     private void closeSettings(){
@@ -1801,7 +1850,14 @@ public final class MainActivity extends Activity {
         if(wasExpress&&previous==active&&!isExpress&&!liveNavigation)fromExpress.add(active);
         if(isExpress){fromExpress.remove(active);releaseView(active);}else removeExpress();
         WebView selected=current();boolean created=selected==null&&!isExpress;
-        if(created){selected=createView(active);views.put(active,selected);content.addView(selected,new FrameLayout.LayoutParams(-1,-1));}
+        if(created){
+            for(WebView page:views.values())configureNativeSlots(page,0);
+            nativeHistoryReserved=0;
+            // Make room before constructing another renderer, not after loading it.
+            trimResidents(Math.max(0,liveBudget-1));
+            selected=createView(active);views.put(active,selected);content.addView(selected,new FrameLayout.LayoutParams(-1,-1));
+        }
+        enforceMemoryBudget();
         for(Map.Entry<Integer,WebView> pair:views.entrySet()){
             WebView w=pair.getValue();boolean show=!isExpress&&pair.getKey()==active;
             w.setId(show?0x1020103:View.NO_ID);
@@ -1891,7 +1947,8 @@ public final class MainActivity extends Activity {
         String displayedUrl,restoreUrl;
         ScrollMemory.Point requestedPosition;
         boolean positionLoading,historyAwaitingStart;
-        int savedX,savedY,positionGeneration;
+        int savedX,savedY,positionGeneration,nativeSlots;
+        boolean nativeConfigured;
         long navigationStarted,firstVisibleMs=-1,finishedMs=-1;
         String navigationUrl;
         void timingStart(String url){navigationStarted=android.os.SystemClock.elapsedRealtime();navigationUrl=url;firstVisibleMs=-1;finishedMs=-1;}
@@ -1993,6 +2050,8 @@ public final class MainActivity extends Activity {
     private WebView createView(int id){
         ensureWebEngine();
         WebView w=new PageView(id);w.setId(0x1020103);WebSettings s=w.getSettings();
+        if(nativeTurbo==null){nativeTurbo=new NativeTurbo();nativeTurbo.probe();}
+        configureNativeSlots(w,0);
         if(timersSuspended&&!activityStopped){w.resumeTimers();timersSuspended=false;}
         s.setCacheMode(WebSettings.LOAD_DEFAULT);applyImagePolicy(s);applyWebAppearance(w);
         w.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT,!speedMode);
@@ -2031,7 +2090,7 @@ public final class MainActivity extends Activity {
                     // Retained exact documents and explicit cross-origin user
                     // navigation may still use the live pool in Speed mode.
                     boolean newDocument=!sameDocument(currentUrl,url);
-                    if(speedMode&&liveBudget>1&&"GET".equals(request.getMethod())&&canPark(view)&&newDocument
+                    if(speedMode&&liveBudget>1&&((PageView)view).nativeSlots==0&&"GET".equals(request.getMethod())&&canPark(view)&&newDocument
                         &&request.hasGesture()&&(hasParkedAddress(id,url)||policy==1)){
                         apply(command("navigate",id,url),true);return true;
                     }
@@ -2119,7 +2178,7 @@ public final class MainActivity extends Activity {
     @Override public void onBackPressed(){if(videoView!=null){exitVideo();return;}if(findTarget!=null){closeFind(true);return;}if(expressSearch!=null&&expressSearch.hasFocus()){root.requestFocus();return;}if(address.hasFocus()){address.clearFocus();WebView page=current();if(page!=null)page.requestFocus();return;}navigateBack();}
     @Override protected void onStart(){super.onStart();activityStopped=false;resumeTimers();}
     @Override protected void onPause(){super.onPause();settleChrome();uiHandler.removeCallbacks(saveTask);savePending=false;saveLocal();WebView w=current();if(w!=null){((PageView)w).savePosition();w.onPause();}if(webEngineInitialized)flushCookiesAsync();}
-    @Override protected void onStop(){activityStopped=true;cancelMemorySample();if(!isChangingConfigurations())suspendTimers();super.onStop();}
-    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();scheduleMemorySample();updateNav();}
+    @Override protected void onStop(){activityStopped=true;cancelMemorySample();enforceMemoryBudget();if(!isChangingConfigurations())suspendTimers();super.onStop();}
+    @Override protected void onResume(){super.onResume();WebView w=current();if(w!=null)w.onResume();enforceMemoryBudget();scheduleMemorySample();updateNav();}
     @Override protected void onDestroy(){resumeTimers();exitVideo();cancelChromeAnimation();destroyed=true;closeSettings();compactIcons.clear();imageWorker.shutdownNow();memoryWorker.shutdownNow();closeFind(false);uiHandler.removeCallbacksAndMessages(null);evictParked(0);liveHistory.clear();for(Integer id:new ArrayList<>(views.keySet()))releaseView(id);tabRecency.clear();scrollMemory.clear();super.onDestroy();}
 }
