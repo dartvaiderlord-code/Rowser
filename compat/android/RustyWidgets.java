@@ -30,9 +30,19 @@ public final class RustyWidgets {
     static final String ACTION_BOOKMARKS="org.rowser.compat.widget.BOOKMARKS";
     static final String ACTION_LINK="org.rowser.compat.widget.LINK";
     private static final String KIND="widget_kind", KEY="widget_key";
-    private static final String[] DEFAULT_NAMES={"Google","YouTube","Яндекс","Wikipedia"};
-    private static final String[] DEFAULT_URLS={"https://www.google.com/","https://www.youtube.com/","https://ya.ru/","https://ru.wikipedia.org/"};
+    private static final String[] DEFAULT_NAMES={"Google","YouTube","Яндекс","Steam"};
+    private static final String[] DEFAULT_URLS={"https://www.google.com/","https://www.youtube.com/","https://ya.ru/","https://store.steampowered.com/"};
     private RustyWidgets(){}
+    // Shared defaults for the native start page and the launcher widget.
+    static JSONArray defaultShortcuts(){
+        JSONArray result=new JSONArray();
+        for(int i=0;i<DEFAULT_NAMES.length;i++){
+            JSONObject entry=new JSONObject();
+            try{entry.put("title",DEFAULT_NAMES[i]);entry.put("url",DEFAULT_URLS[i]);result.put(entry);}
+            catch(org.json.JSONException impossible){throw new AssertionError(impossible);}
+        }
+        return result;
+    }
     private static SharedPreferences prefs(Context c){return c.getSharedPreferences("MainActivity",Context.MODE_PRIVATE);}
     static boolean widgetIntent(Intent i){
         if(i==null)return false;

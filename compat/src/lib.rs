@@ -115,7 +115,7 @@ struct Reply{active:i32,tabs:Vec<Tab>,load:Option<String>,error:Option<String>,a
 struct Session{tabs:Vec<Tab>,active:i32}
 struct Browser{tabs:Vec<Tab>,active:i32,next:i32,closed:Option<Tab>,home:String,engine:i32,web_only:bool}
 impl Default for Browser{
-    fn default()->Self{Self{tabs:vec![Tab{id:1,url:HOME.into(),title:"Google".into()}],active:1,next:2,closed:None,home:HOME.into(),engine:0,web_only:false}}
+    fn default()->Self{Self{tabs:vec![Tab{id:1,url:EXPRESS.into(),title:"Экспресс-панель".into()}],active:1,next:2,closed:None,home:EXPRESS.into(),engine:1,web_only:false}}
 }
 impl Browser{
     fn reply(&self,load:Option<String>,error:Option<String>,permit:bool)->Reply{
@@ -429,7 +429,7 @@ mod tests{
         assert!(b.update_tab(2,0,"https://example.org/a"));
         assert!(b.update_tab(2,1,&"Я".repeat(200)));
         assert_eq!(b.tabs[1].title.chars().count(),120);
-        assert_eq!(b.tabs[0].url,HOME);assert_eq!(b.active,1);
+        assert_eq!(b.tabs[0].url,EXPRESS);assert_eq!(b.active,1);
         assert!(!b.update_tab(2,0,"file:///data/local"));
         assert!(!b.update_tab(2,0,"https://user:pass@example.org/"));
         assert!(!b.update_tab(99,1,"missing"));assert!(!b.update_tab(2,9,"invalid"));
@@ -449,6 +449,20 @@ mod tests{
         assert_eq!(b.command("reset_express",0,"").tabs[0].title,"Экспресс-панель");
         assert!(!b.update_tab(1,0,EXPRESS));
         assert_eq!(b.command("reset",0,"").tabs[0].url,HOME);
+    }
+    #[test] fn release_defaults_and_explicit_settings(){
+        let mut b=Browser::default();
+        assert_eq!(b.tabs[0].url,EXPRESS);
+        assert_eq!(b.command("reset",0,"").load.as_deref(),Some(EXPRESS));
+        let query=b.command("navigate",0,"Rusty browser");
+        let url=Url::parse(query.load.as_deref().unwrap()).unwrap();
+        assert_eq!(url.host_str(),Some("yandex.ru"));
+        assert_eq!(url.query_pairs().find(|(k,_)|k=="text").unwrap().1,"Rusty browser");
+        assert!(b.command("home_setting",0,HOME).error.is_none());
+        assert!(b.command("search_setting",0,"normal").error.is_none());
+        assert_eq!(b.command("reset",0,"").tabs[0].url,HOME);
+        let query=b.command("navigate",0,"Rusty browser");
+        assert_eq!(Url::parse(query.load.as_deref().unwrap()).unwrap().host_str(),Some("www.google.com"));
     }
     #[test] fn configurable_home_and_search_and_reuse(){
         let mut b=Browser::default();

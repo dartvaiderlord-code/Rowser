@@ -1027,7 +1027,10 @@ public final class GoogleProbe extends Instrumentation{
             getUiAutomation().setServiceInfo(info);
             Intent i=new Intent();i.setClassName("org.rowser.compat","org.rowser.compat.MainActivity");i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
             android.content.SharedPreferences prefs=getTargetContext().getSharedPreferences("MainActivity",android.content.Context.MODE_PRIVATE);
-            prefs.edit().putInt("startup_mode",2).putBoolean("swipe_reveal",false).putBoolean("reuse_tabs",false).putBoolean("native_history",false).commit();
+            // On the isolated CI emulator, exercise actual factory defaults.
+            prefs.edit().remove("home_url").remove("search_engine").remove("startup_mode").remove("restore_session")
+                .remove("compact_tabs").remove("express_shortcuts").putBoolean("swipe_reveal",false)
+                .putBoolean("reuse_tabs",false).putBoolean("native_history",false).commit();
             long start=SystemClock.elapsedRealtime();
             activity=startActivitySync(i);waitForIdleSync();
             awaitVisible(0x102010c);
@@ -1040,6 +1043,35 @@ public final class GoogleProbe extends Instrumentation{
             });
             if(!cold[0])throw new Exception("Express startup eagerly initialized web engine or find UI");
             startupReport="ROWSER_STARTUP_PASS native express only, activity_visible_ms="+elapsed;System.out.println(startupReport);
+            java.lang.reflect.Field home=activity.getClass().getDeclaredField("homeUrl");home.setAccessible(true);
+            java.lang.reflect.Field engine=activity.getClass().getDeclaredField("searchEngine");engine.setAccessible(true);
+            java.lang.reflect.Field startup=activity.getClass().getDeclaredField("startupMode");startup.setAccessible(true);
+            java.lang.reflect.Field strip=activity.getClass().getDeclaredField("compactTabsEnabled");strip.setAccessible(true);
+            java.lang.reflect.Field shortcuts=activity.getClass().getDeclaredField("shortcuts");shortcuts.setAccessible(true);
+            java.lang.reflect.Method compact=activity.getClass().getDeclaredMethod("setCompactTabs",boolean.class);compact.setAccessible(true);
+            Class<?> widgets=Class.forName("org.rowser.compat.RustyWidgets",true,activity.getClassLoader());
+            java.lang.reflect.Method defaults=widgets.getDeclaredMethod("defaultShortcuts");defaults.setAccessible(true);
+            runOnMainSync(()->{try{
+                if(!"rowser://start".equals(home.get(activity))||engine.getInt(activity)!=1||startup.getInt(activity)!=1||!strip.getBoolean(activity))
+                    throw new AssertionError("Release defaults incorrect");
+                View bar=activity.findViewById(0x1020110);
+                if(bar==null||bar.getVisibility()!=View.GONE)throw new AssertionError("Single-tab strip visible");
+                JSONArray rows=(JSONArray)shortcuts.get(activity),widgetRows=(JSONArray)defaults.invoke(null);
+                String[] names={"Google","YouTube","Яндекс","Steam"};
+                String[] urls={"https://www.google.com/","https://www.youtube.com/","https://ya.ru/","https://store.steampowered.com/"};
+                if(rows.length()!=4||widgetRows.length()!=4)throw new AssertionError("Default shortcut count");
+                for(int index=0;index<4;index++)for(JSONArray data:new JSONArray[]{rows,widgetRows}){
+                    JSONObject row=data.getJSONObject(index);
+                    if(!names[index].equals(row.getString("title"))||!urls[index].equals(row.getString("url")))throw new AssertionError("Default shortcut mismatch");
+                }
+                java.util.ArrayList<View> matches=new java.util.ArrayList<>();
+                activity.findViewById(0x102010c).findViewsWithText(matches,"Экспресс-панель",View.FIND_VIEWS_WITH_TEXT);
+                for(View v:matches)if(v instanceof android.widget.TextView&&"Экспресс-панель".contentEquals(((android.widget.TextView)v).getText()))
+                    throw new AssertionError("Express subtitle retained");
+                // Other regression cases keep the previous deterministic strip configuration.
+                compact.invoke(activity,false);
+            }catch(Exception e){throw new AssertionError(e);}});
+            extraReport+="ROWSER_RELEASE_DEFAULTS_PASS home=express search=yandex startup=home strip=auto shortcuts=4 subtitle=removed\n";
             prefs.edit().putInt("startup_mode",0).apply();
             runOnMainSync(()->{
                 EditText search=activity.findViewById(0x102010d);

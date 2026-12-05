@@ -7,8 +7,8 @@ android {
         applicationId 'org.rowser.compat'
         minSdk 26
         targetSdk 34
-        versionCode 62
-        versionName '0.56.0'
+        versionCode 63
+        versionName '0.56.1'
         ndk { abiFilters abi }
     }
     sourceSets {

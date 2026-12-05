@@ -59,7 +59,7 @@ public final class MainActivity extends Activity {
     private boolean darkUi;
     private android.view.ContextThemeWrapper controlsTheme,webThemeContext;
     private LinearLayout addressField;
-    private boolean bottomAddress=false,compactTabsEnabled=false;
+    private boolean bottomAddress=false,compactTabsEnabled=true;
     private boolean nativeHistoryEnabled=true,preconnectEnabled=false;
     private NativeTurbo nativeTurbo;
     private int nativeHistoryReserved=0;
@@ -128,10 +128,10 @@ public final class MainActivity extends Activity {
     private final Map<WebView,String> knownGet=new IdentityHashMap<>();
     private static final String DEFAULT_HOME="https://www.google.com/";
     private static final String[] SEARCH_NAMES={"Google","Яндекс","DuckDuckGo","Bing"};
-    private String homeUrl=DEFAULT_HOME;
-    private int searchEngine=0;
+    private String homeUrl=EXPRESS;
+    private int searchEngine=1;
     private boolean reuseTabs=true;
-    private int startupMode=0;
+    private int startupMode=1;
     private static final String EXPRESS="rowser://start";
     private ScrollView expressView;
     private EditText expressSearch;
@@ -319,7 +319,7 @@ public final class MainActivity extends Activity {
         nativeHistoryEnabled=getPreferences(MODE_PRIVATE).getBoolean("native_history",true);
         preconnectEnabled=getPreferences(MODE_PRIVATE).getBoolean("native_preconnect",false);
         bottomAddress=getPreferences(MODE_PRIVATE).getBoolean("bottom_address",false);
-        compactTabsEnabled=getPreferences(MODE_PRIVATE).getBoolean("compact_tabs",false);
+        compactTabsEnabled=getPreferences(MODE_PRIVATE).getBoolean("compact_tabs",true);
         readPalette();updateSystemBars();
         root=new FrameLayout(this);root.setBackgroundColor(PAPER);if(Build.VERSION.SDK_INT>=29)root.setForceDarkAllowed(false);
         chromeLayer=new LinearLayout(uiContext());chromeLayer.setOrientation(LinearLayout.VERTICAL);chromeLayer.setBackgroundColor(PAPER);
@@ -370,10 +370,10 @@ public final class MainActivity extends Activity {
         positionChrome(1f);
         setContentView(root);root.requestFocus();
         webOnly=getPreferences(MODE_PRIVATE).getBoolean("web_only",true);
-        homeUrl=getPreferences(MODE_PRIVATE).getString("home_url",DEFAULT_HOME);
-        if(!EXPRESS.equals(homeUrl)&&!allowed(homeUrl))homeUrl=DEFAULT_HOME;
-        searchEngine=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("search_engine",0)));
-        startupMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("startup_mode",getPreferences(MODE_PRIVATE).getBoolean("restore_session",true)?0:1)));
+        homeUrl=getPreferences(MODE_PRIVATE).getString("home_url",EXPRESS);
+        if(!EXPRESS.equals(homeUrl)&&!allowed(homeUrl))homeUrl=EXPRESS;
+        searchEngine=Math.max(0,Math.min(3,getPreferences(MODE_PRIVATE).getInt("search_engine",1)));
+        startupMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("startup_mode",getPreferences(MODE_PRIVATE).getBoolean("restore_session",false)?0:1)));
         adMode=Math.max(0,Math.min(2,getPreferences(MODE_PRIVATE).getInt("ad_mode",getPreferences(MODE_PRIVATE).getBoolean("ad_block",true)?1:0)));
         cosmeticAds=getPreferences(MODE_PRIVATE).getBoolean("ad_cosmetic",false);
         loadAdExceptions();
@@ -588,8 +588,7 @@ public final class MainActivity extends Activity {
         if(shortcuts!=null)return;
         String raw=getPreferences(MODE_PRIVATE).getString("express_shortcuts","");
         if(raw.isEmpty()){
-            shortcuts=new JSONArray();
-            for(String[] pair:new String[][]{{"Google",DEFAULT_HOME},{"YouTube","https://www.youtube.com/"},{"Яндекс","https://ya.ru/"},{"Wikipedia","https://ru.wikipedia.org/"}})shortcuts.put(shortcut(pair[0],pair[1]));
+            shortcuts=RustyWidgets.defaultShortcuts();
         }else shortcuts=readEntries("express_shortcuts",12);
     }
     private JSONObject shortcut(String name,String url){
@@ -650,7 +649,6 @@ public final class MainActivity extends Activity {
         expressView=new ScrollView(uiContext());expressView.setId(0x102010c);expressView.setFillViewport(true);expressView.setBackgroundColor(PAPER);
         LinearLayout panel=new LinearLayout(uiContext());panel.setOrientation(LinearLayout.VERTICAL);panel.setPadding(dp(20),dp(44),dp(20),dp(90));
         TextView brand=label("Rusty",32,INK);brand.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));brand.setGravity(Gravity.CENTER);panel.addView(brand);
-        TextView subtitle=label("Экспресс-панель",14,MUTED);subtitle.setGravity(Gravity.CENTER);panel.addView(subtitle);
         LinearLayout searchRow=new LinearLayout(uiContext());searchRow.setGravity(Gravity.CENTER_VERTICAL);searchRow.setBackground(shape(FIELD,24));
         expressSearch=new EditText(uiContext());expressSearch.setId(0x102010d);expressSearch.setSingleLine(true);expressSearch.setTextSize(15);
         expressSearch.setHint("Поиск в "+SEARCH_NAMES[searchEngine]+" или адрес");expressSearch.setTextColor(INK);expressSearch.setHintTextColor(MUTED);
@@ -1756,7 +1754,7 @@ public final class MainActivity extends Activity {
             case 6:performanceSettings();break;case 7:energySettings();break;case 8:cacheSettings();break;
             case 9:webOnly=!webOnly;command("search_setting",searchEngine,webOnly?"web":"normal");getPreferences(MODE_PRIVATE).edit().putBoolean("web_only",webOnly).apply();Toast.makeText(this,webOnly?"Google Веб: следующие запросы":"Google: обычный поиск",Toast.LENGTH_SHORT).show();break;
             case 10:quickSettings();break;
-            case 11:dialogBuilder().setTitle("Rusty 0.56").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
+            case 11:dialogBuilder().setTitle("Rusty 0.56.1").setMessage("Rust + Android System WebView (Chromium).").setPositiveButton("OK",null).show();break;
             case 12:memorySettings();break;case 13:siteCacheList();break;case 14:loadingDiagnostics();break;
             case 15:themeSettings();break;case 16:webThemeSettings();break;
             case 17:addressPlacementSettings();break;case 18:compactTabsSettings();break;case 19:nativeTurboSettings();break;
